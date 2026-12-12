@@ -1,0 +1,3678 @@
+package com.example.data.ai
+
+import android.graphics.Bitmap
+import android.util.Log
+import com.example.data.language.LanguageRegistry
+import com.example.data.local.GlossaryEntity
+import com.example.data.local.TranslationCacheDao
+import com.example.data.local.TranslationCacheEntity
+import com.example.data.quality.QualityEngine
+import com.example.data.quality.QualityScoreResult
+import com.example.data.quality.QualitySubscores
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.InlineDataPart
+import com.google.firebase.ai.type.PublicPreviewAPI
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.SpeechConfig
+import com.google.firebase.ai.type.SpeechMetadata
+import com.google.firebase.ai.type.TextPart
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.Voice
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+private const val TAG = "BoiPokaAiRepo"
+internal const val MODEL_STANDARD = "gemini-4-hydrogen"
+internal const val MODEL_LITE = "gemini-3.5-flash-lite"
+internal const val MODEL_TTS = "gemini-3.8-flash-tts"
+internal const val MODEL_TTS_LITE = "gemini-3.8-flash-lite-tts"
+internal const val MODEL_TTS_PREVIEW_FALLBACK = "gemini-3.1-flash-tts-preview"
+private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val AI_TIMEOUT_MS = 60_000L
+private const val TTS_PRIMARY_TIMEOUT_MS = 20_000L
+private const val TTS_FALLBACK_TIMEOUT_MS = 24_000L
+private const val TTS_MIN_REQUEST_SPACING_MS = 2_000L
+private const val TTS_POST_COOLDOWN_SPACING_MS = 3_500L
+private const val TTS_SHORT_WAIT_THRESHOLD_MS = 4_500L
+private const val TTS_TRANSIENT_RETRY_DELAY_MS = 1_200L
+private const val MAX_ROOM_SNIPPET_CACHE_ENTRIES = 5000
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "rate-limit",
+    "too many requests",
+    "deadline exceeded"
+)
+
+data class AiPerfMetrics(
+    val cacheHits: Int = 0,
+    val cacheMisses: Int = 0,
+    val totalAiCalls: Int = 0,
+    val lastTranslationMs: Long = 0L,
+    val lastQualityReviewMs: Long = 0L
+)
+
+data class SuggestedWord(
+    val word: String,
+    val partOfSpeech: String,
+    val banglaMeaning: String,
+    val literaryNote: String,
+    val contextSentence: String,
+    val pronunciation: String
+)
+
+data class PageTranslationResult(
+    val englishExcerpt: String,
+    val banglaTranslation: String,
+    val literaryNotes: String,
+    val suggestedWords: List<SuggestedWord>,
+    val latencyMs: Long = 0L
+)
+
+data class PageSummaryResult(
+    val headlineBangla: String,
+    val mood: String,
+    val summaryBangla: String,
+    val keyPointsBangla: List<String>,
+    val keyConcepts: List<String>,
+    val englishTakeaway: String,
+    val latencyMs: Long = 0L
+)
+
+data class LookupAiResult(
+    val word: String,
+    val partOfSpeech: String,
+    val translatedText: String,
+    val coreMeanings: List<String>,
+    val literaryNote: String,
+    val contextSentence: String,
+    val pronunciation: String,
+    val latencyMs: Long = 0L
+)
+
+data class TqcReviewResponse(
+    val reviewedTranslation: String,
+    val hasGenuineError: Boolean,
+    val needsHumanReview: Boolean,
+    val correctionType: String,
+    val scoreResult: QualityScoreResult,
+    val notes: List<String>,
+    val latencyMs: Long = 0L
+)
+
+data class SynthesizedSpeechAudio(
+    val bytes: ByteArray,
+    val mimeType: String,
+    val latencyMs: Long = 0L
+)
+
+data class AskBookTurn(
+    val isUser: Boolean,
+    val text: String
+)
+
+data class AskBookResult(
+    val answer: String,
+    val referencedPages: List<Int>,
+    val followUpSuggestions: List<String>,
+    val latencyMs: Long = 0L
+)
+
+data class CharacterProfile(
+    val name: String,
+    val roleBangla: String,
+    val descriptionBangla: String
+)
+
+data class StoryRecapResult(
+    val upToPage: Int,
+    val summaryBangla: String,
+    val keyEventsBangla: List<String>,
+    val characters: List<CharacterProfile>,
+    val latencyMs: Long = 0L
+)
+
+data class BookScanResult(
+    val extractedText: String,
+    val banglaTranslation: String,
+    val literaryNotes: String,
+    val keyVocabulary: List<SuggestedWord>,
+    val latencyMs: Long = 0L
+)
+
+data class QuizMcqItem(
+    val question: String,
+    val options: List<String>,
+    val correctIndex: Int,
+    val explanationBangla: String
+)
+
+data class QuizShortQaItem(
+    val question: String,
+    val modelAnswerBangla: String
+)
+
+data class PageQuizResult(
+    val pageNumberOneBased: Int,
+    val focusMode: String,
+    val titleBangla: String,
+    val mcqs: List<QuizMcqItem>,
+    val shortQuestions: List<QuizShortQaItem>,
+    val latencyMs: Long = 0L
+)
+
+data class AlignedAudiobookTranslation(
+    val fullCleanTranslation: String,
+    val alignedPairs: List<Pair<Int, String>>
+)
+
+data class BanglaVoicePersona(
+    val id: String,
+    val banglaName: String,
+    val englishTitle: String,
+    val styleHint: String,
+    val sampleBangla: String
+)
+
+data class NarrationStylePreset(
+    val id: String,
+    val banglaLabel: String,
+    val englishLabel: String,
+    val stylePrompt: String
+)
+
+val NARRATION_STYLE_PRESETS: List<NarrationStylePreset> = listOf(
+    NarrationStylePreset(
+        id = "storyteller",
+        banglaLabel = "গল্পকার",
+        englishLabel = "Storyteller",
+        stylePrompt = "warm, expressive literary audiobook storyteller with natural breathing pauses, gentle emotional nuance, and authentic conversational flow"
+    ),
+    NarrationStylePreset(
+        id = "calm",
+        banglaLabel = "শান্ত",
+        englishLabel = "Calm Night",
+        stylePrompt = "soft, soothing, unhurried calm voice with gentle warmth and relaxed bedtime audiobook cadence"
+    ),
+    NarrationStylePreset(
+        id = "dramatic",
+        banglaLabel = "আবেগপূর্ণ",
+        englishLabel = "Dramatic",
+        stylePrompt = "rich, cinematic, emotionally vivid literary narrator with expressive intonation for fiction and dialogue"
+    ),
+    NarrationStylePreset(
+        id = "study",
+        banglaLabel = "স্পষ্ট পাঠ",
+        englishLabel = "Clear Study",
+        stylePrompt = "crisp, clear, well-articulated educator voice at a steady comfortable pace with distinct pronunciation"
+    )
+)
+
+val BANGLA_ACCENT_OPTIONS: List<Pair<String, String>> = listOf(
+    "bn-BD" to "বাংলাদেশ (bn-BD)",
+    "bn-IN" to "কলকাতা (bn-IN)",
+    "auto" to "Auto"
+)
+
+val BANGLA_VOICE_PERSONAS: List<BanglaVoicePersona> = listOf(
+    BanglaVoicePersona(
+        id = "Sulafat",
+        banglaName = "সোহিনী",
+        englishTitle = "Studio Warm Audiobook Female",
+        styleHint = "a warm, deeply expressive, velvet-smooth native Bengali female studio audiobook narrator",
+        sampleBangla = "নমস্কার! আমি সোহিনী। স্টুডিও মানের উষ্ণ ও প্রাণবন্ত বাংলা কণ্ঠে আপনার প্রিয় বইয়ের গল্প শুনুন।"
+    ),
+    BanglaVoicePersona(
+        id = "Vindemiatrix",
+        banglaName = "তন্দ্রা",
+        englishTitle = "Gentle Night-Read Female",
+        styleHint = "a gentle, soothing, tender native Bengali female storyteller ideal for calm evening reading",
+        sampleBangla = "রাতের নিস্তব্ধতায় শান্ত ও কোমল কণ্ঠে প্রতিটি অধ্যায় হয়ে উঠবে আরও আরামদায়ক।"
+    ),
+    BanglaVoicePersona(
+        id = "Aoede",
+        banglaName = "মীরা",
+        englishTitle = "Soft Poetic Female",
+        styleHint = "a soft, poetic, breezy native Bengali female storyteller with tender emotion and graceful pauses",
+        sampleBangla = "সন্ধ্যার শান্ত আলোয় বইয়ের প্রতিটি পাতা যেন নতুন এক গল্পের জানালা খুলে দেয়।"
+    ),
+    BanglaVoicePersona(
+        id = "Kore",
+        banglaName = "অদিতি",
+        englishTitle = "Clear Literary Female",
+        styleHint = "a warm, clear, articulate natural native Bengali female narrator with crisp diction and balanced rhythm",
+        sampleBangla = "নমস্কার! আমি অদিতি। স্পষ্ট ও স্বাভাবিক বাংলা উচ্চারণে আপনার প্রিয় বইয়ের অনুবাদ শুনুন।"
+    ),
+    BanglaVoicePersona(
+        id = "Enceladus",
+        banglaName = "আবির",
+        englishTitle = "Intimate Deep Storyteller Male",
+        styleHint = "an intimate, warm, human-sounding deep native Bengali male audiobook storyteller with rich vocal texture",
+        sampleBangla = "হ্যালো, আমি আবির। গভীর ও আন্তরিক কণ্ঠে আপনার গল্প ও উপন্যাসের প্রতিটি মুহূর্ত জীবন্ত করে তুলতে প্রস্তুত।"
+    ),
+    BanglaVoicePersona(
+        id = "Algieba",
+        banglaName = "সৌম্য",
+        englishTitle = "Smooth Studio Male",
+        styleHint = "a velvety smooth, composed native Bengali male studio radio-drama narrator with balanced warmth",
+        sampleBangla = "শুভ সন্ধ্যা, আমি সৌম্য। মসৃণ স্টুডিও কণ্ঠে সাহিত্য ও ইতিহাসের পাতা একসাথে ঘুরে আসি।"
+    ),
+    BanglaVoicePersona(
+        id = "Charon",
+        banglaName = "আরিয়ান",
+        englishTitle = "Calm Deep Male",
+        styleHint = "a deep, composed, resonant native Bengali male literary narrator with measured pacing and clear articulation",
+        sampleBangla = "হ্যালো, আমি আরিয়ান। ধীরস্থির ও স্বাভাবিক বাংলা উচ্চারণে আপনার পাঠের সঙ্গী হতে প্রস্তুত।"
+    ),
+    BanglaVoicePersona(
+        id = "Puck",
+        banglaName = "রাহুল",
+        englishTitle = "Conversational Male",
+        styleHint = "a friendly, articulate, everyday native Bengali male speaker with lively natural conversational intonation",
+        sampleBangla = "চলুন একসাথে নতুন শব্দ আর দারুণ সব গল্পের অর্থ সহজে বুঝে নিই!"
+    )
+)
+
+data class BanglaPdfBatchPageInput(
+    val pageZero: Int,
+    val sourceText: String
+)
+
+internal class BatchParseFallbackException(message: String) : IllegalStateException(message)
+
+class BoiPokaAiRepository(
+    private val cacheDir: File? = null,
+    private val translationCacheDao: TranslationCacheDao? = null,
+    val byokStore: ByokProviderStore? = null
+) {
+
+    fun isCustomByokActive(): Boolean = byokStore?.currentConfig()?.isCustomProviderActive == true
+
+    fun activeProviderBadge(): String = byokStore?.currentConfig()?.activeBadgeLabel ?: "Built-in AI"
+
+    private val _perfMetrics = MutableStateFlow(AiPerfMetrics())
+    val perfMetrics: StateFlow<AiPerfMetrics> = _perfMetrics.asStateFlow()
+
+    // Timed cooldowns for text models (prevents permanent session-long lockout on transient RPM 429s)
+    private val textModelCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val unavailableTtsModels = ConcurrentHashMap.newKeySet<String>()
+    // Timed cooldowns for TTS models (prevents permanent session-long offline lock on transient RPM 429s)
+    private val ttsModelCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val ttsConsecutiveFailures = ConcurrentHashMap<String, Int>()
+    private val ttsNetworkMutex = Mutex()
+    @Volatile
+    private var lastTtsNetworkCallMs = 0L
+    @Volatile
+    private var ttsGentlePacingUntilMs = 0L
+    private val lookupCacheLock = Any()
+    @Volatile
+    private var diskCacheLoaded = false
+    private val lookupCacheFile: File? = cacheDir?.let { File(it, "boipoka_lookup_cache_v1.json") }
+    private val lookupCache: LinkedHashMap<String, LookupAiResult> =
+        object : LinkedHashMap<String, LookupAiResult>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LookupAiResult>?): Boolean {
+                return size > 600
+            }
+        }
+
+    private fun ensureDiskLookupCacheLoaded() {
+        if (diskCacheLoaded) return
+        synchronized(lookupCacheLock) {
+            if (diskCacheLoaded) return
+            diskCacheLoaded = true
+            val file = lookupCacheFile ?: return
+            if (!file.exists() || file.length() <= 2L) return
+            try {
+                val root = JSONArray(file.readText(Charsets.UTF_8))
+                for (i in 0 until root.length()) {
+                    val item = root.optJSONObject(i) ?: continue
+                    val key = item.optString("k")
+                    val translated = item.optString("t")
+                    if (key.isBlank() || translated.isBlank()) continue
+                    val meaningsArr = item.optJSONArray("m") ?: JSONArray()
+                    val meanings = (0 until meaningsArr.length())
+                        .mapNotNull { meaningsArr.optString(it).takeIf(String::isNotBlank) }
+                    lookupCache[key] = LookupAiResult(
+                        word = item.optString("w"),
+                        partOfSpeech = item.optString("p"),
+                        translatedText = translated,
+                        coreMeanings = meanings,
+                        literaryNote = item.optString("n"),
+                        contextSentence = item.optString("c"),
+                        pronunciation = item.optString("r"),
+                        latencyMs = 1L
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to load persistent lookup cache: ${e.message}")
+            }
+        }
+    }
+
+    fun observeCachedSnippetCount(): Flow<Int> =
+        translationCacheDao?.observeCachedSnippetCount()
+            ?: flowOf(synchronized(lookupCacheLock) { lookupCache.size })
+
+    suspend fun clearSnippetCache() {
+        synchronized(lookupCacheLock) {
+            lookupCache.clear()
+        }
+        try {
+            translationCacheDao?.clearAll()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to clear Room snippet cache: ${e.message}")
+        }
+        val file = lookupCacheFile
+        if (file != null && file.exists()) {
+            withContext(Dispatchers.IO) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    internal fun getCachedLookup(cacheKey: String): LookupAiResult? {
+        if (translationCacheDao == null) {
+            ensureDiskLookupCacheLoaded()
+        }
+        return synchronized(lookupCacheLock) { lookupCache[cacheKey] }
+    }
+
+    internal suspend fun getCachedLookupAsync(
+        cacheKey: String,
+        normalizedQuery: String = "",
+        targetLanguage: String = "",
+        profile: String = "",
+        simplify: Boolean = false,
+        allowCrossContextMatch: Boolean = false
+    ): LookupAiResult? {
+        getCachedLookup(cacheKey)?.let { memHit ->
+            runCatching { translationCacheDao?.recordHit(cacheKey) }
+            return memHit
+        }
+
+        val dao = translationCacheDao ?: return null
+        val entity = try {
+            dao.getByKey(cacheKey)
+                ?: if (allowCrossContextMatch && normalizedQuery.isNotBlank() && targetLanguage.isNotBlank()) {
+                    dao.findBestMatch(
+                        normalizedQuery = normalizedQuery,
+                        targetLanguage = targetLanguage,
+                        profile = profile,
+                        simplify = simplify
+                    )
+                } else {
+                    null
+                }
+        } catch (e: Exception) {
+            Log.w(TAG, "Room snippet cache read failed: ${e.message}")
+            null
+        } ?: return null
+
+        val result = entity.toLookupAiResult()
+        synchronized(lookupCacheLock) {
+            lookupCache[cacheKey] = result
+        }
+        runCatching { dao.recordHit(entity.cacheKey) }
+        return result
+    }
+
+    internal suspend fun putCachedLookup(
+        cacheKey: String,
+        result: LookupAiResult,
+        sourceLanguage: String = "auto",
+        targetLanguage: String = "bn",
+        profile: String = "literary",
+        simplify: Boolean = false
+    ) {
+        val dao = translationCacheDao
+        if (dao == null) {
+            ensureDiskLookupCacheLoaded()
+        }
+        val normalized = result.word.trim().lowercase()
+        val snapshotJson: String? = synchronized(lookupCacheLock) {
+            lookupCache[cacheKey] = result.copy(latencyMs = 1L)
+            if (dao != null || lookupCacheFile == null) {
+                null
+            } else {
+                val arr = JSONArray()
+                lookupCache.entries.forEach { (k, v) ->
+                    arr.put(
+                        JSONObject().apply {
+                            put("k", k)
+                            put("w", v.word)
+                            put("p", v.partOfSpeech)
+                            put("t", v.translatedText)
+                            put("m", JSONArray(v.coreMeanings))
+                            put("n", v.literaryNote)
+                            put("c", v.contextSentence)
+                            put("r", v.pronunciation)
+                        }
+                    )
+                }
+                arr.toString()
+            }
+        }
+
+        if (dao != null) {
+            try {
+                val now = System.currentTimeMillis()
+                dao.upsert(
+                    TranslationCacheEntity(
+                        cacheKey = cacheKey,
+                        normalizedQuery = normalized.take(240),
+                        queryText = result.word.take(240),
+                        sourceLanguage = sourceLanguage,
+                        targetLanguage = targetLanguage,
+                        profile = profile,
+                        simplify = simplify,
+                        partOfSpeech = result.partOfSpeech,
+                        translatedText = result.translatedText,
+                        coreMeaningsJson = serializeKeyPoints(result.coreMeanings),
+                        literaryNote = result.literaryNote,
+                        contextSentence = result.contextSentence,
+                        pronunciation = result.pronunciation,
+                        hitCount = 1,
+                        createdAtMillis = now,
+                        lastAccessedAtMillis = now
+                    )
+                )
+                if (dao.countCachedSnippets() > MAX_ROOM_SNIPPET_CACHE_ENTRIES) {
+                    dao.evictOldest(200)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to persist snippet to Room cache: ${e.message}")
+            }
+            return
+        }
+
+        val targetFile = lookupCacheFile ?: return
+        if (snapshotJson != null) {
+            withContext(Dispatchers.IO) {
+                try {
+                    targetFile.parentFile?.mkdirs()
+                    val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+                    tmpFile.writeText(snapshotJson, Charsets.UTF_8)
+                    if (!tmpFile.renameTo(targetFile)) {
+                        targetFile.writeText(snapshotJson, Charsets.UTF_8)
+                        tmpFile.delete()
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to persist lookup cache: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun TranslationCacheEntity.toLookupAiResult(): LookupAiResult = LookupAiResult(
+        word = queryText,
+        partOfSpeech = partOfSpeech,
+        translatedText = translatedText,
+        coreMeanings = parseKeyPoints(coreMeaningsJson),
+        literaryNote = literaryNote,
+        contextSentence = contextSentence,
+        pronunciation = pronunciation,
+        latencyMs = 1L
+    )
+
+    fun recordCacheHit() {
+        _perfMetrics.update { it.copy(cacheHits = it.cacheHits + 1) }
+    }
+
+    fun recordCacheMiss() {
+        _perfMetrics.update { it.copy(cacheMisses = it.cacheMisses + 1) }
+    }
+
+    internal fun isQuotaError(t: Throwable): Boolean {
+        if (t is QuotaExceededException) return true
+        val msg = (t.message ?: t.localizedMessage ?: "").lowercase()
+        return msg.contains("quota") ||
+            msg.contains("resource_exhausted") ||
+            msg.contains("rate-limit") ||
+            msg.contains("rate limit") ||
+            msg.contains("429") ||
+            msg.contains("too many requests")
+    }
+
+    internal fun isDailyQuotaExhaustedError(t: Throwable): Boolean {
+        val msg = (t.message ?: t.localizedMessage ?: "").lowercase()
+        return msg.contains("per day") ||
+            msg.contains("daily") ||
+            msg.contains("requests_per_day") ||
+            msg.contains("rpd") ||
+            msg.contains("billing")
+    }
+
+    internal fun isModelUnavailableError(t: Throwable): Boolean {
+        val msg = (t.message ?: t.localizedMessage ?: "").lowercase()
+        return msg.contains("404") ||
+            msg.contains("not found") ||
+            msg.contains("not supported") ||
+            msg.contains("unsupported") ||
+            msg.contains("invalid model") ||
+            msg.contains("does not exist") ||
+            msg.contains("no longer available") ||
+            msg.contains("shut down") ||
+            msg.contains("deprecated")
+    }
+
+    internal fun recordTtsTransientCooldown(
+        modelName: String,
+        isQuota: Boolean,
+        isDailyQuota: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        val prevCount = ttsConsecutiveFailures[modelName] ?: 0
+        val nextCount = (prevCount + 1).coerceAtMost(5)
+        ttsConsecutiveFailures[modelName] = nextCount
+        val cooldownMs = when {
+            isDailyQuota -> 300_000L // 5 minutes for explicit daily quota
+            isQuota -> when (nextCount) {
+                1 -> 12_000L
+                2 -> 24_000L
+                3 -> 40_000L
+                else -> 60_000L
+            }
+            else -> when (nextCount) {
+                1 -> 6_000L
+                else -> 12_000L
+            }
+        }
+        ttsModelCooldownUntilMs[modelName] = nowMs + cooldownMs
+        if (isQuota) {
+            ttsGentlePacingUntilMs = maxOf(ttsGentlePacingUntilMs, nowMs + 120_000L)
+        }
+        return cooldownMs
+    }
+
+    internal fun clearTtsModelCooldown(modelName: String) {
+        ttsModelCooldownUntilMs.remove(modelName)
+        ttsConsecutiveFailures.remove(modelName)
+    }
+
+    internal fun isTtsModelOnCooldown(
+        modelName: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val until = ttsModelCooldownUntilMs[modelName] ?: return false
+        if (nowMs >= until) {
+            ttsModelCooldownUntilMs.remove(modelName)
+            return false
+        }
+        return true
+    }
+
+    internal fun soonestTtsCooldownRemainingMs(
+        candidateNames: List<String>,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        val eligible = candidateNames.filter { it !in unavailableTtsModels }
+        if (eligible.isEmpty()) return Long.MAX_VALUE
+        var soonest = Long.MAX_VALUE
+        for (name in eligible) {
+            val until = ttsModelCooldownUntilMs[name]
+            if (until == null || nowMs >= until) {
+                if (until != null) ttsModelCooldownUntilMs.remove(name)
+                return 0L
+            }
+            val remaining = until - nowMs
+            if (remaining < soonest) soonest = remaining
+        }
+        return soonest
+    }
+
+    fun getTtsCooldownRemainingMs(preferLiteModel: Boolean = false): Long {
+        val candidates = if (preferLiteModel) {
+            listOf(MODEL_TTS_LITE, MODEL_TTS, MODEL_TTS_PREVIEW_FALLBACK)
+        } else {
+            listOf(MODEL_TTS, MODEL_TTS_LITE, MODEL_TTS_PREVIEW_FALLBACK)
+        }.distinct()
+        val rem = soonestTtsCooldownRemainingMs(candidates)
+        return if (rem == Long.MAX_VALUE) -1L else rem
+    }
+
+    internal fun recordTextModelQuotaCooldown(
+        modelName: String,
+        isDailyQuota: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        val cooldownMs = if (isDailyQuota) 180_000L else 45_000L
+        textModelCooldownUntilMs[modelName] = nowMs + cooldownMs
+        return cooldownMs
+    }
+
+    internal fun isTextModelOnCooldown(
+        modelName: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val until = textModelCooldownUntilMs[modelName] ?: return false
+        if (nowMs >= until) {
+            textModelCooldownUntilMs.remove(modelName)
+            return false
+        }
+        return true
+    }
+
+    internal fun clearTextModelCooldown(modelName: String) {
+        textModelCooldownUntilMs.remove(modelName)
+    }
+
+    internal fun isRetryableRateLimitOrTransient(t: Throwable): Boolean {
+        if (t is BatchParseFallbackException || t is IllegalArgumentException) return false
+        if (t is ByokApiException) {
+            if (isDailyQuotaExhaustedError(t)) return false
+            return t.httpStatusCode == 429 || t.httpStatusCode in listOf(500, 502, 503, 504)
+        }
+        if (isDailyQuotaExhaustedError(t)) return false
+        if (isQuotaError(t)) return true
+        if (t is TimeoutCancellationException || t is RequestTimeoutException) return true
+        if (t is Exception && isTransientAiFailure(t)) return true
+        val msg = (t.message ?: t.localizedMessage ?: "").lowercase()
+        return msg.contains("timeout") ||
+            msg.contains("timed out") ||
+            msg.contains("temporarily unavailable") ||
+            msg.contains("overloaded") ||
+            msg.contains("connection reset") ||
+            msg.contains("try again")
+    }
+
+    internal fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) {
+            return true
+        }
+        val message = (e.message ?: e.localizedMessage ?: "").lowercase()
+        if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+            return false
+        }
+        if (e is ServerException || isQuotaError(e)) {
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        }
+        return false
+    }
+
+    internal fun formatFriendlyError(e: Exception, defaultMsg: String): Exception {
+        if (isQuotaError(e)) {
+            return Exception(
+                "Gemini Free Tier daily quota reached. Please try again later, or tap \"Switch to Instant\" for instant translation."
+            )
+        }
+        val raw = e.localizedMessage?.trim().orEmpty()
+        return Exception(if (raw.isNotBlank() && raw.length <= 220) raw else defaultMsg)
+    }
+
+    internal fun buildLookupCacheKey(
+        queryText: String,
+        contextSentence: String,
+        sourceLanguage: String,
+        targetLanguage: String,
+        profile: String,
+        simplify: Boolean,
+        glossaryMatches: List<GlossaryEntity> = emptyList()
+    ): String {
+        val normalizedQuery = queryText.trim().lowercase()
+        val ctxHash = if (normalizedQuery.contains(' ')) 0 else contextSentence.trim().lowercase().hashCode()
+        val glossarySig = if (glossaryMatches.isEmpty()) {
+            ""
+        } else {
+            glossaryMatches
+                .sortedBy { it.sourceTerm.lowercase() }
+                .joinToString(",") { "${it.sourceTerm.lowercase()}=${it.targetTerm.lowercase()}" }
+                .hashCode()
+                .toString()
+        }
+        return "$normalizedQuery|$ctxHash|$sourceLanguage|$targetLanguage|$profile|$simplify|$glossarySig"
+    }
+
+    internal fun buildLiterarySystemInstruction(): String = """
+        You are BoiPoka Studio v13's acclaimed published-book literary translator and bilingual lexicographer, specializing in English-to-Bangla (বাংলা) and 24-language literary translation.
+        STRICT ACCURACY & BANGLA GRAMMAR RULES:
+        1. Faithfully preserve exact meaning, subject-object roles, tense, voice, polarity (affirmative vs negative), numbers, dates, and named entities. Never omit, invert, or hallucinate any meaning.
+        2. When translating into Bangla (বাংলা), ALWAYS use grammatically accurate Bengali case endings (বিভক্তি) and postpositions (অনুসর্গ: উদ্দেশে, প্রতি, জন্য, দ্বারা, থেকে, কাছে).
+           - Example: "dedicated to X and to Y" MUST be translated as "X ও Y-এর উদ্দেশে উৎসর্গীকৃত" or "X ও Y-এর উদ্দেশে উৎসর্গ করা হলো" — NEVER drop "উদ্দেশে/প্রতি" (saying "নারীদের উৎসর্গ করা হলো" changes the meaning to sacrificing them!).
+        3. Render fluid, natural, idiomatic published-book prose (like a master Bengali novelist) instead of stiff word-for-word literalism.
+        4. Preserve poetic or culturally significant loanwords (e.g., "noor" -> "চোখের নূর" or "নয়নের আলো") with sensitivity and natural cadence.
+        5. Always honor any Mandatory Document Glossary terms verbatim.
+    """.trimIndent()
+
+    private suspend fun <T> executeWithModelFallback(
+        preferLite: Boolean,
+        standardModel: GenerativeModel,
+        liteModel: GenerativeModel,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        val order = if (preferLite) {
+            listOf(MODEL_LITE to liteModel, MODEL_STANDARD to standardModel)
+        } else {
+            listOf(MODEL_STANDARD to standardModel, MODEL_LITE to liteModel)
+        }
+
+        // Try non-cooldown models first, then fall back to the remaining model if needed
+        val nowMs = System.currentTimeMillis()
+        val prioritized = order.sortedBy { (name, _) -> if (isTextModelOnCooldown(name, nowMs)) 1 else 0 }
+        var lastError: Exception? = null
+
+        for ((index, pair) in prioritized.withIndex()) {
+            val (modelName, model) = pair
+            val attemptTimeoutMs = if (index == 0 && prioritized.size > 1) {
+                PRIMARY_TIMEOUT_MS
+            } else {
+                FALLBACK_TIMEOUT_MS
+            }
+            try {
+                val result = withTimeout(attemptTimeoutMs) {
+                    block(model)
+                }
+                clearTextModelCooldown(modelName)
+                return result
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                lastError = e
+                if (index < prioritized.lastIndex) {
+                    Log.w(TAG, "Model $modelName timed out after ${attemptTimeoutMs}ms; trying fallback model...", e)
+                    continue
+                }
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (isQuotaError(e)) {
+                    recordTextModelQuotaCooldown(
+                        modelName = modelName,
+                        isDailyQuota = isDailyQuotaExhaustedError(e)
+                    )
+                }
+                if (isTransientAiFailure(e) && index < prioritized.lastIndex) {
+                    Log.w(TAG, "Model $modelName hit transient availability error; trying fallback model...", e)
+                    continue
+                }
+                throw e
+            }
+        }
+        throw lastError ?: IllegalStateException("AI request failed on all available models.")
+    }
+
+    private fun buildTranslationSchema(): Schema {
+        val vocabItemSchema = Schema.obj(
+            properties = mapOf(
+                "word" to Schema.string(description = "Notable word or literary phrase from the page"),
+                "partOfSpeech" to Schema.string(description = "Part of speech (noun, verb, adjective, idiom, etc.)"),
+                "banglaMeaning" to Schema.string(description = "Contextual meaning in the requested target language"),
+                "literaryNote" to Schema.string(description = "Short note on literary nuance or usage in the target language"),
+                "contextSentence" to Schema.string(description = "Short sentence from the page illustrating the word"),
+                "pronunciation" to Schema.string(description = "Simple phonetic pronunciation guide")
+            )
+        )
+        return Schema.obj(
+            properties = mapOf(
+                "englishExcerpt" to Schema.string(description = "Clean extracted source text from the page"),
+                "banglaTranslation" to Schema.string(description = "Complete, natural translation of the page in the requested target language"),
+                "literaryNotes" to Schema.string(description = "Concise commentary explaining metaphors, idioms, or emotional tone in the target language"),
+                "keyVocabulary" to Schema.array(
+                    items = vocabItemSchema,
+                    description = "4 to 6 notable difficult words or literary phrases from this page with target-language meanings"
+                )
+            )
+        )
+    }
+
+    private fun buildSummarySchema(): Schema = Schema.obj(
+        properties = mapOf(
+            "headlineBangla" to Schema.string(description = "Evocative short headline for this single page in the target language"),
+            "mood" to Schema.string(description = "1 to 3 word tone/mood tag for this page (e.g., Reflective, Melancholic, Urgent)"),
+            "summaryBangla" to Schema.string(description = "Cohesive single-page summary in the target language matching the requested depth"),
+            "keyPointsBangla" to Schema.array(
+                items = Schema.string(),
+                description = "3 to 5 concise bullet takeaways in the target language"
+            ),
+            "keyConcepts" to Schema.array(
+                items = Schema.string(),
+                description = "3 to 5 short key thematic concepts or terms from this page"
+            ),
+            "englishTakeaway" to Schema.string(description = "One concise anchor takeaway sentence in English")
+        )
+    )
+
+    private fun buildTextOnlyTranslationSchema(): Schema {
+        val vocabItemSchema = Schema.obj(
+            properties = mapOf(
+                "word" to Schema.string(description = "Notable word or literary phrase from the page"),
+                "partOfSpeech" to Schema.string(description = "Part of speech (noun, verb, adjective, idiom, etc.)"),
+                "banglaMeaning" to Schema.string(description = "Contextual meaning in the requested target language"),
+                "literaryNote" to Schema.string(description = "Short note on literary nuance or usage in the target language"),
+                "contextSentence" to Schema.string(description = "Short sentence from the page illustrating the word"),
+                "pronunciation" to Schema.string(description = "Simple phonetic pronunciation guide")
+            )
+        )
+        return Schema.obj(
+            properties = mapOf(
+                "banglaTranslation" to Schema.string(description = "Complete, natural translation of the page in the requested target language"),
+                "literaryNotes" to Schema.string(description = "Concise commentary explaining metaphors, idioms, or emotional tone in the target language"),
+                "keyVocabulary" to Schema.array(
+                    items = vocabItemSchema,
+                    description = "4 to 6 notable difficult words or literary phrases from this page with target-language meanings"
+                )
+            )
+        )
+    }
+
+    private fun buildLookupSchema(): Schema = Schema.obj(
+        properties = mapOf(
+            "partOfSpeech" to Schema.string(description = "Part of speech (or 'passage' for multi-word text)"),
+            "translatedText" to Schema.string(description = "Primary faithful translation in the target language"),
+            "coreMeanings" to Schema.array(
+                items = Schema.string(),
+                description = "1 to 4 concise synonym/core meaning glosses in the target language"
+            ),
+            "literaryNote" to Schema.string(description = "One concise sentence on nuance, register, idiom, or usage in the target language"),
+            "contextSentence" to Schema.string(description = "Short example sentence (only for single words; leave empty for passages)"),
+            "pronunciation" to Schema.string(description = "Simple phonetic pronunciation guide (only for single words; empty for passages)")
+        )
+    )
+
+    private fun buildTqcSchema(): Schema = Schema.obj(
+        properties = mapOf(
+            "meaningAccuracy" to Schema.integer(description = "0 to 100 meaning accuracy score, or -1 if insufficient context"),
+            "contextualAccuracy" to Schema.integer(description = "0 to 100 contextual/tone accuracy score, or -1 if insufficient context"),
+            "grammarFluency" to Schema.integer(description = "0 to 100 grammar and natural fluency score, or -1 if insufficient context"),
+            "terminologyConsistency" to Schema.integer(description = "0 to 100 glossary/terminology consistency score, or -1 if insufficient context"),
+            "completeness" to Schema.integer(description = "0 to 100 completeness score, or -1 if insufficient context"),
+            "uncertain" to Schema.boolean(description = "True if context is insufficient for confident evaluation"),
+            "hasGenuineError" to Schema.boolean(description = "True ONLY if there is a factual, meaning, omission, or terminology error"),
+            "needsHumanReview" to Schema.boolean(description = "True if ambiguity or low confidence requires human verification"),
+            "reviewedTranslation" to Schema.string(description = "Improved translation ONLY if genuinely better; otherwise repeat the initial translation"),
+            "correctionType" to Schema.string(description = "One of: none, error, glossary, omission, style"),
+            "notes" to Schema.array(
+                items = Schema.string(),
+                description = "1 to 3 short reviewer notes"
+            )
+        )
+    )
+
+    private val literarySystemContent by lazy {
+        content { text(buildLiterarySystemInstruction()) }
+    }
+
+    private val translationModelStandard: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_STANDARD,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildTranslationSchema()
+                maxOutputTokens = 8192
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+            systemInstruction = literarySystemContent
+        )
+    }
+
+    private val translationModelLite: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_LITE,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildTranslationSchema()
+                maxOutputTokens = 8192
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+            systemInstruction = literarySystemContent
+        )
+    }
+
+    private val textTranslationModelStandard: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_STANDARD,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildTextOnlyTranslationSchema()
+                maxOutputTokens = 8192
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+            systemInstruction = literarySystemContent
+        )
+    }
+
+    private val textTranslationModelLite: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_LITE,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildTextOnlyTranslationSchema()
+                maxOutputTokens = 8192
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+            systemInstruction = literarySystemContent
+        )
+    }
+
+    private val bookGradePdfSystemPromptText =
+        "You are a master Bengali literary translator and book editor producing publication-grade Bengali editions of English books. " +
+            "Translate faithfully, completely, and idiomatically into natural, rhythmic standard Bengali (প্রমিত চলিত বাংলা) that reads as if originally written in Bengali. " +
+            "NEVER summarize, abridge, skip sentences, or add commentary. " +
+            "Preserve paragraph breaks, dialogue quotation marks (“...”), chapter headings, lists, and factual accuracy. " +
+            "Maintain consistent character names, honorifics (তুমি/আপনি/তুই), and narrative continuity across pages. " +
+            "Output ONLY the pure translated Bengali text with no markdown symbols (**, ##, ```) and no extra labels."
+
+    private val bookGradePdfSystemInstruction = content {
+        text(bookGradePdfSystemPromptText)
+    }
+
+    /**
+     * Routes Book-Grade Bangla prose requests through the user's selected AI provider:
+     * 1. Optional BYOK Google Gemini API Key (direct HTTPS with x-goog-api-key header)
+     * 2. Optional BYOK OpenRouter API Key (direct HTTPS with Bearer token)
+     * 3. Built-in Default Firebase AI Logic (`Firebase.ai`)
+     *
+     * If a BYOK provider hits a non-retryable auth/billing/model error (401/402/403/404) and
+     * `autoFallbackToBuiltIn` is enabled, falls back seamlessly to Built-in Firebase AI Logic.
+     */
+    private suspend fun generateBookGradeProseViaActiveProvider(
+        prompt: String,
+        preferDeepStandardModel: Boolean,
+        forceBuiltInFallback: Boolean = false
+    ): String {
+        val store = byokStore
+        val cfg = store?.currentConfig()
+        if (!forceBuiltInFallback && store != null && cfg != null && cfg.isCustomProviderActive) {
+            try {
+                return when (cfg.mode) {
+                    AiProviderMode.GOOGLE_GEMINI -> {
+                        val key = store.getDecryptedGeminiKey()
+                        if (key.isBlank()) throw IllegalStateException("Google Gemini BYOK key missing.")
+                        ByokRestClient.generateWithGoogleGemini(
+                            apiKey = key,
+                            modelId = cfg.geminiModelId,
+                            systemInstruction = bookGradePdfSystemPromptText,
+                            prompt = prompt,
+                            temperature = 0.28f,
+                            maxOutputTokens = 8192
+                        )
+                    }
+                    AiProviderMode.OPENROUTER -> {
+                        val key = store.getDecryptedOpenRouterKey()
+                        if (key.isBlank()) throw IllegalStateException("OpenRouter BYOK key missing.")
+                        ByokRestClient.generateWithOpenRouter(
+                            apiKey = key,
+                            modelId = cfg.openRouterModelId,
+                            systemInstruction = bookGradePdfSystemPromptText,
+                            prompt = prompt,
+                            temperature = 0.28f,
+                            maxOutputTokens = 4096
+                        )
+                    }
+                    AiProviderMode.BUILT_IN -> error("Unreachable")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ByokApiException) {
+                val isPermanentByokError = e.httpStatusCode in listOf(401, 402, 403, 404)
+                if (isPermanentByokError && cfg.autoFallbackToBuiltIn) {
+                    Log.w(TAG, "BYOK ${cfg.mode.id} returned HTTP ${e.httpStatusCode}; falling back to Built-in AI")
+                } else {
+                    throw e
+                }
+            } catch (e: Exception) {
+                if (!isRetryableRateLimitOrTransient(e) && cfg.autoFallbackToBuiltIn) {
+                    Log.w(TAG, "BYOK ${cfg.mode.id} non-retryable error; falling back to Built-in AI", e)
+                } else {
+                    throw e
+                }
+            }
+        }
+
+        return executeWithModelFallback(
+            preferLite = !preferDeepStandardModel,
+            standardModel = bookGradePdfModelStandard,
+            liteModel = bookGradePdfModelLite
+        ) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
+            }
+            buffer.toString()
+        }
+    }
+
+    private val bookGradePdfModelStandard: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_STANDARD,
+            generationConfig = generationConfig {
+                temperature = 0.28f
+                maxOutputTokens = 8192
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+            systemInstruction = bookGradePdfSystemInstruction
+        )
+    }
+
+    private val bookGradePdfModelLite: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_LITE,
+            generationConfig = generationConfig {
+                temperature = 0.28f
+                maxOutputTokens = 8192
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+            systemInstruction = bookGradePdfSystemInstruction
+        )
+    }
+
+    private val summaryModelStandard: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_STANDARD,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildSummarySchema()
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+            systemInstruction = literarySystemContent
+        )
+    }
+
+    private val summaryModelLite: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_LITE,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildSummarySchema()
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+            systemInstruction = literarySystemContent
+        )
+    }
+
+    private val lookupModelStandard: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_STANDARD,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildLookupSchema()
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+            systemInstruction = literarySystemContent
+        )
+    }
+
+    private val lookupModelLite: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_LITE,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildLookupSchema()
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+            systemInstruction = literarySystemContent
+        )
+    }
+
+    private val passageStreamModelStandard: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_STANDARD,
+            generationConfig = generationConfig {
+                temperature = 0.25f
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+            systemInstruction = literarySystemContent
+        )
+    }
+
+    private val passageStreamModelLite: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_LITE,
+            generationConfig = generationConfig {
+                temperature = 0.25f
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+            systemInstruction = literarySystemContent
+        )
+    }
+
+    private val tqcModelStandard: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_STANDARD,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildTqcSchema()
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            }
+        )
+    }
+
+    private val tqcModelLite: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_LITE,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildTqcSchema()
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            }
+        )
+    }
+
+    suspend fun translatePage(
+        pageBitmap: Bitmap,
+        bookTitle: String,
+        pageNumber: Int,
+        tone: String,
+        sourceLanguage: String = "auto",
+        targetLanguage: String = "bn",
+        profile: String = "literary",
+        aiSpeed: String = "balanced",
+        previousPageContext: String = "",
+        glossaryMatches: List<GlossaryEntity> = emptyList()
+    ): Result<PageTranslationResult> {
+        val startMs = System.currentTimeMillis()
+        val scaledBitmap = scaleBitmapForAi(pageBitmap)
+        val targetLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val sourceLabel = if (sourceLanguage == LanguageRegistry.AUTO) {
+            "Auto-detected source language"
+        } else {
+            LanguageRegistry.displayName(sourceLanguage, includeNative = true)
+        }
+
+        val toneDirective = when (tone) {
+            "modern" -> "Modern Natural Prose (clear, contemporary, effortless reading flow)"
+            "academic" -> "Academic Precise Register (terminology fidelity and analytical clarity)"
+            else -> "Rich Literary Prose (preserve imagery, metaphors, emotional cadence, and literary beauty)"
+        }
+        val profileDirective = when (profile) {
+            "high_accuracy" -> "High-Accuracy Profile: prioritize exact factual, numeric, and terminological faithfulness."
+            "standard" -> "Standard Profile: balanced everyday clarity and faithful meaning."
+            else -> "Literary Book Profile: book-grade natural literary style tailored for deep readers."
+        }
+        val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+        val contextSection = if (previousPageContext.isNotBlank()) {
+            "\nContext from previous page (maintain narrative continuity): $previousPageContext\n"
+        } else {
+            ""
+        }
+
+        val prompt = """
+            You are BoiPoka Studio v13's master book-grade translator.
+            Book: "$bookTitle", Page ${pageNumber + 1}.
+            Source Language: $sourceLabel
+            Target Language: $targetLabel (STRICTLY write the translation, literaryNotes, and keyVocabulary meanings in $targetLabel).
+            Register: $toneDirective
+            Profile: $profileDirective
+            $glossarySection$contextSection
+            Read the attached PDF page carefully (including scanned text if needed) and produce:
+            1. Clean extracted source text from the page.
+            2. A complete, faithful, context-aware translation in $targetLabel preserving paragraph breaks and numbers.
+            3. Brief literary/cultural notes in $targetLabel highlighting idioms, imagery, or nuances.
+            4. 4 to 6 notable difficult words or phrases from this page with accurate $targetLabel meanings, parts of speech, pronunciation, and short context sentences.
+        """.trimIndent()
+
+        val preferLite = aiSpeed == "fast"
+
+        return try {
+            val rawJson = executeWithModelFallback(
+                preferLite = preferLite,
+                standardModel = translationModelStandard,
+                liteModel = translationModelLite
+            ) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(
+                    content {
+                        image(scaledBitmap)
+                        text(prompt)
+                    }
+                ).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString()
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            if (rawJson.isBlank()) throw IllegalStateException("Gemini returned an empty translation response.")
+            val json = JSONObject(rawJson)
+            val vocabArray = json.optJSONArray("keyVocabulary") ?: JSONArray()
+            val words = buildList {
+                for (i in 0 until vocabArray.length()) {
+                    val item = vocabArray.optJSONObject(i) ?: continue
+                    val word = item.optString("word").trim()
+                    val meaning = item.optString("banglaMeaning").trim()
+                    if (word.isNotBlank() && meaning.isNotBlank()) {
+                        add(
+                            SuggestedWord(
+                                word = word.take(120),
+                                partOfSpeech = item.optString("partOfSpeech").trim().take(40),
+                                banglaMeaning = meaning.take(500),
+                                literaryNote = item.optString("literaryNote").trim().take(1000),
+                                contextSentence = item.optString("contextSentence").trim().take(1000),
+                                pronunciation = item.optString("pronunciation").trim().take(120)
+                            )
+                        )
+                    }
+                }
+            }
+
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + 1,
+                    lastTranslationMs = elapsed
+                )
+            }
+
+            Result.success(
+                PageTranslationResult(
+                    englishExcerpt = json.optString("englishExcerpt").trim().take(8000),
+                    banglaTranslation = json.optString("banglaTranslation").trim().take(12000),
+                    literaryNotes = json.optString("literaryNotes").trim().take(3000),
+                    suggestedWords = words,
+                    latencyMs = elapsed
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Page translation timed out", e)
+            Result.failure(Exception("Translation timed out after 60 seconds. Please check your connection and try again."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Page translation failed", e)
+            Result.failure(formatFriendlyError(e, "Failed to translate page. Please try again."))
+        } finally {
+            if (scaledBitmap !== pageBitmap && !scaledBitmap.isRecycled) {
+                scaledBitmap.recycle()
+            }
+        }
+    }
+
+    suspend fun summarizePage(
+        pageBitmap: Bitmap,
+        bookTitle: String,
+        pageNumber: Int,
+        targetLanguage: String = "bn",
+        depth: String = "concise",
+        aiSpeed: String = "balanced"
+    ): Result<PageSummaryResult> {
+        val startMs = System.currentTimeMillis()
+        val scaledBitmap = scaleBitmapForAi(pageBitmap)
+        val targetLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val depthDirective = if (depth == "detailed") {
+            "DETAILED DEPTH: Provide a rich 6-8 sentence thorough analysis explaining plot/argument nuances, cause-effect, and subtext."
+        } else {
+            "CONCISE DEPTH: Provide a crisp 3-4 sentence focused summary capturing the core idea swiftly."
+        }
+
+        val prompt = """
+            You are BoiPoka Studio v13's literary reading companion.
+            Analyze ONLY this single PDF page (Book: "$bookTitle", Page ${pageNumber + 1}).
+            Target Language: $targetLabel (STRICTLY write headlineBangla, summaryBangla, keyPointsBangla, and keyConcepts in $targetLabel).
+            $depthDirective
+            Produce:
+            1. An evocative short headline in $targetLabel summarizing this page.
+            2. A 1-3 word mood/tone label for this page.
+            3. A cohesive summary in $targetLabel matching the requested depth.
+            4. 3-5 concise bullet takeaways in $targetLabel.
+            5. 3-5 key concepts or motifs from this page.
+            6. One crisp English anchor takeaway sentence.
+        """.trimIndent()
+
+        val preferLite = aiSpeed == "fast"
+
+        return try {
+            val response = executeWithModelFallback(
+                preferLite = preferLite,
+                standardModel = summaryModelStandard,
+                liteModel = summaryModelLite
+            ) { model ->
+                model.generateContent(
+                    content {
+                        image(scaledBitmap)
+                        text(prompt)
+                    }
+                )
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val rawJson = response.text ?: throw IllegalStateException("Gemini returned an empty summary response.")
+            val json = JSONObject(rawJson)
+            val pointsArray = json.optJSONArray("keyPointsBangla") ?: JSONArray()
+            val points = (0 until pointsArray.length())
+                .mapNotNull { pointsArray.optString(it).trim().takeIf(String::isNotBlank) }
+                .take(10)
+            val conceptsArray = json.optJSONArray("keyConcepts") ?: JSONArray()
+            val concepts = (0 until conceptsArray.length())
+                .mapNotNull { conceptsArray.optString(it).trim().takeIf(String::isNotBlank) }
+                .take(8)
+
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + 1,
+                    lastTranslationMs = elapsed
+                )
+            }
+
+            Result.success(
+                PageSummaryResult(
+                    headlineBangla = json.optString("headlineBangla").trim().take(300),
+                    mood = json.optString("mood").trim().take(60),
+                    summaryBangla = json.optString("summaryBangla").trim().take(4000),
+                    keyPointsBangla = points,
+                    keyConcepts = concepts,
+                    englishTakeaway = json.optString("englishTakeaway").trim().take(500),
+                    latencyMs = elapsed
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Page summarization timed out", e)
+            Result.failure(Exception("Summarization timed out after 60 seconds. Please try again."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Page summarization failed", e)
+            Result.failure(formatFriendlyError(e, "Failed to summarize page. Please try again."))
+        } finally {
+            if (scaledBitmap !== pageBitmap && !scaledBitmap.isRecycled) {
+                scaledBitmap.recycle()
+            }
+        }
+    }
+
+    /**
+     * Text-First Fast Full-Page Translation (2-3x faster than image upload for digital PDFs).
+     * Automatically skips echoing englishExcerpt since the app already extracted it cleanly.
+     */
+    suspend fun translatePageFromText(
+        extractedText: String,
+        bookTitle: String,
+        pageNumber: Int,
+        tone: String,
+        sourceLanguage: String = "auto",
+        targetLanguage: String = "bn",
+        profile: String = "literary",
+        aiSpeed: String = "balanced",
+        previousPageContext: String = "",
+        glossaryMatches: List<GlossaryEntity> = emptyList()
+    ): Result<PageTranslationResult> {
+        val cleanSource = extractedText.trim().take(7500)
+        val startMs = System.currentTimeMillis()
+        val targetLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val sourceLabel = if (sourceLanguage == LanguageRegistry.AUTO) {
+            "Auto-detected source language"
+        } else {
+            LanguageRegistry.displayName(sourceLanguage, includeNative = true)
+        }
+        val toneDirective = when (tone) {
+            "modern" -> "Modern Natural Prose (clear, contemporary, effortless reading flow)"
+            "academic" -> "Academic Precise Register (terminology fidelity and analytical clarity)"
+            else -> "Rich Literary Prose (preserve imagery, metaphors, emotional cadence, and literary beauty)"
+        }
+        val profileDirective = when (profile) {
+            "high_accuracy" -> "High-Accuracy Profile: prioritize exact factual, numeric, and terminological faithfulness."
+            "standard" -> "Standard Profile: balanced everyday clarity and faithful meaning."
+            else -> "Literary Book Profile: book-grade natural literary style tailored for deep readers."
+        }
+        val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+        val contextSection = if (previousPageContext.isNotBlank()) {
+            "\nPrevious page context (maintain narrative continuity): $previousPageContext\n"
+        } else ""
+
+        val prompt = """
+            Book: "$bookTitle", Page ${pageNumber + 1}.
+            Source: $sourceLabel -> Target: $targetLabel (write translation, literaryNotes, and keyVocabulary meanings STRICTLY in $targetLabel).
+            Register: $toneDirective | $profileDirective
+            $glossarySection$contextSection
+            Page Text:
+            "$cleanSource"
+            
+            Return JSON with:
+            1. banglaTranslation: complete, faithful, natural translation preserving paragraph breaks and numbers.
+            2. literaryNotes: 1-2 crisp sentences on notable imagery, idioms, or tone.
+            3. keyVocabulary: 4-6 notable hard words/phrases with meanings, POS, pronunciation, and short context.
+        """.trimIndent()
+
+        val preferLite = aiSpeed != "deep"
+
+        return try {
+            val rawJson = executeWithModelFallback(
+                preferLite = preferLite,
+                standardModel = textTranslationModelStandard,
+                liteModel = textTranslationModelLite
+            ) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString()
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            if (rawJson.isBlank()) throw IllegalStateException("Gemini returned an empty translation response.")
+            val json = JSONObject(rawJson)
+            val vocabArray = json.optJSONArray("keyVocabulary") ?: JSONArray()
+            val words = buildList {
+                for (i in 0 until vocabArray.length()) {
+                    val item = vocabArray.optJSONObject(i) ?: continue
+                    val word = item.optString("word").trim()
+                    val meaning = item.optString("banglaMeaning").trim()
+                    if (word.isNotBlank() && meaning.isNotBlank()) {
+                        add(
+                            SuggestedWord(
+                                word = word.take(120),
+                                partOfSpeech = item.optString("partOfSpeech").trim().take(40),
+                                banglaMeaning = meaning.take(500),
+                                literaryNote = item.optString("literaryNote").trim().take(1000),
+                                contextSentence = item.optString("contextSentence").trim().take(1000),
+                                pronunciation = item.optString("pronunciation").trim().take(120)
+                            )
+                        )
+                    }
+                }
+            }
+
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + 1,
+                    lastTranslationMs = elapsed
+                )
+            }
+
+            Result.success(
+                PageTranslationResult(
+                    englishExcerpt = cleanSource,
+                    banglaTranslation = json.optString("banglaTranslation").trim().take(12000),
+                    literaryNotes = json.optString("literaryNotes").trim().take(3000),
+                    suggestedWords = words,
+                    latencyMs = elapsed
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Text-first page translation timed out", e)
+            Result.failure(Exception("Translation timed out after 60 seconds. Please check your connection and try again."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Text-first page translation failed", e)
+            Result.failure(formatFriendlyError(e, "Failed to translate page. Please try again."))
+        }
+    }
+
+    /**
+     * Dedicated Publisher-Grade Book Translation for English -> Bangla PDF conversion.
+     *
+     * Uses Gemini 4 Hydrogen ([MODEL_STANDARD]) with automatic failover to [MODEL_LITE],
+     * injects matched Book + Global Glossary terms, carries rolling previous-page narrative
+     * context for seamless pronoun/honorific continuity, and outputs pure clean Bengali book
+     * prose with ZERO JSON/vocabulary token waste so even dense 600+ word pages translate in full.
+     */
+    suspend fun translatePageForBanglaBookPdf(
+        extractedText: String,
+        bookTitle: String,
+        pageNumber: Int,
+        tone: String = "literary",
+        previousPageContext: String = "",
+        glossaryMatches: List<GlossaryEntity> = emptyList(),
+        preferDeepStandardModel: Boolean = true,
+        forceBuiltInFallback: Boolean = false,
+        onChunkProgress: (suspend (chunkIndexOneBased: Int, totalChunks: Int) -> Unit)? = null
+    ): Result<String> {
+        val cleanSource = extractedText.trim()
+        if (cleanSource.isBlank()) {
+            return Result.failure(IllegalArgumentException("Page text is empty."))
+        }
+        val startMs = System.currentTimeMillis()
+        val toneDirective = buildBookPdfToneDirective(tone)
+        val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+        val chunks = splitTextIntoBookChunks(cleanSource, BOOK_PDF_MAX_CHUNK_CHARS)
+
+        return try {
+            val translatedParts = ArrayList<String>(chunks.size)
+            var rollingContext = previousPageContext.takeLast(420)
+
+            for ((idx, chunkText) in chunks.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                if (chunks.size > 1) {
+                    onChunkProgress?.invoke(idx + 1, chunks.size)
+                    if (idx > 0) {
+                        delay(BOOK_PDF_SUBCHUNK_DELAY_MS)
+                    }
+                }
+                val chunkLabel = if (chunks.size > 1) {
+                    "Page ${pageNumber + 1} (Part ${idx + 1} of ${chunks.size})"
+                } else {
+                    "Page ${pageNumber + 1}"
+                }
+                val continuitySection = if (rollingContext.isNotBlank()) {
+                    "\nPrevious translated ending (strictly maintain narrative flow, character honorifics তুমি/আপনি, and pronoun continuity):\n\"$rollingContext\"\n"
+                } else ""
+
+                val prompt = """
+                    Book: "$bookTitle" — $chunkLabel
+                    Style: $toneDirective
+                    $glossarySection$continuitySection
+                    Strict Book-Grade Requirements:
+                    1. Translate EVERY sentence and paragraph below completely into publication-quality Bengali (বাংলা). Do NOT omit, skip, or summarize any sentence.
+                    2. Keep natural Bengali sentence structure and idioms (avoid literal robotic English word order).
+                    3. Preserve exact paragraph breaks (blank line between paragraphs), chapter/section titles on their own lines, dialogue quotes (“...”), lists, dates, and numbers.
+                    4. Output ONLY the clean Bengali translation text—no markdown (** or ##), no "পৃষ্ঠা" header, no translator notes.
+
+                    Source Text:
+                    $chunkText
+                """.trimIndent()
+
+                val rawText = generateBookGradeProseViaActiveProvider(
+                    prompt = prompt,
+                    preferDeepStandardModel = preferDeepStandardModel,
+                    forceBuiltInFallback = forceBuiltInFallback
+                )
+                val cleaned = cleanBookGradeBanglaProse(rawText)
+                if (cleaned.isBlank()) {
+                    throw IllegalStateException("AI returned an empty book-grade translation.")
+                }
+                translatedParts.add(cleaned)
+                rollingContext = cleaned.takeLast(420)
+            }
+
+            val finalTranslation = translatedParts.joinToString("\n\n").trim()
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + chunks.size,
+                    lastTranslationMs = elapsed
+                )
+            }
+            Result.success(finalTranslation)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Book-grade Bangla PDF page translation failed on page ${pageNumber + 1}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Multi-Page Smart Batching for short consecutive PDF pages (e.g. 2–3 short pages <= 3,800 chars):
+     * Translates all pages in a single Book-Grade AI request with strict `<<<PAGE_N>>> ... <<<END_PAGE_N>>>`
+     * delimiters so short-page books make 2–3× fewer API calls, run faster, and avoid 429 RPM bursts.
+     * Returns [BatchParseFallbackException] if any page marker is missing so the caller can fall back cleanly.
+     */
+    suspend fun translateBatchedPagesForBanglaBookPdf(
+        pages: List<BanglaPdfBatchPageInput>,
+        bookTitle: String,
+        tone: String = "literary",
+        previousPageContext: String = "",
+        glossaryMatches: List<GlossaryEntity> = emptyList(),
+        preferDeepStandardModel: Boolean = true,
+        forceBuiltInFallback: Boolean = false
+    ): Result<Map<Int, String>> {
+        if (pages.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Batch is empty."))
+        }
+        val startMs = System.currentTimeMillis()
+        val toneDirective = buildBookPdfToneDirective(tone)
+        val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+        val continuitySection = if (previousPageContext.isNotBlank()) {
+            "\nPrevious translated ending (strictly maintain narrative flow, character honorifics তুমি/আপনি, and pronoun continuity):\n\"${previousPageContext.takeLast(420)}\"\n"
+        } else ""
+
+        val pagesPayload = buildString {
+            pages.forEach { item ->
+                val pNum = item.pageZero + 1
+                appendLine("<<<PAGE_$pNum>>>")
+                appendLine(item.sourceText.trim())
+                appendLine("<<<END_PAGE_$pNum>>>")
+                appendLine()
+            }
+        }.trim()
+
+        val pageRangeLabel = if (pages.size == 1) {
+            "Page ${pages.first().pageZero + 1}"
+        } else {
+            "Pages ${pages.first().pageZero + 1}–${pages.last().pageZero + 1}"
+        }
+
+        val prompt = """
+            Book: "$bookTitle" — $pageRangeLabel (Batched Book-Grade Translation)
+            Style: $toneDirective
+            $glossarySection$continuitySection
+            Strict Book-Grade Multi-Page Requirements:
+            1. Translate EVERY sentence and paragraph inside each <<<PAGE_N>>> ... <<<END_PAGE_N>>> block completely into publication-quality Bengali (বাংলা). Do NOT omit, merge, or summarize any page.
+            2. Keep natural Bengali sentence structure and idioms with smooth continuity across consecutive pages.
+            3. Preserve exact paragraph breaks, headings, dialogue quotes (“...”), lists, dates, and numbers.
+            4. CRITICAL FORMAT: Wrap each translated page with the EXACT SAME markers:
+               <<<PAGE_N>>>
+               [pure Bengali translation of page N — no markdown ** or ##, no extra headers]
+               <<<END_PAGE_N>>>
+               Output ONLY the marked page blocks and nothing else.
+
+            Source Pages:
+            $pagesPayload
+        """.trimIndent()
+
+        return try {
+            val rawText = generateBookGradeProseViaActiveProvider(
+                prompt = prompt,
+                preferDeepStandardModel = preferDeepStandardModel,
+                forceBuiltInFallback = forceBuiltInFallback
+            )
+            val expectedOneBased = pages.map { it.pageZero + 1 }
+            val parsedOneBased = parseBatchedPagesResponse(rawText, expectedOneBased)
+                ?: return Result.failure(
+                    BatchParseFallbackException("Batch markers incomplete for $pageRangeLabel; falling back to per-page translation.")
+                )
+
+            val cleanedByZero = LinkedHashMap<Int, String>(pages.size)
+            for (item in pages) {
+                val rawPage = parsedOneBased[item.pageZero + 1].orEmpty()
+                val cleaned = cleanBookGradeBanglaProse(rawPage)
+                if (cleaned.isBlank()) {
+                    return Result.failure(
+                        BatchParseFallbackException("Empty cleaned translation in batch for page ${item.pageZero + 1}.")
+                    )
+                }
+                cleanedByZero[item.pageZero] = cleaned
+            }
+
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + 1,
+                    lastTranslationMs = elapsed
+                )
+            }
+            Result.success(cleanedByZero)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Book-grade batched Bangla PDF translation failed for $pageRangeLabel", e)
+            Result.failure(e)
+        }
+    }
+
+    private fun buildBookPdfToneDirective(tone: String): String = when (tone.lowercase()) {
+        "modern" -> "আধুনিক ও সাবলীল প্রমিত চলিত বাংলা (Modern Natural Book Prose — clear, engaging, effortless readability for non-fiction & contemporary books)"
+        "academic" -> "নির্ভুল ও বিশ্লেষণাত্মক একাডেমিক বাংলা (Academic Precise Register — preserve technical terminology, exact concepts, and scholarly precision)"
+        else -> "সমৃদ্ধ সাহিত্যিক প্রমিত চলিত বাংলা (Rich Literary Book Prose — preserve metaphors, atmosphere, emotional cadence, dialogues, and literary beauty)"
+    }
+
+    internal fun cleanBookGradeBanglaProse(raw: String): String {
+        val stripped = raw
+            .replace("\r\n", "\n")
+            .trim()
+            .replace(Regex("^```[a-zA-Z]*\\s*"), "")
+            .replace(Regex("```\\s*$"), "")
+            .trim()
+            .replace(Regex("^(?:বাংলা অনুবাদ|অনুবাদ|Translation|Bengali Translation)\\s*[:：\\-]\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("(?m)^#{1,6}\\s+"), "")
+            .replace("**", "")
+            .replace("__", "")
+            .replace(Regex("\\*([^*\\n]+)\\*"), "$1")
+            .replace(Regex("\n{3,}"), "\n\n")
+            .trim()
+        return stripped
+    }
+
+    /**
+     * Ultra-Fast Audiobook Translation Stream:
+     * Uses gemini-3.5-flash-lite (ThinkingLevel.MINIMAL) first, outputting ONLY clean spoken-ready
+     * target-language prose (no JSON/vocabulary/commentary overhead) and emitting each completed
+     * sentence immediately via [onSentenceReady] so audiobook narration starts in ~1 second instead
+     * of waiting for the entire page to finish translating.
+     */
+    suspend fun translatePageForAudiobookStream(
+        extractedText: String,
+        bookTitle: String,
+        pageNumber: Int,
+        tone: String = "literary",
+        sourceLanguage: String = "auto",
+        targetLanguage: String = "bn",
+        glossaryMatches: List<GlossaryEntity> = emptyList(),
+        onSentenceReady: suspend (String) -> Unit = {}
+    ): Result<String> {
+        val cleanSource = extractedText.trim().take(7500)
+        if (cleanSource.isBlank()) {
+            return Result.failure(IllegalArgumentException("No text to translate for audiobook."))
+        }
+        val startMs = System.currentTimeMillis()
+        val targetLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val sourceLabel = if (sourceLanguage == LanguageRegistry.AUTO) {
+            "Auto-detected source"
+        } else {
+            LanguageRegistry.displayName(sourceLanguage, includeNative = true)
+        }
+        val toneHint = when (tone) {
+            "modern" -> "clear, natural modern spoken prose"
+            "academic" -> "clear, precise spoken prose"
+            else -> "warm, natural literary audiobook prose"
+        }
+        val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+        val prompt = """
+            Translate this book page from $sourceLabel into natural $targetLabel ($toneHint) ready to be read aloud as an audiobook.
+            Book: "$bookTitle" (Page ${pageNumber + 1}).
+            $glossarySection
+            Rules: Output ONLY the faithful, complete $targetLabel translation. No headings, no notes, no JSON, no markdown, no extra labels. End sentences cleanly with proper punctuation (use '।' for Bangla).
+
+            Text:
+            $cleanSource
+        """.trimIndent()
+
+        return try {
+            val emittedSentences = mutableListOf<String>()
+            val fullTranslation = executeWithModelFallback(
+                preferLite = true,
+                standardModel = passageStreamModelStandard,
+                liteModel = passageStreamModelLite
+            ) { model ->
+                emittedSentences.clear()
+                val fullBuffer = StringBuilder()
+                val pending = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        fullBuffer.append(delta)
+                        pending.append(delta)
+                        val readyList = drainCompleteAudiobookSentences(pending)
+                        for (sentence in readyList) {
+                            emittedSentences.add(sentence)
+                            onSentenceReady(sentence)
+                        }
+                    }
+                }
+                val tail = pending.toString().trim()
+                if (tail.isNotBlank()) {
+                    emittedSentences.add(tail)
+                    onSentenceReady(tail)
+                }
+                fullBuffer.toString().trim()
+            }
+
+            if (fullTranslation.isBlank()) {
+                return Result.failure(IllegalStateException("Gemini returned an empty audiobook translation."))
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + 1,
+                    lastTranslationMs = elapsed
+                )
+            }
+            Result.success(fullTranslation)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Audiobook fast translation timed out", e)
+            Result.failure(Exception("Audiobook translation timed out. Please try again."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Audiobook fast translation failed", e)
+            Result.failure(formatFriendlyError(e, "Failed to translate page for audiobook."))
+        }
+    }
+
+    /**
+     * Exact 1-to-1 PDF-Sentence-Aligned Streaming Audiobook Translation:
+     * Sends numbered PDF sentences (`[pdfId] sentence`) to Gemini Flash-Lite (MINIMAL thinking)
+     * and streams back `[pdfId] natural spoken Bangla` line-by-line so the highlighted PDF line
+     * ALWAYS matches the exact sentence currently being spoken — with zero lag or index drift.
+     */
+    suspend fun translateAlignedSentencesForAudiobookStream(
+        indexedSentences: List<Pair<Int, String>>,
+        bookTitle: String,
+        pageNumber: Int,
+        tone: String = "literary",
+        sourceLanguage: String = "auto",
+        targetLanguage: String = "bn",
+        glossaryMatches: List<GlossaryEntity> = emptyList(),
+        onAlignedSentenceReady: suspend (pdfSentenceId: Int, translatedText: String) -> Unit = { _, _ -> }
+    ): Result<AlignedAudiobookTranslation> {
+        val cleanItems = indexedSentences
+            .map { (id, text) -> id to text.replace(Regex("\\s+"), " ").trim() }
+            .filter { it.second.isNotBlank() }
+        if (cleanItems.isEmpty()) {
+            return Result.failure(IllegalArgumentException("No readable sentences to translate for audiobook."))
+        }
+
+        val startMs = System.currentTimeMillis()
+        val targetLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val sourceLabel = if (sourceLanguage == LanguageRegistry.AUTO) {
+            "Auto-detected source"
+        } else {
+            LanguageRegistry.displayName(sourceLanguage, includeNative = true)
+        }
+        val toneHint = when (tone) {
+            "modern" -> "clear, natural modern spoken prose"
+            "academic" -> "clear, precise spoken prose"
+            else -> "warm, natural literary audiobook prose"
+        }
+        val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+        val numberedInput = buildString {
+            var totalChars = 0
+            for ((id, text) in cleanItems) {
+                val line = "[$id] $text\n"
+                if (totalChars + line.length > 7600 && totalChars > 0) break
+                append(line)
+                totalChars += line.length
+            }
+        }.trimEnd()
+
+        val orderedIds = cleanItems.map { it.first }
+        val prompt = """
+            Translate each numbered sentence from $sourceLabel into natural spoken $targetLabel ($toneHint) for an audiobook.
+            Book: "$bookTitle" (Page ${pageNumber + 1}).
+            $glossarySection
+            STRICT ALIGNMENT RULES:
+            - Output EXACTLY ONE line for each numbered input item, in the EXACT SAME ORDER.
+            - Start EVERY output line with its EXACT matching tag [ID] followed by a space and the $targetLabel translation (example: [${orderedIds.first()}] বাংলা অনুবাদ।).
+            - Never merge two [ID] lines into one, never split one [ID] across multiple lines, never skip an [ID], and never output headings, notes, JSON, or markdown.
+
+            Sentences:
+            $numberedInput
+        """.trimIndent()
+
+        return try {
+            val alignedPairs = mutableListOf<Pair<Int, String>>()
+            val fullClean = executeWithModelFallback(
+                preferLite = true,
+                standardModel = passageStreamModelStandard,
+                liteModel = passageStreamModelLite
+            ) { model ->
+                alignedPairs.clear()
+                val pending = StringBuilder()
+                val cursor = IntArray(1) { 0 }
+                model.generateContentStream(prompt).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        pending.append(delta)
+                        val ready = drainCompleteAlignedAudiobookLines(pending, orderedIds, cursor)
+                        for ((pdfId, translatedLine) in ready) {
+                            alignedPairs.add(pdfId to translatedLine)
+                            onAlignedSentenceReady(pdfId, translatedLine)
+                        }
+                    }
+                }
+                val tail = pending.toString().trim()
+                if (tail.isNotBlank()) {
+                    parseAlignedAudiobookLine(tail, orderedIds, cursor)?.let { (pdfId, translatedLine) ->
+                        alignedPairs.add(pdfId to translatedLine)
+                        onAlignedSentenceReady(pdfId, translatedLine)
+                    }
+                }
+                alignedPairs.joinToString(" ") { it.second }.trim()
+            }
+
+            if (fullClean.isBlank() || alignedPairs.isEmpty()) {
+                return Result.failure(IllegalStateException("Gemini returned an empty aligned audiobook translation."))
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + 1,
+                    lastTranslationMs = elapsed
+                )
+            }
+            Result.success(
+                AlignedAudiobookTranslation(
+                    fullCleanTranslation = fullClean,
+                    alignedPairs = alignedPairs.toList()
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Aligned audiobook fast translation timed out", e)
+            Result.failure(Exception("Audiobook translation timed out. Please try again."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Aligned audiobook fast translation failed", e)
+            Result.failure(formatFriendlyError(e, "Failed to translate page for audiobook."))
+        }
+    }
+
+    /**
+     * Text-First Fast Single-Page Summary (skips image upload when digital PDF text is readable).
+     */
+    suspend fun summarizePageFromText(
+        extractedText: String,
+        bookTitle: String,
+        pageNumber: Int,
+        targetLanguage: String = "bn",
+        depth: String = "concise",
+        aiSpeed: String = "balanced"
+    ): Result<PageSummaryResult> {
+        val cleanSource = extractedText.trim().take(7500)
+        val startMs = System.currentTimeMillis()
+        val targetLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val depthDirective = if (depth == "detailed") {
+            "DETAILED DEPTH: Provide a rich 6-8 sentence thorough analysis explaining plot/argument nuances, cause-effect, and subtext."
+        } else {
+            "CONCISE DEPTH: Provide a crisp 3-4 sentence focused summary capturing the core idea swiftly."
+        }
+
+        val prompt = """
+            Analyze ONLY this single book page (Book: "$bookTitle", Page ${pageNumber + 1}).
+            Target Language: $targetLabel (write headlineBangla, summaryBangla, keyPointsBangla, and keyConcepts STRICTLY in $targetLabel).
+            $depthDirective
+            
+            Page Text:
+            "$cleanSource"
+        """.trimIndent()
+
+        val preferLite = aiSpeed != "deep"
+
+        return try {
+            val response = executeWithModelFallback(
+                preferLite = preferLite,
+                standardModel = summaryModelStandard,
+                liteModel = summaryModelLite
+            ) { model ->
+                model.generateContent(prompt)
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val rawJson = response.text ?: throw IllegalStateException("Gemini returned an empty summary response.")
+            val json = JSONObject(rawJson)
+            val pointsArray = json.optJSONArray("keyPointsBangla") ?: JSONArray()
+            val points = (0 until pointsArray.length())
+                .mapNotNull { pointsArray.optString(it).trim().takeIf(String::isNotBlank) }
+                .take(10)
+            val conceptsArray = json.optJSONArray("keyConcepts") ?: JSONArray()
+            val concepts = (0 until conceptsArray.length())
+                .mapNotNull { conceptsArray.optString(it).trim().takeIf(String::isNotBlank) }
+                .take(8)
+
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + 1,
+                    lastTranslationMs = elapsed
+                )
+            }
+
+            Result.success(
+                PageSummaryResult(
+                    headlineBangla = json.optString("headlineBangla").trim().take(300),
+                    mood = json.optString("mood").trim().take(60),
+                    summaryBangla = json.optString("summaryBangla").trim().take(4000),
+                    keyPointsBangla = points,
+                    keyConcepts = concepts,
+                    englishTakeaway = json.optString("englishTakeaway").trim().take(500),
+                    latencyMs = elapsed
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Text-first summarization timed out", e)
+            Result.failure(Exception("Summarization timed out after 60 seconds. Please try again."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Text-first summarization failed", e)
+            Result.failure(formatFriendlyError(e, "Failed to summarize page. Please try again."))
+        }
+    }
+
+    internal fun buildLookupPrompt(
+        queryText: String,
+        contextSentence: String,
+        bookTitle: String,
+        sourceLanguage: String,
+        targetLanguage: String,
+        profile: String,
+        simplify: Boolean,
+        glossaryMatches: List<GlossaryEntity>
+    ): String {
+        val targetLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val sourceLabel = if (sourceLanguage == LanguageRegistry.AUTO) {
+            "Auto-detected source language"
+        } else {
+            LanguageRegistry.displayName(sourceLanguage, includeNative = true)
+        }
+        val isPassage = queryText.trim().contains(' ')
+        val profileRule = when {
+            simplify -> "SIMPLIFY MODE: Rewrite into crystal-clear, warm, natural everyday $targetLabel that is effortless to read without losing any meaning."
+            profile == "high_accuracy" -> "HIGH-ACCURACY PROFILE: Preserve exact facts, terminology, names, numbers, and grammatical relations."
+            profile == "standard" -> "STANDARD PROFILE: Natural, clear, accurate everyday $targetLabel."
+            else -> "LITERARY BOOK PROFILE: Expressive, graceful, published-book $targetLabel prose capturing tone, idioms, and emotional cadence with flawless grammar."
+        }
+        val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+        val contextBlock = if (contextSentence.isNotBlank() && !contextSentence.equals(queryText, ignoreCase = true)) {
+            "Surrounding sentence context: \"$contextSentence\"\n"
+        } else {
+            ""
+        }
+
+        return if (isPassage) {
+            """
+                Task: Translate this literary passage/sentence from $sourceLabel into natural, grammatically flawless $targetLabel.
+                Book: "$bookTitle"
+                $profileRule
+                $glossarySection$contextBlock
+                Passage to translate:
+                "$queryText"
+
+                Requirements:
+                - Verify every grammatical relationship, postposition (e.g., Bangla উদ্দেশে / প্রতি / জন্য), tense, subject, and object so the meaning is 100% accurate and natural.
+                - Do NOT omit any phrase, name, or modifier; transliterate proper names naturally into $targetLabel script.
+                - Set "partOfSpeech" to "passage".
+                - Set "translatedText" to the polished, faithful $targetLabel translation.
+                - Set "coreMeanings" to 1-3 key phrases/idioms from the passage with their $targetLabel sense (or empty if straightforward).
+                - Set "literaryNote" to one crisp sentence in $targetLabel noting the emotional tone, cultural reference, or idiom (if notable).
+                - Set "contextSentence" to the original passage.
+            """.trimIndent()
+        } else {
+            """
+                Task: Translate and explain the single word "$queryText" from $sourceLabel into natural $targetLabel for a reader of "$bookTitle".
+                $profileRule
+                $glossarySection$contextBlock
+                Requirements:
+                - Set "translatedText" to the EXACT contextual meaning in $targetLabel that fits the surrounding sentence above (if provided).
+                - Set "coreMeanings" to 2-4 core dictionary meanings in $targetLabel.
+                - Set "partOfSpeech" to the accurate English part of speech in this context (noun, verb, adjective, preposition, etc.).
+                - Set "pronunciation" to a clear phonetic guide / IPA.
+                - Set "literaryNote" to one concise sentence in $targetLabel explaining how this word works in this specific sentence or its literary register.
+                - Set "contextSentence" to a short natural sentence in $sourceLabel illustrating the word.
+            """.trimIndent()
+        }
+    }
+
+    internal fun buildStreamingPassagePrompt(
+        queryText: String,
+        contextSentence: String,
+        bookTitle: String,
+        sourceLanguage: String,
+        targetLanguage: String,
+        profile: String,
+        simplify: Boolean,
+        glossaryMatches: List<GlossaryEntity>
+    ): String {
+        val targetLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val sourceLabel = if (sourceLanguage == LanguageRegistry.AUTO) {
+            "Auto-detected source language"
+        } else {
+            LanguageRegistry.displayName(sourceLanguage, includeNative = true)
+        }
+        val profileRule = when {
+            simplify -> "SIMPLIFY MODE: Rewrite into crystal-clear, warm, natural everyday $targetLabel."
+            profile == "high_accuracy" -> "HIGH-ACCURACY: Preserve exact facts, names, numbers, and grammar."
+            profile == "standard" -> "STANDARD: Natural, clear, accurate everyday $targetLabel."
+            else -> "LITERARY BOOK PROSE: Expressive, graceful, published-book $targetLabel prose with accurate grammar and postpositions."
+        }
+        val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+        val contextBlock = if (contextSentence.isNotBlank() && !contextSentence.equals(queryText, ignoreCase = true)) {
+            "Context: \"$contextSentence\"\n"
+        } else ""
+
+        return """
+            Translate this passage from $sourceLabel into natural, grammatically flawless $targetLabel (Book: "$bookTitle").
+            $profileRule
+            $glossarySection$contextBlock
+            Passage:
+            "$queryText"
+            
+            Output format (STRICT — do NOT repeat the source English text, no markdown fences, no intro):
+            1. Write ONLY the complete polished $targetLabel translation directly first.
+            2. If there is a notable idiom, cultural term, or emotional nuance, append a new line with exact marker "$STREAM_NOTE_DELIMITER" followed by ONE short sentence in $targetLabel.
+        """.trimIndent()
+    }
+
+    suspend fun lookupWordOrPassage(
+        queryText: String,
+        contextSentence: String,
+        bookTitle: String,
+        sourceLanguage: String = "auto",
+        targetLanguage: String = "bn",
+        profile: String = "literary",
+        simplify: Boolean = false,
+        aiSpeed: String = "balanced",
+        glossaryMatches: List<GlossaryEntity> = emptyList(),
+        forceRefresh: Boolean = false,
+        onStreamPartial: ((String) -> Unit)? = null
+    ): Result<LookupAiResult> {
+        val startMs = System.currentTimeMillis()
+        val normalizedQuery = queryText.trim().lowercase()
+        val isPassage = normalizedQuery.contains(' ')
+        val cacheKey = buildLookupCacheKey(
+            queryText = queryText,
+            contextSentence = contextSentence,
+            sourceLanguage = sourceLanguage,
+            targetLanguage = targetLanguage,
+            profile = profile,
+            simplify = simplify,
+            glossaryMatches = glossaryMatches
+        )
+        if (!forceRefresh) {
+            getCachedLookupAsync(
+                cacheKey = cacheKey,
+                normalizedQuery = normalizedQuery,
+                targetLanguage = targetLanguage,
+                profile = profile,
+                simplify = simplify,
+                allowCrossContextMatch = glossaryMatches.isEmpty() && (isPassage || contextSentence.isBlank())
+            )?.let { cached ->
+                recordCacheHit()
+                return Result.success(cached.copy(latencyMs = 1L))
+            }
+        }
+
+        // FAST LIVE STREAMING PATH for multi-word passages (0.5-0.9s time-to-first-word, no JSON blocking, no echoed source text!)
+        if (isPassage && onStreamPartial != null) {
+            val streamPrompt = buildStreamingPassagePrompt(
+                queryText = queryText,
+                contextSentence = contextSentence,
+                bookTitle = bookTitle,
+                sourceLanguage = sourceLanguage,
+                targetLanguage = targetLanguage,
+                profile = profile,
+                simplify = simplify,
+                glossaryMatches = glossaryMatches
+            )
+            val preferLite = aiSpeed != "deep"
+            return try {
+                val rawAccumulated = executeWithModelFallback(
+                    preferLite = preferLite,
+                    standardModel = passageStreamModelStandard,
+                    liteModel = passageStreamModelLite
+                ) { model ->
+                    val sb = StringBuilder()
+                    model.generateContentStream(streamPrompt).collect { chunk ->
+                        val piece = chunk.text
+                        if (!piece.isNullOrEmpty()) {
+                            sb.append(piece)
+                            val liveDisplay = extractStreamingTranslationDisplay(sb.toString())
+                            if (liveDisplay.isNotBlank()) {
+                                onStreamPartial(liveDisplay)
+                            }
+                        }
+                    }
+                    sb.toString()
+                }
+                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                val (finalTranslation, finalNote) = parseStreamingPassageResponse(rawAccumulated)
+                if (finalTranslation.isBlank()) {
+                    throw IllegalStateException("Gemini returned an empty translation response.")
+                }
+
+                _perfMetrics.update {
+                    it.copy(
+                        totalAiCalls = it.totalAiCalls + 1,
+                        lastTranslationMs = elapsed
+                    )
+                }
+
+                val lookupResult = LookupAiResult(
+                    word = queryText.trim().take(240),
+                    partOfSpeech = "passage",
+                    translatedText = finalTranslation.take(3000),
+                    coreMeanings = emptyList(),
+                    literaryNote = finalNote.take(1200),
+                    contextSentence = contextSentence.ifBlank { queryText }.take(1000),
+                    pronunciation = "",
+                    latencyMs = elapsed
+                )
+                putCachedLookup(
+                    cacheKey = cacheKey,
+                    result = lookupResult,
+                    sourceLanguage = sourceLanguage,
+                    targetLanguage = targetLanguage,
+                    profile = profile,
+                    simplify = simplify
+                )
+                Result.success(lookupResult)
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "Streaming passage lookup timed out", e)
+                Result.failure(Exception("Translation timed out. Please try again."))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Streaming passage lookup failed", e)
+                Result.failure(formatFriendlyError(e, "Translation failed. Please try again."))
+            }
+        }
+
+        val prompt = buildLookupPrompt(
+            queryText = queryText,
+            contextSentence = contextSentence,
+            bookTitle = bookTitle,
+            sourceLanguage = sourceLanguage,
+            targetLanguage = targetLanguage,
+            profile = profile,
+            simplify = simplify,
+            glossaryMatches = glossaryMatches
+        )
+
+        // Single-word lookups use ultra-fast Gemini 3.5 Flash-Lite with MINIMAL thinking (Deep mode uses gemini-4-hydrogen first)
+        val preferLite = aiSpeed != "deep"
+
+        return try {
+            val response = executeWithModelFallback(
+                preferLite = preferLite,
+                standardModel = lookupModelStandard,
+                liteModel = lookupModelLite
+            ) { model ->
+                model.generateContent(prompt)
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val rawJson = response.text ?: throw IllegalStateException("Gemini returned an empty lookup response.")
+            val json = JSONObject(rawJson)
+            val meaningsArr = json.optJSONArray("coreMeanings") ?: JSONArray()
+            val meanings = (0 until meaningsArr.length())
+                .mapNotNull { meaningsArr.optString(it).trim().takeIf(String::isNotBlank) }
+                .take(5)
+
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + 1,
+                    lastTranslationMs = elapsed
+                )
+            }
+
+            val lookupResult = LookupAiResult(
+                word = queryText.trim().take(240),
+                partOfSpeech = json.optString("partOfSpeech").trim().ifBlank { if (isPassage) "passage" else "word" }.take(40),
+                translatedText = json.optString("translatedText").trim().take(3000),
+                coreMeanings = meanings,
+                literaryNote = json.optString("literaryNote").trim().take(1200),
+                contextSentence = json.optString("contextSentence").trim().ifBlank { contextSentence }.take(1000),
+                pronunciation = json.optString("pronunciation").trim().take(120),
+                latencyMs = elapsed
+            )
+            putCachedLookup(
+                cacheKey = cacheKey,
+                result = lookupResult,
+                sourceLanguage = sourceLanguage,
+                targetLanguage = targetLanguage,
+                profile = profile,
+                simplify = simplify
+            )
+            Result.success(lookupResult)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Lookup timed out", e)
+            Result.failure(Exception("Lookup timed out. Please try again."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Lookup failed", e)
+            Result.failure(formatFriendlyError(e, "Translation failed. Please try again."))
+        }
+    }
+
+    /**
+     * 10-criteria Translation Quality Control (TQC) review pass.
+     * Evaluates meaning, context, fluency, glossary adherence, and completeness without
+     * inventing subscores when context is insufficient.
+     */
+    suspend fun reviewTranslationQuality(
+        sourceText: String,
+        initialTranslation: String,
+        sourceLanguage: String,
+        targetLanguage: String,
+        profile: String,
+        glossaryMatches: List<GlossaryEntity>
+    ): Result<TqcReviewResponse> {
+        val startMs = System.currentTimeMillis()
+        val srcLabel = LanguageRegistry.displayName(sourceLanguage, includeNative = true)
+        val tgtLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+
+        val prompt = """
+            You are BoiPoka Studio v13's Translation Quality Control (TQC) Auditor.
+            Audit the translation strictly across 10 criteria:
+            1) Exact meaning accuracy, 2) Contextual/domain fit, 3) Natural target grammar & fluency,
+            4) Glossary & terminology consistency, 5) Completeness (no omissions/hallucinations),
+            6) Preservation of numbers, dates & named entities, 7) Tone/register fidelity ($profile),
+            8) Idiom handling, 9) Script integrity ($tgtLabel), 10) Honest uncertainty signaling.
+            
+            Source ($srcLabel): "$sourceText"
+            Initial Translation ($tgtLabel): "$initialTranslation"
+            $glossarySection
+            Rules:
+            - Score each of the 5 dimensions 0..100, OR return -1 if context is insufficient (never guess).
+            - Set hasGenuineError=true ONLY for real errors (meaning error, omission, wrong number, glossary breach). Do NOT mark minor stylistic preferences as errors.
+            - Provide reviewedTranslation ONLY if genuinely improved; otherwise repeat the initial translation verbatim.
+        """.trimIndent()
+
+        return try {
+            val response = executeWithModelFallback(
+                preferLite = true,
+                standardModel = tqcModelStandard,
+                liteModel = tqcModelLite
+            ) { model ->
+                model.generateContent(prompt)
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val rawJson = response.text ?: throw IllegalStateException("Empty TQC review response.")
+            val json = JSONObject(rawJson)
+
+            fun optScore(key: String): Int? {
+                if (!json.has(key) || json.isNull(key)) return null
+                val value = json.optInt(key, -1)
+                return if (value in 0..100) value else null
+            }
+
+            val subscores = QualitySubscores(
+                meaningAccuracy = optScore("meaningAccuracy"),
+                contextualAccuracy = optScore("contextualAccuracy"),
+                grammarFluency = optScore("grammarFluency"),
+                terminologyConsistency = optScore("terminologyConsistency"),
+                completeness = optScore("completeness")
+            )
+            val uncertain = json.optBoolean("uncertain", false)
+            val reviewedText = json.optString("reviewedTranslation", initialTranslation).trim()
+                .ifBlank { initialTranslation }
+            val hasGenuineError = json.optBoolean("hasGenuineError", false)
+            val needsHumanReview = json.optBoolean("needsHumanReview", false)
+            val correctionType = json.optString("correctionType", "none").trim()
+            val notesArr = json.optJSONArray("notes") ?: JSONArray()
+            val aiNotes = (0 until notesArr.length())
+                .mapNotNull { notesArr.optString(it).trim().takeIf(String::isNotBlank) }
+                .take(4)
+
+            val deterministicNotes = QualityEngine.runDeterministicChecks(
+                sourceText = sourceText,
+                translatedText = reviewedText,
+                targetLanguage = targetLanguage,
+                glossaryMatches = glossaryMatches
+            )
+            val scoreResult = QualityEngine.computeWeightedScore(
+                subscores = subscores,
+                insufficientContext = uncertain
+            )
+
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + 1,
+                    lastQualityReviewMs = elapsed
+                )
+            }
+
+            Result.success(
+                TqcReviewResponse(
+                    reviewedTranslation = reviewedText,
+                    hasGenuineError = hasGenuineError || deterministicNotes.any { it.startsWith("[error]") },
+                    needsHumanReview = needsHumanReview || scoreResult.uncertain || (scoreResult.score != null && scoreResult.score < 72),
+                    correctionType = correctionType,
+                    scoreResult = scoreResult,
+                    notes = (deterministicNotes + aiNotes).distinct(),
+                    latencyMs = elapsed
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "TQC review timed out", e)
+            Result.failure(Exception("Quality review timed out."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "TQC review failed", e)
+            Result.failure(formatFriendlyError(e, "Quality review failed."))
+        }
+    }
+
+    private fun buildGlossaryPromptBlock(glossaryMatches: List<GlossaryEntity>): String {
+        if (glossaryMatches.isEmpty()) return ""
+        val lines = glossaryMatches.take(15).joinToString("\n") { entry ->
+            val lockTag = if (entry.locked) " [LOCKED — MUST USE EXACTLY]" else ""
+            "- \"${entry.sourceTerm}\" => \"${entry.targetTerm}\"$lockTag"
+        }
+        return "\nMandatory Document Glossary Terms:\n$lines\n"
+    }
+
+    private fun scaleBitmapForAi(source: Bitmap, maxDimension: Int = 1024): Bitmap {
+        val width = source.width
+        val height = source.height
+        if (width <= maxDimension && height <= maxDimension) return source
+        val ratio = maxDimension.toFloat() / maxOf(width, height).toFloat()
+        val newW = (width * ratio).toInt().coerceAtLeast(1)
+        val newH = (height * ratio).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(source, newW, newH, true)
+    }
+
+    private val ttsModelCache = ConcurrentHashMap<String, GenerativeModel>()
+
+    internal fun cleanTextForNaturalSpeech(raw: String): String {
+        return raw
+            .replace(Regex("\\[Page\\s*\\d+]", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\*\\*([^*]+)\\*\\*"), "$1")
+            .replace(Regex("__([^_]+)__"), "$1")
+            .replace(Regex("[`*_#~]+"), " ")
+            .replace("...", "… ")
+            .replace("--", " — ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    internal fun resolveTtsVoiceName(voicePersona: String): String {
+        return BANGLA_VOICE_PERSONAS
+            .firstOrNull { it.id.equals(voicePersona, ignoreCase = true) }
+            ?.id ?: "Sulafat"
+    }
+
+    internal fun resolveTtsLanguageCode(languageCode: String, banglaAccent: String = "bn-BD"): String? {
+        val canon = LanguageRegistry.canonicalize(languageCode)
+        return when (canon) {
+            "bn" -> when (banglaAccent) {
+                "bn-BD" -> "bn-BD"
+                "bn-IN" -> "bn-IN"
+                else -> null
+            }
+            "en" -> "en-US"
+            "hi" -> "hi-IN"
+            "ur" -> "ur-PK"
+            "ar" -> "ar-EG"
+            "es" -> "es-US"
+            "fr" -> "fr-FR"
+            "de" -> "de-DE"
+            "ja" -> "ja-JP"
+            "ko" -> "ko-KR"
+            "zh" -> "cmn-CN"
+            else -> null
+        }
+    }
+
+    internal fun buildTtsStyleDirective(voicePersona: String, narrationStyle: String): String {
+        val persona = BANGLA_VOICE_PERSONAS
+            .firstOrNull { it.id.equals(voicePersona, ignoreCase = true) }
+            ?: BANGLA_VOICE_PERSONAS.first()
+        val preset = NARRATION_STYLE_PRESETS
+            .firstOrNull { it.id.equals(narrationStyle, ignoreCase = true) }
+            ?: NARRATION_STYLE_PRESETS.first()
+        return "${preset.stylePrompt}; ${persona.styleHint}"
+    }
+
+    @OptIn(PublicPreviewAPI::class)
+    private fun getOrCreateTtsModel(
+        modelName: String,
+        voicePersona: String,
+        bcp47LanguageCode: String?
+    ): GenerativeModel {
+        val voiceName = resolveTtsVoiceName(voicePersona)
+        val langTag = if (modelName == MODEL_TTS_PREVIEW_FALLBACK) null else bcp47LanguageCode
+        val cacheKey = "$modelName|$voiceName|${langTag.orEmpty()}"
+        return ttsModelCache.getOrPut(cacheKey) {
+            Firebase.ai.generativeModel(
+                modelName = modelName,
+                generationConfig = generationConfig {
+                    responseModalities = listOf(ResponseModality.AUDIO)
+                    speechConfig = if (langTag != null) {
+                        SpeechConfig(voice = Voice(voiceName), languageCode = langTag)
+                    } else {
+                        SpeechConfig(voice = Voice(voiceName))
+                    }
+                }
+            )
+        }
+    }
+
+    internal fun buildHumanSpeechPrompt(
+        text: String,
+        languageCode: String,
+        voicePersona: String
+    ): String {
+        val persona = BANGLA_VOICE_PERSONAS.firstOrNull { it.id.equals(voicePersona, ignoreCase = true) }
+            ?: BANGLA_VOICE_PERSONAS.first()
+        val isBangla = LanguageRegistry.canonicalize(languageCode) == "bn"
+        val direction = if (isBangla) {
+            "Narrate verbatim in natural Bengali as ${persona.styleHint}:"
+        } else {
+            val langName = LanguageRegistry.displayName(languageCode)
+            "Narrate verbatim in natural $langName:"
+        }
+        return "$direction\n${text.trim()}"
+    }
+
+    @OptIn(PublicPreviewAPI::class)
+    suspend fun synthesizeHumanSpeech(
+        text: String,
+        languageCode: String = "bn",
+        voicePersona: String = "Sulafat",
+        preferLiteModel: Boolean = false,
+        narrationStyle: String = "storyteller",
+        banglaAccent: String = "bn-BD"
+    ): Result<SynthesizedSpeechAudio> {
+        val cleaned = cleanTextForNaturalSpeech(text)
+        if (cleaned.isBlank()) {
+            return Result.failure(IllegalArgumentException("Text is empty."))
+        }
+
+        val candidateNames = (if (preferLiteModel) {
+            listOf(MODEL_TTS_LITE, MODEL_TTS, MODEL_TTS_PREVIEW_FALLBACK)
+        } else {
+            listOf(MODEL_TTS, MODEL_TTS_LITE, MODEL_TTS_PREVIEW_FALLBACK)
+        }).distinct()
+
+        return ttsNetworkMutex.withLock {
+            var nowMs = System.currentTimeMillis()
+            val nonUnavailable = candidateNames.filter { it !in unavailableTtsModels }
+            if (nonUnavailable.isEmpty()) {
+                return@withLock Result.failure(Exception("All Gemini TTS models are unavailable in this region."))
+            }
+
+            var readyNames = nonUnavailable.filter { !isTtsModelOnCooldown(it, nowMs) }
+            if (readyNames.isEmpty()) {
+                val waitMs = soonestTtsCooldownRemainingMs(nonUnavailable, nowMs)
+                if (waitMs in 1L..TTS_SHORT_WAIT_THRESHOLD_MS) {
+                    delay(waitMs + 150L)
+                    nowMs = System.currentTimeMillis()
+                    readyNames = nonUnavailable.filter { !isTtsModelOnCooldown(it, nowMs) }
+                }
+            }
+
+            if (readyNames.isEmpty()) {
+                val waitSecs = ((soonestTtsCooldownRemainingMs(nonUnavailable, nowMs).coerceAtLeast(1_000L)) + 999L) / 1_000L
+                return@withLock Result.failure(
+                    Exception("AI voice cooling down (${waitSecs}s) — auto-resuming shortly.")
+                )
+            }
+
+            // Gentle inter-request pacing prevents burst 429 RPM throttling during continuous audiobooks
+            val requiredSpacing = if (nowMs < ttsGentlePacingUntilMs) {
+                TTS_POST_COOLDOWN_SPACING_MS
+            } else {
+                TTS_MIN_REQUEST_SPACING_MS
+            }
+            val elapsedSinceLast = nowMs - lastTtsNetworkCallMs
+            if (lastTtsNetworkCallMs > 0L && elapsedSinceLast in 0L until requiredSpacing) {
+                delay(requiredSpacing - elapsedSinceLast)
+            }
+
+            val resolvedBcp47 = resolveTtsLanguageCode(languageCode, banglaAccent)
+            val styleDirective = buildTtsStyleDirective(voicePersona, narrationStyle)
+            val startMs = System.currentTimeMillis()
+            var lastError: Exception = IllegalStateException("Gemini TTS failed to synthesize audio.")
+
+            for ((index, modelName) in readyNames.withIndex()) {
+                val model = getOrCreateTtsModel(modelName, voicePersona, resolvedBcp47)
+                val timeoutMs = if (index == 0) TTS_PRIMARY_TIMEOUT_MS else TTS_FALLBACK_TIMEOUT_MS
+                val isLastCandidate = index == readyNames.lastIndex
+                val maxAttempts = if (isLastCandidate) 2 else 1
+
+                for (attempt in 1..maxAttempts) {
+                    lastTtsNetworkCallMs = System.currentTimeMillis()
+                    try {
+                        val response = withTimeout(timeoutMs) {
+                            if (modelName == MODEL_TTS_PREVIEW_FALLBACK) {
+                                model.generateContent(cleaned)
+                            } else {
+                                val styledContent = content {
+                                    part(
+                                        TextPart(
+                                            text = cleaned,
+                                            speechMetadata = SpeechMetadata(style = styleDirective)
+                                        )
+                                    )
+                                }
+                                model.generateContent(styledContent)
+                            }
+                        }
+                        val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                        val audioPart = response.candidates
+                            .asSequence()
+                            .flatMap { it.content.parts.asSequence() }
+                            .filterIsInstance<InlineDataPart>()
+                            .firstOrNull { it.inlineData.isNotEmpty() }
+
+                        if (audioPart != null) {
+                            clearTtsModelCooldown(modelName)
+                            _perfMetrics.update { it.copy(totalAiCalls = it.totalAiCalls + 1) }
+                            return@withLock Result.success(
+                                SynthesizedSpeechAudio(
+                                    bytes = audioPart.inlineData,
+                                    mimeType = audioPart.mimeType,
+                                    latencyMs = elapsed
+                                )
+                            )
+                        } else {
+                            lastError = IllegalStateException("$modelName returned no audio data.")
+                            Log.w(TAG, "$modelName returned no inline audio part for voice=$voicePersona (attempt=$attempt)")
+                            if (attempt < maxAttempts) {
+                                delay(TTS_TRANSIENT_RETRY_DELAY_MS)
+                            }
+                        }
+                    } catch (e: TimeoutCancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        Log.w(TAG, "$modelName timed out after ${timeoutMs}ms (attempt=$attempt)", e)
+                        lastError = e
+                        if (attempt < maxAttempts) {
+                            delay(TTS_TRANSIENT_RETRY_DELAY_MS)
+                        } else {
+                            recordTtsTransientCooldown(modelName, isQuota = false)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val quotaErr = isQuotaError(e)
+                        val dailyQuota = quotaErr && isDailyQuotaExhaustedError(e)
+                        val unavailableErr = !quotaErr && isModelUnavailableError(e)
+                        val transientErr = !quotaErr && !unavailableErr && isTransientAiFailure(e)
+
+                        if (unavailableErr) {
+                            unavailableTtsModels.add(modelName)
+                            Log.w(TAG, "$modelName marked unavailable (404/unsupported): ${e.message}")
+                            lastError = e
+                            break
+                        } else if (quotaErr) {
+                            val cooldownMs = recordTtsTransientCooldown(
+                                modelName = modelName,
+                                isQuota = true,
+                                isDailyQuota = dailyQuota
+                            )
+                            val secs = (cooldownMs + 999L) / 1_000L
+                            Log.w(TAG, "$modelName hit rate limit; cooling down ${secs}s (daily=$dailyQuota): ${e.message}")
+                            lastError = if (dailyQuota) {
+                                e
+                            } else {
+                                Exception("AI voice cooling down (${secs}s) — auto-resuming shortly.")
+                            }
+                            break
+                        } else if (transientErr && attempt < maxAttempts) {
+                            Log.w(TAG, "$modelName transient error (retrying in ${TTS_TRANSIENT_RETRY_DELAY_MS}ms): ${e.message}")
+                            lastError = e
+                            delay(TTS_TRANSIENT_RETRY_DELAY_MS)
+                        } else {
+                            if (transientErr) {
+                                recordTtsTransientCooldown(modelName, isQuota = false)
+                            }
+                            Log.w(TAG, "$modelName failed (voice=$voicePersona, lang=$resolvedBcp47): ${e.message}", e)
+                            lastError = e
+                            break
+                        }
+                    }
+                }
+            }
+            Result.failure(lastError)
+        }
+    }
+
+    private fun buildAskBookSchema(): Schema {
+        return Schema.obj(
+            properties = mapOf(
+                "answer" to Schema.string(
+                    description = "Clear, grounded answer in the reader's preferred language with inline [Page N] citations where relevant."
+                ),
+                "referencedPages" to Schema.array(
+                    items = Schema.integer(description = "1-based page number cited in the answer"),
+                    description = "List of 1-based page numbers referenced from the provided book excerpts"
+                ),
+                "followUpSuggestions" to Schema.array(
+                    items = Schema.string(description = "Short natural follow-up question in the reader's language"),
+                    description = "2 to 3 concise follow-up questions the reader might ask next"
+                )
+            )
+        )
+    }
+
+    private val askBookModelStandard: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_STANDARD,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildAskBookSchema()
+                temperature = 0.25f
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+            systemInstruction = content {
+                text(
+                    "You are BoiPoka Studio v13's 'Ask Your Book' literary reading companion. " +
+                        "Answer questions strictly grounded in the provided book excerpts, cached translations, summaries, and reader notes. " +
+                        "Always cite exact 1-based page numbers inline using [Page N] (for example, [Page 12]) whenever referencing a fact, quote, or scene, " +
+                        "and list those same 1-based page numbers in referencedPages. " +
+                        "If the provided excerpts do not contain enough information, honestly say so and suggest which pages to read next."
+                )
+            }
+        )
+    }
+
+    private val askBookModelLite: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_LITE,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildAskBookSchema()
+                temperature = 0.25f
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+            systemInstruction = content {
+                text(
+                    "You are BoiPoka Studio v13's 'Ask Your Book' literary reading companion. " +
+                        "Answer strictly from the provided book excerpts and reader notes, citing exact 1-based page numbers inline as [Page N]."
+                )
+            }
+        )
+    }
+
+    suspend fun askYourBook(
+        bookTitle: String,
+        question: String,
+        currentPageNumber: Int,
+        totalPages: Int,
+        targetLanguage: String = "bn",
+        pageContextSnippets: List<Pair<Int, String>>,
+        highlightsAndNotes: List<String> = emptyList(),
+        conversationHistory: List<AskBookTurn> = emptyList(),
+        aiSpeed: String = "balanced"
+    ): Result<AskBookResult> {
+        val cleanQuestion = question.trim()
+        if (cleanQuestion.isBlank()) {
+            return Result.failure(IllegalArgumentException("Question cannot be empty."))
+        }
+
+        val startMs = System.currentTimeMillis()
+        val tgtLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+
+        val excerptsBlock = if (pageContextSnippets.isEmpty()) {
+            "No extracted page text available yet; answer thoughtfully using the book title and current page context and let the reader know if more pages need to be viewed."
+        } else {
+            pageContextSnippets.take(10).joinToString("\n\n") { (pageOneBased, snippet) ->
+                "--- [Page $pageOneBased] ---\n${snippet.trim().take(1200)}"
+            }
+        }
+
+        val notesBlock = if (highlightsAndNotes.isEmpty()) {
+            ""
+        } else {
+            "\nReader Highlights & Notes:\n" + highlightsAndNotes.take(12).joinToString("\n") { "- ${it.take(260)}" }
+        }
+
+        val historyBlock = if (conversationHistory.isEmpty()) {
+            ""
+        } else {
+            "\nRecent Conversation:\n" + conversationHistory.takeLast(6).joinToString("\n") { turn ->
+                val role = if (turn.isUser) "Reader" else "Companion"
+                "$role: ${turn.text.take(400)}"
+            }
+        }
+
+        val prompt = """
+            Book: "$bookTitle"
+            Current Page: Page $currentPageNumber of $totalPages
+            Preferred Answer Language: $tgtLabel
+            
+            Book Context Excerpts:
+            $excerptsBlock
+            $notesBlock
+            $historyBlock
+            
+            Reader Question: "$cleanQuestion"
+            
+            Instructions:
+            - Respond warmly and accurately in $tgtLabel (unless the reader asks in another language).
+            - Include inline clickable citations formatted strictly as [Page N] (ASCII digits inside brackets, e.g., [Page $currentPageNumber]) whenever citing a page.
+            - Populate referencedPages with all cited 1-based page numbers (between 1 and $totalPages).
+            - Provide 2-3 short, insightful follow-up questions in followUpSuggestions.
+        """.trimIndent()
+
+        return try {
+            val response = executeWithModelFallback(
+                preferLite = aiSpeed == "fast",
+                standardModel = askBookModelStandard,
+                liteModel = askBookModelLite
+            ) { model ->
+                model.generateContent(prompt)
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val rawJson = response.text ?: throw IllegalStateException("Empty Ask Your Book response.")
+            val json = JSONObject(rawJson)
+
+            val answer = json.optString("answer").trim()
+                .ifBlank { throw IllegalStateException("Empty answer from Gemini.") }
+
+            val explicitPages = mutableListOf<Int>()
+            val pagesArr = json.optJSONArray("referencedPages") ?: JSONArray()
+            for (i in 0 until pagesArr.length()) {
+                val p = pagesArr.optInt(i, -1)
+                if (p in 1..totalPages.coerceAtLeast(1)) explicitPages.add(p)
+            }
+
+            val parsedPages = parsePageCitations(
+                text = answer,
+                explicitPages = explicitPages,
+                maxPage = totalPages.coerceAtLeast(1)
+            )
+
+            val followUpsArr = json.optJSONArray("followUpSuggestions") ?: JSONArray()
+            val followUps = (0 until followUpsArr.length())
+                .mapNotNull { followUpsArr.optString(it).trim().takeIf(String::isNotBlank) }
+                .take(3)
+
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + 1,
+                    lastTranslationMs = elapsed
+                )
+            }
+
+            Result.success(
+                AskBookResult(
+                    answer = answer,
+                    referencedPages = parsedPages,
+                    followUpSuggestions = followUps,
+                    latencyMs = elapsed
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Ask Your Book timed out", e)
+            Result.failure(Exception("Ask Your Book timed out. Please try again."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Ask Your Book failed", e)
+            Result.failure(formatFriendlyError(e, "Could not answer right now. Please try again."))
+        }
+    }
+
+    private fun buildStoryRecapSchema(): Schema {
+        val characterSchema = Schema.obj(
+            properties = mapOf(
+                "name" to Schema.string(description = "Character or key figure name"),
+                "roleBangla" to Schema.string(description = "Short 2-4 word role/relationship tag in the target language"),
+                "descriptionBangla" to Schema.string(description = "1-2 concise sentences about who they are based ONLY on pages read so far")
+            )
+        )
+        return Schema.obj(
+            properties = mapOf(
+                "summaryBangla" to Schema.string(description = "Spoiler-free cohesive recap of the story/arguments up to the reader's current page in the target language"),
+                "keyEventsBangla" to Schema.array(
+                    items = Schema.string(),
+                    description = "3 to 6 chronological key events or ideas discovered up to this page in the target language"
+                ),
+                "characters" to Schema.array(
+                    items = characterSchema,
+                    description = "3 to 7 important characters, people, or core concepts introduced up to this page (strictly zero future spoilers)"
+                )
+            )
+        )
+    }
+
+    private val storyRecapModelStandard: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_STANDARD,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildStoryRecapSchema()
+                temperature = 0.25f
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+            systemInstruction = content {
+                text(
+                    "You are BoiPoka Studio's spoiler-free literary companion. " +
+                        "Summarize ONLY the story events and characters strictly grounded in the pages provided up to the reader's current page. " +
+                        "NEVER mention, hint at, or spoil any twist, ending, death, or event occurring after the reader's current page, even if you recognize the published book."
+                )
+            }
+        )
+    }
+
+    private val storyRecapModelLite: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_LITE,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildStoryRecapSchema()
+                temperature = 0.25f
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+            systemInstruction = content {
+                text(
+                    "You are BoiPoka Studio's spoiler-free literary companion. " +
+                        "Summarize ONLY events and characters from the provided excerpts up to the reader's current page, with ZERO future spoilers."
+                )
+            }
+        )
+    }
+
+    suspend fun generateSpoilerFreeRecap(
+        bookTitle: String,
+        upToPageOneBased: Int,
+        pageExcerpts: List<Pair<Int, String>>,
+        targetLanguage: String = "bn",
+        aiSpeed: String = "balanced"
+    ): Result<StoryRecapResult> {
+        val startMs = System.currentTimeMillis()
+        val tgtLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val safeExcerpts = pageExcerpts
+            .filter { (page, text) -> page in 1..upToPageOneBased && text.isNotBlank() }
+            .sortedBy { it.first }
+            .takeLast(14)
+
+        val excerptsBlock = if (safeExcerpts.isEmpty()) {
+            "Only page $upToPageOneBased has been opened so far with limited extracted text."
+        } else {
+            safeExcerpts.joinToString("\n\n") { (p, txt) ->
+                "--- [Page $p] ---\n${txt.trim().take(900)}"
+            }
+        }
+
+        val prompt = """
+            Book: "$bookTitle"
+            Reader's current progress: Page 1 through Page $upToPageOneBased (STRICT SPOILER BOUNDARY: DO NOT reveal anything after Page $upToPageOneBased).
+            Output Language: $tgtLabel (write summaryBangla, keyEventsBangla, roleBangla, and descriptionBangla STRICTLY in natural, engaging $tgtLabel).
+
+            Excerpts read so far (Pages <= $upToPageOneBased):
+            $excerptsBlock
+
+            Create a spoiler-free recap of the story so far and a clear character/concept guide based strictly on pages 1..$upToPageOneBased.
+        """.trimIndent()
+
+        val preferLite = aiSpeed == "fast"
+        return try {
+            val response = executeWithModelFallback(
+                preferLite = preferLite,
+                standardModel = storyRecapModelStandard,
+                liteModel = storyRecapModelLite
+            ) { model ->
+                model.generateContent(prompt)
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val rawJson = response.text ?: throw IllegalStateException("Gemini returned an empty recap response.")
+            val json = JSONObject(rawJson)
+
+            val summary = json.optString("summaryBangla").trim()
+                .ifBlank { throw IllegalStateException("Empty recap summary from Gemini.") }
+            val eventsArr = json.optJSONArray("keyEventsBangla") ?: JSONArray()
+            val events = (0 until eventsArr.length())
+                .mapNotNull { eventsArr.optString(it).trim().takeIf(String::isNotBlank) }
+                .take(8)
+            val charsArr = json.optJSONArray("characters") ?: JSONArray()
+            val characters = buildList {
+                for (i in 0 until charsArr.length()) {
+                    val obj = charsArr.optJSONObject(i) ?: continue
+                    val name = obj.optString("name").trim()
+                    if (name.isNotBlank()) {
+                        add(
+                            CharacterProfile(
+                                name = name.take(100),
+                                roleBangla = obj.optString("roleBangla").trim().take(80),
+                                descriptionBangla = obj.optString("descriptionBangla").trim().take(500)
+                            )
+                        )
+                    }
+                }
+            }.take(8)
+
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + 1,
+                    lastTranslationMs = elapsed
+                )
+            }
+
+            Result.success(
+                StoryRecapResult(
+                    upToPage = upToPageOneBased,
+                    summaryBangla = summary.take(4000),
+                    keyEventsBangla = events,
+                    characters = characters,
+                    latencyMs = elapsed
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Spoiler-free recap timed out", e)
+            Result.failure(Exception("Story recap timed out. Please try again."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Spoiler-free recap failed", e)
+            Result.failure(formatFriendlyError(e, "Could not generate story recap right now. Please try again."))
+        }
+    }
+
+    /**
+     * Printed Book / Note Camera Scanner (Multimodal Vision OCR + Bangla Translation + Vocabulary).
+     */
+    suspend fun scanPrintedPageBitmap(
+        photoBitmap: Bitmap,
+        targetLanguage: String = "bn",
+        tone: String = "literary"
+    ): Result<BookScanResult> {
+        val startMs = System.currentTimeMillis()
+        val scaled = scaleBitmapForAi(photoBitmap, maxDimension = 1280)
+        val targetLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val prompt = """
+            You are BoiPoka Studio v13's Printed Book Camera Scanner & Literary Translator.
+            Carefully OCR and read the printed book page, handwritten note, or study sheet in the attached photo.
+            Ignore desk background, fingers, shadows, or skewed edges.
+            Target Language: $targetLabel (write banglaTranslation, literaryNotes, and keyVocabulary meanings STRICTLY in natural $targetLabel).
+            Tone: $tone.
+            Return JSON with:
+            1. englishExcerpt: clean OCR extracted text from the photo.
+            2. banglaTranslation: faithful, fluid, complete translation in $targetLabel preserving paragraphs.
+            3. literaryNotes: 1-2 crisp study or literary nuance notes in $targetLabel.
+            4. keyVocabulary: 4 to 6 notable hard words or phrases with accurate $targetLabel meanings, part of speech, pronunciation, and short context sentence.
+        """.trimIndent()
+
+        return try {
+            val rawJson = executeWithModelFallback(
+                preferLite = false,
+                standardModel = translationModelStandard,
+                liteModel = translationModelLite
+            ) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(
+                    content {
+                        image(scaled)
+                        text(prompt)
+                    }
+                ).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString()
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            if (rawJson.isBlank()) throw IllegalStateException("Could not read text from the photo.")
+            val json = JSONObject(rawJson)
+            val vocabArray = json.optJSONArray("keyVocabulary") ?: JSONArray()
+            val words = buildList {
+                for (i in 0 until vocabArray.length()) {
+                    val item = vocabArray.optJSONObject(i) ?: continue
+                    val word = item.optString("word").trim()
+                    val meaning = item.optString("banglaMeaning").trim()
+                    if (word.isNotBlank() && meaning.isNotBlank()) {
+                        add(
+                            SuggestedWord(
+                                word = word.take(120),
+                                partOfSpeech = item.optString("partOfSpeech").trim().take(40),
+                                banglaMeaning = meaning.take(500),
+                                literaryNote = item.optString("literaryNote").trim().take(800),
+                                contextSentence = item.optString("contextSentence").trim().take(800),
+                                pronunciation = item.optString("pronunciation").trim().take(120)
+                            )
+                        )
+                    }
+                }
+            }
+            _perfMetrics.update {
+                it.copy(totalAiCalls = it.totalAiCalls + 1, lastTranslationMs = elapsed)
+            }
+            Result.success(
+                BookScanResult(
+                    extractedText = json.optString("englishExcerpt").trim().take(8000),
+                    banglaTranslation = json.optString("banglaTranslation").trim().take(12000),
+                    literaryNotes = json.optString("literaryNotes").trim().take(2500),
+                    keyVocabulary = words,
+                    latencyMs = elapsed
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Book photo scan timed out", e)
+            Result.failure(Exception("Photo scan timed out. Please try again with a clearer photo."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Book photo scan failed", e)
+            Result.failure(formatFriendlyError(e, "Failed to scan and translate photo."))
+        } finally {
+            if (scaled !== photoBitmap && !scaled.isRecycled) {
+                scaled.recycle()
+            }
+        }
+    }
+
+    private fun buildQuizSchema(): Schema {
+        val mcqSchema = Schema.obj(
+            properties = mapOf(
+                "question" to Schema.string(description = "Clear multiple-choice question grounded in the excerpt"),
+                "options" to Schema.array(
+                    items = Schema.string(),
+                    description = "Exactly 4 concise answer options"
+                ),
+                "correctIndex" to Schema.integer(description = "0-based index (0..3) of the single correct option"),
+                "explanationBangla" to Schema.string(description = "1-2 sentence clear explanation in the target language")
+            )
+        )
+        val shortQaSchema = Schema.obj(
+            properties = mapOf(
+                "question" to Schema.string(description = "Concise short-answer exam question"),
+                "modelAnswerBangla" to Schema.string(description = "Crisp 2-3 sentence model answer in the target language")
+            )
+        )
+        return Schema.obj(
+            properties = mapOf(
+                "titleBangla" to Schema.string(description = "Short quiz title in the target language"),
+                "mcqs" to Schema.array(
+                    items = mcqSchema,
+                    description = "4 to 5 well-crafted multiple-choice questions"
+                ),
+                "shortQuestions" to Schema.array(
+                    items = shortQaSchema,
+                    description = "2 concise short-answer exam questions with model answers"
+                )
+            )
+        )
+    }
+
+    private val quizModelStandard: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_STANDARD,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildQuizSchema()
+                temperature = 0.3f
+                maxOutputTokens = 8192
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+            systemInstruction = content {
+                text(
+                    "You are BoiPoka Studio v13's exam & reading comprehension quiz master. " +
+                        "Generate accurate, strictly text-grounded MCQ and short-answer questions with clear Bangla explanations for students, IELTS, BCS, and deep readers."
+                )
+            }
+        )
+    }
+
+    private val quizModelLite: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = MODEL_LITE,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = buildQuizSchema()
+                temperature = 0.3f
+                maxOutputTokens = 8192
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+            systemInstruction = content {
+                text(
+                    "You are BoiPoka Studio v13's reading comprehension quiz generator. " +
+                        "Generate accurate text-grounded MCQ and short-answer questions with clear Bangla explanations."
+                )
+            }
+        )
+    }
+
+    suspend fun generatePageQuiz(
+        bookTitle: String,
+        pageNumberOneBased: Int,
+        excerptText: String,
+        focusMode: String = "comprehension", // "comprehension" | "exam" | "vocabulary"
+        targetLanguage: String = "bn",
+        aiSpeed: String = "balanced"
+    ): Result<PageQuizResult> {
+        val cleanText = excerptText.trim().take(7000)
+        if (cleanText.length < 40) {
+            return Result.failure(IllegalArgumentException("Not enough readable text on this page to build a quiz."))
+        }
+        val startMs = System.currentTimeMillis()
+        val tgtLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val focusInstruction = when (focusMode) {
+            "exam" -> "EXAM PREP (IELTS / BCS / University): craft analytical inference, tone, main idea, and factual detail questions."
+            "vocabulary" -> "VOCABULARY FOCUS: test contextual meanings, synonyms, idioms, and nuances of key words from the excerpt."
+            else -> "READING COMPREHENSION: test plot, key facts, character motivation, and core takeaways clearly."
+        }
+        val prompt = """
+            Book: "$bookTitle", Page $pageNumberOneBased.
+            Focus: $focusInstruction
+            Target Explanation Language: $tgtLabel (write titleBangla, explanationBangla, and modelAnswerBangla STRICTLY in natural $tgtLabel; write questions clearly in $tgtLabel or bilingual English+$tgtLabel when testing English vocabulary).
+
+            Excerpt:
+            "$cleanText"
+
+            Create 4 to 5 MCQs (each with exactly 4 distinct options and valid correctIndex 0..3) plus 2 short exam Q&A items strictly grounded in the excerpt above.
+        """.trimIndent()
+
+        return try {
+            val rawJson = executeWithModelFallback(
+                preferLite = aiSpeed != "deep",
+                standardModel = quizModelStandard,
+                liteModel = quizModelLite
+            ) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString()
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            if (rawJson.isBlank()) throw IllegalStateException("Gemini returned an empty quiz response.")
+            val json = JSONObject(rawJson)
+
+            val mcqsArr = json.optJSONArray("mcqs") ?: JSONArray()
+            val mcqs = buildList {
+                for (i in 0 until mcqsArr.length()) {
+                    val obj = mcqsArr.optJSONObject(i) ?: continue
+                    val q = obj.optString("question").trim()
+                    val optsArr = obj.optJSONArray("options") ?: continue
+                    val opts = (0 until optsArr.length())
+                        .mapNotNull { optsArr.optString(it).trim().takeIf(String::isNotBlank) }
+                        .take(4)
+                    if (q.isNotBlank() && opts.size >= 2) {
+                        val correct = obj.optInt("correctIndex", 0).coerceIn(0, opts.lastIndex)
+                        add(
+                            QuizMcqItem(
+                                question = q.take(500),
+                                options = opts,
+                                correctIndex = correct,
+                                explanationBangla = obj.optString("explanationBangla").trim().take(700)
+                            )
+                        )
+                    }
+                }
+            }.take(6)
+
+            val shortArr = json.optJSONArray("shortQuestions") ?: JSONArray()
+            val shorts = buildList {
+                for (i in 0 until shortArr.length()) {
+                    val obj = shortArr.optJSONObject(i) ?: continue
+                    val q = obj.optString("question").trim()
+                    val a = obj.optString("modelAnswerBangla").trim()
+                    if (q.isNotBlank() && a.isNotBlank()) {
+                        add(QuizShortQaItem(question = q.take(500), modelAnswerBangla = a.take(1000)))
+                    }
+                }
+            }.take(3)
+
+            if (mcqs.isEmpty()) throw IllegalStateException("Quiz had no valid questions.")
+
+            _perfMetrics.update {
+                it.copy(totalAiCalls = it.totalAiCalls + 1, lastTranslationMs = elapsed)
+            }
+            Result.success(
+                PageQuizResult(
+                    pageNumberOneBased = pageNumberOneBased,
+                    focusMode = focusMode,
+                    titleBangla = json.optString("titleBangla").trim().ifBlank { "পৃষ্ঠা $pageNumberOneBased কুইজ" },
+                    mcqs = mcqs,
+                    shortQuestions = shorts,
+                    latencyMs = elapsed
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Page quiz generation timed out", e)
+            Result.failure(Exception("Quiz generation timed out. Please try again."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Page quiz generation failed", e)
+            Result.failure(formatFriendlyError(e, "Could not generate quiz right now. Please try again."))
+        }
+    }
+
+    companion object {
+        const val STREAM_NOTE_DELIMITER = "---NOTE---"
+
+        /**
+         * Drains completed sentences from a streaming translation buffer whenever a sentence
+         * terminator ('।', '.', '!', '?', or newline) followed by whitespace appears, leaving
+         * any incomplete trailing fragment in [pending] for the next chunk.
+         */
+        internal fun drainCompleteAudiobookSentences(pending: StringBuilder): List<String> {
+            val out = mutableListOf<String>()
+            while (true) {
+                val str = pending.toString()
+                var splitAt = -1
+                for (i in str.indices) {
+                    val c = str[i]
+                    val isEndPunct = c == '।' || c == '!' || c == '?' || c == '\n' ||
+                        (c == '.' && i >= 3)
+                    if (isEndPunct) {
+                        val nextIdx = i + 1
+                        if (c == '\n' || (nextIdx < str.length && str[nextIdx].isWhitespace())) {
+                            // Group tiny fragments (< 18 chars) with the next sentence unless newline
+                            if (c == '\n' || i >= 18) {
+                                splitAt = nextIdx
+                                break
+                            }
+                        }
+                    }
+                }
+                if (splitAt <= 0) break
+                val sentence = str.substring(0, splitAt).trim()
+                pending.delete(0, splitAt)
+                while (pending.isNotEmpty() && pending[0].isWhitespace()) {
+                    pending.deleteCharAt(0)
+                }
+                if (sentence.isNotBlank()) {
+                    out.add(sentence)
+                }
+            }
+            return out
+        }
+
+        private val ALIGNED_TAG_REGEX = Regex("^\\s*(?:\\[(\\d+)]|(\\d+)[.):])\\s*(.+)$")
+        private val STRAY_ID_TAG_REGEX = Regex("\\[\\d+]\\s*")
+
+        /**
+         * Drains newline-terminated `[ID] translated sentence` lines from a streaming buffer,
+         * preserving exact 1-to-1 PDF sentence IDs without waiting for the entire page.
+         */
+        internal fun drainCompleteAlignedAudiobookLines(
+            pending: StringBuilder,
+            orderedPdfIds: List<Int>,
+            fallbackCursor: IntArray
+        ): List<Pair<Int, String>> {
+            val out = mutableListOf<Pair<Int, String>>()
+            while (true) {
+                val nlIdx = pending.indexOf("\n")
+                if (nlIdx < 0) break
+                val rawLine = pending.substring(0, nlIdx).trim()
+                pending.delete(0, nlIdx + 1)
+                if (rawLine.isBlank()) continue
+                parseAlignedAudiobookLine(rawLine, orderedPdfIds, fallbackCursor)?.let { out.add(it) }
+            }
+            return out
+        }
+
+        internal fun parseAlignedAudiobookLine(
+            rawLine: String,
+            orderedPdfIds: List<Int>,
+            fallbackCursor: IntArray
+        ): Pair<Int, String>? {
+            if (orderedPdfIds.isEmpty()) return null
+            val trimmed = rawLine.trim()
+            if (trimmed.isBlank()) return null
+
+            val match = ALIGNED_TAG_REGEX.matchEntire(trimmed)
+            val parsedId = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?: match?.groupValues?.getOrNull(2)?.toIntOrNull()
+            val rawBody = match?.groupValues?.getOrNull(3) ?: trimmed
+            val cleanText = rawBody
+                .replace(STRAY_ID_TAG_REGEX, "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (cleanText.isBlank()) return null
+
+            val matchedPos = if (parsedId != null) orderedPdfIds.indexOf(parsedId) else -1
+            val resolvedId = if (matchedPos >= 0) {
+                fallbackCursor[0] = (matchedPos + 1).coerceAtMost(orderedPdfIds.size)
+                parsedId!!
+            } else {
+                val idx = fallbackCursor[0].coerceIn(0, orderedPdfIds.lastIndex)
+                fallbackCursor[0] = (idx + 1).coerceAtMost(orderedPdfIds.size)
+                orderedPdfIds[idx]
+            }
+            return resolvedId to cleanText
+        }
+
+        /**
+         * Determines whether text extracted from a PDF page is clean digital text suitable for
+         * fast Text-First AI translation/summarization. Returns false for scanned/image PDFs or
+         * garbled font encodings so the reader automatically falls back to Vision OCR.
+         */
+        fun isReadableExtractedPageText(extractedText: String): Boolean {
+            val clean = extractedText.trim()
+            if (clean.length < 80) return false
+            val words = clean.split(Regex("\\s+")).filter { it.any(Char::isLetter) }
+            if (words.size < 12) return false
+            val replacementOrControl = clean.count { it == '\uFFFD' || (it.code < 32 && it != '\n' && it != '\r' && it != '\t') }
+            val garbledRatio = replacementOrControl.toDouble() / clean.length.toDouble()
+            return garbledRatio < 0.08
+        }
+
+        fun extractStreamingTranslationDisplay(rawBuffer: String): String {
+            val trimmed = rawBuffer.trimStart()
+            if (trimmed.isEmpty()) return ""
+            val idx = trimmed.indexOf(STREAM_NOTE_DELIMITER)
+            if (idx >= 0) {
+                return trimmed.substring(0, idx).trim()
+            }
+            // Prevent a partial trailing "---NO" marker from flashing during streaming
+            val partialMarkerIdx = trimmed.lastIndexOf("\n---")
+            if (partialMarkerIdx >= 0 && trimmed.length - partialMarkerIdx <= STREAM_NOTE_DELIMITER.length + 2) {
+                return trimmed.substring(0, partialMarkerIdx).trim()
+            }
+            return trimmed
+        }
+
+        fun parseStreamingPassageResponse(rawText: String): Pair<String, String> {
+            val trimmed = rawText.trim()
+            val idx = trimmed.indexOf(STREAM_NOTE_DELIMITER)
+            return if (idx >= 0) {
+                val translation = trimmed.substring(0, idx).trim()
+                val note = trimmed.substring(idx + STREAM_NOTE_DELIMITER.length).trim()
+                translation to note
+            } else {
+                trimmed to ""
+            }
+        }
+
+        private val PAGE_CITATION_REGEX = Regex(
+            pattern = "\\[(?:Page|Pages|Pg\\.?|P\\.?|পৃষ্ঠা|পাতা)\\s*([0-9০-৯]+)(?:\\s*[-–,]\\s*([0-9০-৯]+))?\\]",
+            option = RegexOption.IGNORE_CASE
+        )
+
+        private fun normalizeDigitsToAscii(raw: String): String {
+            val sb = StringBuilder(raw.length)
+            for (ch in raw) {
+                if (ch in '০'..'৯') {
+                    sb.append(('0'.code + (ch.code - '০'.code)).toChar())
+                } else {
+                    sb.append(ch)
+                }
+            }
+            return sb.toString()
+        }
+
+        fun parsePageCitations(
+            text: String,
+            explicitPages: List<Int> = emptyList(),
+            maxPage: Int = Int.MAX_VALUE
+        ): List<Int> {
+            val safeMax = maxPage.coerceAtLeast(1)
+            val result = linkedSetOf<Int>()
+            explicitPages.forEach { p ->
+                if (p in 1..safeMax) result.add(p)
+            }
+            PAGE_CITATION_REGEX.findAll(text).forEach { match ->
+                val first = normalizeDigitsToAscii(match.groupValues[1]).toIntOrNull()
+                if (first != null && first in 1..safeMax) result.add(first)
+                val secondRaw = match.groupValues.getOrNull(2).orEmpty()
+                val second = if (secondRaw.isNotBlank()) normalizeDigitsToAscii(secondRaw).toIntOrNull() else null
+                if (second != null && second in 1..safeMax) result.add(second)
+            }
+            return result.sorted()
+        }
+        fun serializeSuggestedWords(words: List<SuggestedWord>): String {
+            val arr = JSONArray()
+            words.forEach { w ->
+                arr.put(
+                    JSONObject().apply {
+                        put("word", w.word)
+                        put("partOfSpeech", w.partOfSpeech)
+                        put("banglaMeaning", w.banglaMeaning)
+                        put("literaryNote", w.literaryNote)
+                        put("contextSentence", w.contextSentence)
+                        put("pronunciation", w.pronunciation)
+                    }
+                )
+            }
+            return arr.toString()
+        }
+
+        fun parseSuggestedWords(jsonStr: String): List<SuggestedWord> {
+            if (jsonStr.isBlank()) return emptyList()
+            return try {
+                val arr = JSONArray(jsonStr)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val word = obj.optString("word")
+                        if (word.isNotBlank()) {
+                            add(
+                                SuggestedWord(
+                                    word = word,
+                                    partOfSpeech = obj.optString("partOfSpeech"),
+                                    banglaMeaning = obj.optString("banglaMeaning"),
+                                    literaryNote = obj.optString("literaryNote"),
+                                    contextSentence = obj.optString("contextSentence"),
+                                    pronunciation = obj.optString("pronunciation")
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        fun serializeKeyPoints(points: List<String>): String {
+            val arr = JSONArray()
+            points.forEach { arr.put(it) }
+            return arr.toString()
+        }
+
+        fun parseKeyPoints(jsonStr: String): List<String> {
+            if (jsonStr.isBlank()) return emptyList()
+            return try {
+                val arr = JSONArray(jsonStr)
+                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        const val BOOK_PDF_MAX_CHUNK_CHARS = 4_500
+        const val BOOK_PDF_SUBCHUNK_DELAY_MS = 700L
+
+        /**
+         * Paragraph- and sentence-aware chunker for long/dense PDF pages.
+         * Never truncates text — splits cleanly at paragraph boundaries, then sentence boundaries,
+         * and finally word boundaries so 100% of every page is translated faithfully.
+         */
+        internal fun splitTextIntoBookChunks(
+            text: String,
+            maxChunkChars: Int = BOOK_PDF_MAX_CHUNK_CHARS
+        ): List<String> {
+            val normalized = text.replace("\r\n", "\n").trim()
+            if (normalized.isEmpty()) return emptyList()
+            val safeMax = maxChunkChars.coerceAtLeast(400)
+            if (normalized.length <= safeMax) return listOf(normalized)
+
+            val paragraphs = normalized
+                .split(Regex("\n{2,}"))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+
+            val chunks = mutableListOf<String>()
+            val current = StringBuilder()
+
+            fun flushCurrent() {
+                val built = current.toString().trim()
+                if (built.isNotEmpty()) {
+                    chunks.add(built)
+                }
+                current.clear()
+            }
+
+            fun appendOversizedUnit(unit: String) {
+                val sentences = unit.split(Regex("(?<=[.!?।])\\s+")).filter { it.isNotBlank() }
+                val sentenceBuf = StringBuilder()
+                for (sentence in sentences) {
+                    if (sentence.length > safeMax) {
+                        if (sentenceBuf.isNotEmpty()) {
+                            chunks.add(sentenceBuf.toString().trim())
+                            sentenceBuf.clear()
+                        }
+                        // Last-resort word-boundary split for giant run-on lines
+                        val words = sentence.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                        val wordBuf = StringBuilder()
+                        for (word in words) {
+                            if (wordBuf.isNotEmpty() && wordBuf.length + 1 + word.length > safeMax) {
+                                chunks.add(wordBuf.toString().trim())
+                                wordBuf.clear()
+                            }
+                            if (word.length > safeMax) {
+                                // Pathological token with no spaces
+                                var offset = 0
+                                while (offset < word.length) {
+                                    val end = (offset + safeMax).coerceAtMost(word.length)
+                                    chunks.add(word.substring(offset, end))
+                                    offset = end
+                                }
+                            } else {
+                                if (wordBuf.isNotEmpty()) wordBuf.append(' ')
+                                wordBuf.append(word)
+                            }
+                        }
+                        if (wordBuf.isNotEmpty()) {
+                            chunks.add(wordBuf.toString().trim())
+                        }
+                    } else {
+                        if (sentenceBuf.isNotEmpty() && sentenceBuf.length + 1 + sentence.length > safeMax) {
+                            chunks.add(sentenceBuf.toString().trim())
+                            sentenceBuf.clear()
+                        }
+                        if (sentenceBuf.isNotEmpty()) sentenceBuf.append(' ')
+                        sentenceBuf.append(sentence)
+                    }
+                }
+                if (sentenceBuf.isNotEmpty()) {
+                    chunks.add(sentenceBuf.toString().trim())
+                }
+            }
+
+            for (para in paragraphs) {
+                if (para.length > safeMax) {
+                    flushCurrent()
+                    appendOversizedUnit(para)
+                } else if (current.isEmpty()) {
+                    current.append(para)
+                } else if (current.length + 2 + para.length <= safeMax) {
+                    current.append("\n\n").append(para)
+                } else {
+                    flushCurrent()
+                    current.append(para)
+                }
+            }
+            flushCurrent()
+            return chunks.ifEmpty { listOf(normalized) }
+        }
+
+        /**
+         * Strictly parses a multi-page batched Gemini response wrapped in
+         * `<<<PAGE_N>>> ... <<<END_PAGE_N>>>` tags.
+         * Returns `null` if ANY expected page is missing or blank so caller safely falls back to per-page mode.
+         */
+        internal fun parseBatchedPagesResponse(
+            rawText: String,
+            expectedPageNumbersOneBased: List<Int>
+        ): Map<Int, String>? {
+            if (rawText.isBlank() || expectedPageNumbersOneBased.isEmpty()) return null
+            val cleaned = rawText
+                .replace("\r\n", "\n")
+                .trim()
+                .replace(Regex("^```[a-zA-Z]*\\s*"), "")
+                .replace(Regex("```\\s*$"), "")
+                .trim()
+
+            val result = LinkedHashMap<Int, String>(expectedPageNumbersOneBased.size)
+            for (pageNum in expectedPageNumbersOneBased) {
+                val pattern = Regex(
+                    pattern = "<<<\\s*PAGE[_\\s-]*$pageNum\\s*>>>(.*?)<<<\\s*END[_\\s-]*PAGE[_\\s-]*$pageNum\\s*>>>",
+                    options = setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+                )
+                val match = pattern.find(cleaned) ?: return null
+                val body = match.groupValues.getOrNull(1)?.trim().orEmpty()
+                if (body.isBlank()) return null
+                result[pageNum] = body
+            }
+            return if (result.size == expectedPageNumbersOneBased.size) result else null
+        }
+    }
+}

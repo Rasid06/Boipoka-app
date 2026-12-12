@@ -1,11 +1,44 @@
-<div align="center">
+# BoiPoka Studio
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+**BoiPoka Studio** is a free, open-source Android book reader, Bangla literary translator, audiobook studio, and 500-page English-to-Bangla PDF converter built with Kotlin and Jetpack Compose.
 
-  <h1>Built with AI Studio</h2>
+## Key Features
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+- **PDF & EPUB Reader:** Smooth page rendering, word/sentence tap-to-translate, bookmarks, highlights, reading themes (AMOLED, Paper, Sepia), and Bangla typography controls.
+- **500-Page English → Bangla PDF Converter:**
+  - Generates clean Bangla-only or side-by-side Bilingual (EN + BN) publication-grade PDFs.
+  - Smart sub-page paragraph chunking (zero truncation on long pages) + multi-page smart batching for short pages.
+  - Sequential queue with adaptive pacing, automatic `429` exponential backoff retry (`4s → 9s → 18s → 32s`) with live countdown, Room per-page checkpointing, and instant Pause/Resume.
+  - Automatic on-device ML Kit OCR fallback for scanned / image-only PDFs.
+- **100% Free Forever Architecture (3-Tier AI + Offline):**
+  1. **Zero-Setup Offline Mode:** Google ML Kit on-device English↔Bangla translation, OCR, and Android TTS — works completely offline with no API key required.
+  2. **Optional Free BYOK (Bring Your Own Key):** Use your own free **Google Gemini API Key** (from Google AI Studio, no credit card required) or **OpenRouter API Key** (with curated `:free` model presets + custom model IDs), encrypted locally with Android Keystore AES-256-GCM.
+  3. **Built-in Default AI & Optional Cloud Sync:** Supported via Firebase AI Logic and Firebase Firestore when configured with your own Firebase project.
+- **Study Companion:** Wordbook, spaced-repetition Flashcards, interactive page quizzes, document glossary lock, and hands-free Bangla Read-Along audiobook narration.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Security & Privacy
 
-</div>
+- User-supplied BYOK API keys are encrypted on-device using hardware-backed Android Keystore (`AES/GCM/NoPadding`), excluded from Android cloud backups, never logged, and never synced to Firestore.
+- No broad storage permissions (`READ_EXTERNAL_STORAGE` / `READ_MEDIA_*`) — uses Android's Storage Access Framework and Photo Picker.
+- Includes in-app account and cloud data deletion under **Account → Delete Account & Cloud Data**.
+
+## Building Locally
+
+1. Clone the repository and open it in **Android Studio** (JDK 11+, Android SDK 36).
+2. *(Optional — for Firebase Cloud Sync / Built-in AI)*: Add your own Firebase project's `google-services.json` inside `app/`. If you only want offline ML Kit + BYOK free API keys, the project still compiles without `google-services.json`.
+3. Build and test:
+   ```bash
+   ./gradlew :app:testDebugUnitTest
+   ./gradlew :app:assembleDebug
+   ```
+4. For release publishing on Google Play, sign the Android App Bundle (`./gradlew :app:bundleRelease`) with your own release keystore.
+
+## Using Free BYOK API Keys Inside the App
+
+1. Open **Settings → AI & Translation → AI প্রোভাইডার ও ফ্রি API Key (BYOK)** (or tap the **🔑 BYOK** chip inside the Bangla PDF Converter).
+2. Choose **Google Gemini Key** (get a free key at `https://aistudio.google.com/apikey`) or **OpenRouter Key** (get a free key at `https://openrouter.ai/keys` and pick a `:free` model).
+3. Paste your key, tap **Test Key** to verify, and tap **Save**.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

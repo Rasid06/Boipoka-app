@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Layered bottom book cover base inside 66dp safe zone [21..87] -->
+    <path
+        android:fillAlpha="0.45"
+        android:pathData="M24,74.5 Q39,79 54,82.5 Q69,79 84,74.5 L84,77.2 Q69,81.8 54,85.2 Q39,81.8 24,77.2 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="24"
+                android:startY="75"
+                android:endX="84"
+                android:endY="85"
+                android:type="linear">
+                <item android:color="#34D399" android:offset="0.0" />
+                <item android:color="#059669" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Left open book page (bright mint-to-emerald gradient) -->
+    <path android:pathData="M52.6,44.2 C44.8,39.4 35.8,37.8 28.5,38.4 C26.8,38.55 25.5,39.9 25.5,41.6 L25.5,70.2 C25.5,71.85 26.85,73.15 28.5,73.25 C36.2,73.7 45.2,75.5 52.6,79.8 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="25.5"
+                android:startY="38"
+                android:endX="52.6"
+                android:endY="79.8"
+                android:type="linear">
+                <item android:color="#34D399" android:offset="0.0" />
+                <item android:color="#10B981" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Right open book page (balanced emerald gradient for crisp center-fold depth) -->
+    <path android:pathData="M55.4,44.2 C63.2,39.4 72.2,37.8 79.5,38.4 C81.2,38.55 82.5,39.9 82.5,41.6 L82.5,70.2 C82.5,71.85 81.15,73.15 79.5,73.25 C71.8,73.7 62.8,75.5 55.4,79.8 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="55.4"
+                android:startY="38"
+                android:endX="82.5"
+                android:endY="79.8"
+                android:type="linear">
+                <item android:color="#28C991" android:offset="0.0" />
+                <item android:color="#059669" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle dark editorial text lines on the left page -->
+    <path
+        android:fillColor="#0B1215"
+        android:fillAlpha="0.28"
+        android:pathData="M31.5,48.5 Q39.5,48.8 46.8,51.2 A1.35,1.35 0 0,1 46.1,53.8 Q39.2,51.5 31.5,51.2 A1.35,1.35 0 0,1 31.5,48.5 Z" />
+    <path
+        android:fillColor="#0B1215"
+        android:fillAlpha="0.24"
+        android:pathData="M31.5,56.2 Q39.2,56.5 46.2,58.8 A1.35,1.35 0 0,1 45.5,61.4 Q38.9,59.2 31.5,58.9 A1.35,1.35 0 0,1 31.5,56.2 Z" />
+    <path
+        android:fillColor="#0B1215"
+        android:fillAlpha="0.20"
+        android:pathData="M31.5,63.9 Q37.5,64.1 42.5,65.7 A1.35,1.35 0 0,1 41.8,68.3 Q37.1,66.8 31.5,66.6 A1.35,1.35 0 0,1 31.5,63.9 Z" />
+
+    <!-- Sleek notched bookmark ribbon tucked on the right page -->
+    <path android:pathData="M67.2,37.8 L75.2,36.8 L75.2,56.2 L71.2,52.8 L67.2,56.2 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="71.2"
+                android:startY="36.8"
+                android:endX="71.2"
+                android:endY="56.2"
+                android:type="linear">
+                <item android:color="#D1FAE5" android:offset="0.0" />
+                <item android:color="#6EE7B7" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Primary 4-point AI sparkle star floating above the open book spine -->
+    <path android:pathData="M54,23.2 C54.7,27.8 56.2,29.3 60.8,30.0 C56.2,30.7 54.7,32.2 54,36.8 C53.3,32.2 51.8,30.7 47.2,30.0 C51.8,29.3 53.3,27.8 54,23.2 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="54"
+                android:startY="23.2"
+                android:endX="54"
+                android:endY="36.8"
+                android:type="linear">
+                <item android:color="#ECFDF5" android:offset="0.0" />
+                <item android:color="#34D399" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle secondary accent sparkle dot -->
+    <path
+        android:fillColor="#A7F3D0"
+        android:pathData="M64.2,25.2 C64.5,27.0 65.1,27.6 66.9,27.9 C65.1,28.2 64.5,28.8 64.2,30.6 C63.9,28.8 63.3,28.2 61.5,27.9 C63.3,27.6 63.9,27.0 64.2,25.2 Z" />
+</vector>

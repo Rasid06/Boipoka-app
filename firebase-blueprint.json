@@ -1,0 +1,136 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user study profile and preferences for BoiPoka Studio.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the profile owner." },
+        "displayName": { "type": "string", "description": "User display name." },
+        "email": { "type": "string", "description": "Optional user email address." },
+        "preferredTone": { "type": "string", "enum": ["literary", "modern", "academic"], "description": "Preferred translation register." },
+        "dailyGoal": { "type": "integer", "description": "Daily flashcard review target." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "preferredTone", "dailyGoal", "createdAt", "updatedAt"]
+    },
+    "BookRecord": {
+      "title": "BookRecord",
+      "description": "Synced book metadata, reading position, and page bookmarks.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "author": { "type": "string" },
+        "totalPages": { "type": "integer" },
+        "currentPage": { "type": "integer" },
+        "bookmarkedPages": { "type": "array" },
+        "shelfName": { "type": "string" },
+        "favorite": { "type": "boolean" },
+        "lastOpenedAtMillis": { "type": "integer" },
+        "updatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "author", "totalPages", "currentPage", "bookmarkedPages", "lastOpenedAtMillis", "updatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "WordEntry": {
+      "title": "WordEntry",
+      "description": "Saved multilingual vocabulary item and spaced-repetition flashcard state.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "bookId": { "type": "string" },
+        "bookTitle": { "type": "string" },
+        "word": { "type": "string" },
+        "partOfSpeech": { "type": "string" },
+        "banglaMeaning": { "type": "string" },
+        "literaryNote": { "type": "string" },
+        "contextSentence": { "type": "string" },
+        "pronunciation": { "type": "string" },
+        "pageNumber": { "type": "integer" },
+        "sourceLanguage": { "type": "string" },
+        "targetLanguage": { "type": "string" },
+        "highlightColor": { "type": "string" },
+        "personalNote": { "type": "string" },
+        "startWordIndex": { "type": "integer" },
+        "endWordIndex": { "type": "integer" },
+        "masteryLevel": { "type": "integer" },
+        "reviewCount": { "type": "integer" },
+        "easeFactor": { "type": "number" },
+        "nextReviewAtMillis": { "type": "integer" },
+        "starred": { "type": "boolean" },
+        "updatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "bookId", "bookTitle", "word", "partOfSpeech", "banglaMeaning", "literaryNote", "contextSentence", "pronunciation", "pageNumber", "masteryLevel", "reviewCount", "easeFactor", "nextReviewAtMillis", "starred", "updatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "PageNote": {
+      "title": "PageNote",
+      "description": "Synced AI translation and single-page summary cache entry.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "bookId": { "type": "string" },
+        "pageNumber": { "type": "integer" },
+        "sourceLanguage": { "type": "string" },
+        "targetLanguage": { "type": "string" },
+        "tone": { "type": "string", "enum": ["literary", "modern", "academic"] },
+        "englishExcerpt": { "type": "string" },
+        "banglaTranslation": { "type": "string" },
+        "literaryNotes": { "type": "string" },
+        "summaryHeadline": { "type": "string" },
+        "summaryBangla": { "type": "string" },
+        "keyPoints": { "type": "array" },
+        "updatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "bookId", "pageNumber", "tone", "englishExcerpt", "banglaTranslation", "literaryNotes", "summaryHeadline", "summaryBangla", "keyPoints", "updatedAtMillis", "createdAt", "updatedAt"]
+    },
+    "GlossaryRecord": {
+      "title": "GlossaryRecord",
+      "description": "Per-document or global user-approved terminology rule for Translation Quality Control.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "documentId": { "type": "string" },
+        "sourceTerm": { "type": "string" },
+        "targetTerm": { "type": "string" },
+        "sourceLanguage": { "type": "string" },
+        "targetLanguage": { "type": "string" },
+        "notes": { "type": "string" },
+        "approved": { "type": "boolean" },
+        "locked": { "type": "boolean" },
+        "updatedAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "documentId", "sourceTerm", "targetTerm", "sourceLanguage", "targetLanguage", "notes", "approved", "locked", "updatedAtMillis", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user BoiPoka Studio study profile."
+    },
+    "/users/{userId}/books/{bookId}": {
+      "schema": { "$ref": "#/entities/BookRecord" },
+      "description": "Per-user synced PDF metadata and reading progress."
+    },
+    "/users/{userId}/wordbook/{wordId}": {
+      "schema": { "$ref": "#/entities/WordEntry" },
+      "description": "Per-user saved vocabulary and flashcard review state."
+    },
+    "/users/{userId}/page_notes/{noteId}": {
+      "schema": { "$ref": "#/entities/PageNote" },
+      "description": "Per-user cached AI translations and page summaries."
+    },
+    "/users/{userId}/glossary/{glossaryId}": {
+      "schema": { "$ref": "#/entities/GlossaryRecord" },
+      "description": "Per-user document & global terminology glossary."
+    }
+  }
+}

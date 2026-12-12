@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   BoiPoka Studio v13 Auto Backup rules (API 24–30).
+   Excludes Firebase Auth, App Check debug tokens, and Play Services tokens so
+   sensitive credentials or stale device secrets are never backed up to Google Drive.
+-->
+<full-backup-content>
+    <include domain="database" path="." />
+    <include domain="sharedpref" path="." />
+    <exclude domain="sharedpref" path="com.google.firebase.appcheck.debug.store." />
+    <exclude domain="sharedpref" path="com.google.firebase.auth.api.Store." />
+    <exclude domain="sharedpref" path="com.google.android.gms.appid.xml" />
+    <exclude domain="sharedpref" path="com.google.android.gms.measurement.prefs.xml" />
+    <exclude domain="sharedpref" path="boipoka_byok_vault_v1.xml" />
+</full-backup-content>

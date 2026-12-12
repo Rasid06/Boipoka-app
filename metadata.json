@@ -1,0 +1,6 @@
+{
+  "name": "BoiPoka Studio",
+  "description": "Offline-first Android PDF reader with context-aware English-to-Bangla literary translation, single-page summarization, Bangla audio playback, wordbooks, flashcards, and optional cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

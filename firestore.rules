@@ -1,0 +1,216 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
+             data.preferredTone is string && data.preferredTone in ['literary', 'modern', 'academic'] &&
+             data.dailyGoal is int && data.dailyGoal >= 1 && data.dailyGoal <= 200 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidBookRecord(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.author is string && data.author.size() <= 120 &&
+             data.totalPages is int && data.totalPages >= 1 && data.totalPages <= 10000 &&
+             data.currentPage is int && data.currentPage >= 0 && data.currentPage <= 10000 &&
+             data.bookmarkedPages is list && data.bookmarkedPages.size() <= 200 &&
+             (data.bookmarkedPages.size() == 0 || data.bookmarkedPages[0] is int) &&
+             (!('shelfName' in data) || (data.shelfName is string && data.shelfName.size() <= 60)) &&
+             (!('favorite' in data) || data.favorite is bool) &&
+             data.lastOpenedAtMillis is int && data.lastOpenedAtMillis >= 0 &&
+             data.updatedAtMillis is int && data.updatedAtMillis >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidWordEntry(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.bookId is string && data.bookId.size() <= 128 &&
+             data.bookTitle is string && data.bookTitle.size() <= 200 &&
+             data.word is string && data.word.size() >= 1 && data.word.size() <= 120 &&
+             data.partOfSpeech is string && data.partOfSpeech.size() <= 40 &&
+             data.banglaMeaning is string && data.banglaMeaning.size() >= 1 && data.banglaMeaning.size() <= 500 &&
+             data.literaryNote is string && data.literaryNote.size() <= 1000 &&
+             data.contextSentence is string && data.contextSentence.size() <= 1000 &&
+             data.pronunciation is string && data.pronunciation.size() <= 120 &&
+             data.pageNumber is int && data.pageNumber >= 0 && data.pageNumber <= 10000 &&
+             (!('sourceLanguage' in data) || (data.sourceLanguage is string && data.sourceLanguage.size() <= 24)) &&
+             (!('targetLanguage' in data) || (data.targetLanguage is string && data.targetLanguage.size() <= 24)) &&
+             (!('highlightColor' in data) || (data.highlightColor is string && data.highlightColor.size() <= 24)) &&
+             (!('personalNote' in data) || (data.personalNote is string && data.personalNote.size() <= 1000)) &&
+             (!('startWordIndex' in data) || (data.startWordIndex is int && data.startWordIndex >= -1 && data.startWordIndex <= 50000)) &&
+             (!('endWordIndex' in data) || (data.endWordIndex is int && data.endWordIndex >= -1 && data.endWordIndex <= 50000)) &&
+             data.masteryLevel is int && data.masteryLevel >= 0 && data.masteryLevel <= 5 &&
+             data.reviewCount is int && data.reviewCount >= 0 && data.reviewCount <= 10000 &&
+             data.easeFactor is number && data.easeFactor >= 1.0 && data.easeFactor <= 5.0 &&
+             data.nextReviewAtMillis is int && data.nextReviewAtMillis >= 0 &&
+             data.starred is bool &&
+             data.updatedAtMillis is int && data.updatedAtMillis >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidPageNote(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.bookId is string && data.bookId.size() >= 1 && data.bookId.size() <= 128 &&
+             data.pageNumber is int && data.pageNumber >= 0 && data.pageNumber <= 10000 &&
+             (!('sourceLanguage' in data) || (data.sourceLanguage is string && data.sourceLanguage.size() <= 24)) &&
+             (!('targetLanguage' in data) || (data.targetLanguage is string && data.targetLanguage.size() <= 24)) &&
+             data.tone is string && data.tone in ['literary', 'modern', 'academic'] &&
+             data.englishExcerpt is string && data.englishExcerpt.size() <= 8000 &&
+             data.banglaTranslation is string && data.banglaTranslation.size() <= 12000 &&
+             data.literaryNotes is string && data.literaryNotes.size() <= 3000 &&
+             data.summaryHeadline is string && data.summaryHeadline.size() <= 300 &&
+             data.summaryBangla is string && data.summaryBangla.size() <= 4000 &&
+             data.keyPoints is list && data.keyPoints.size() <= 10 &&
+             (data.keyPoints.size() == 0 || data.keyPoints[0] is string) &&
+             data.updatedAtMillis is int && data.updatedAtMillis >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidGlossaryEntry(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.documentId is string && data.documentId.size() >= 1 && data.documentId.size() <= 128 &&
+             data.sourceTerm is string && data.sourceTerm.size() >= 1 && data.sourceTerm.size() <= 120 &&
+             data.targetTerm is string && data.targetTerm.size() >= 1 && data.targetTerm.size() <= 240 &&
+             data.sourceLanguage is string && data.sourceLanguage.size() >= 1 && data.sourceLanguage.size() <= 24 &&
+             data.targetLanguage is string && data.targetLanguage.size() >= 1 && data.targetLanguage.size() <= 24 &&
+             data.notes is string && data.notes.size() <= 500 &&
+             data.approved is bool &&
+             data.locked is bool &&
+             data.updatedAtMillis is int && data.updatedAtMillis >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'preferredTone', 'dailyGoal', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'preferredTone', 'dailyGoal', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'preferredTone', 'dailyGoal', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /books/{bookId} {
+        allow get: if isOwner(userId) && isValidId(bookId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(bookId) &&
+                         incoming().keys().hasAll(['userId', 'title', 'author', 'totalPages', 'currentPage', 'bookmarkedPages', 'lastOpenedAtMillis', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'title', 'author', 'totalPages', 'currentPage', 'bookmarkedPages', 'shelfName', 'favorite', 'lastOpenedAtMillis', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         isValidBookRecord(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(bookId) &&
+                         isValidBookRecord(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'author', 'totalPages', 'currentPage', 'bookmarkedPages', 'shelfName', 'favorite', 'lastOpenedAtMillis', 'updatedAtMillis', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(bookId);
+      }
+
+      match /wordbook/{wordId} {
+        allow get: if isOwner(userId) && isValidId(wordId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(wordId) &&
+                         incoming().keys().hasAll(['userId', 'bookId', 'bookTitle', 'word', 'partOfSpeech', 'banglaMeaning', 'literaryNote', 'contextSentence', 'pronunciation', 'pageNumber', 'masteryLevel', 'reviewCount', 'easeFactor', 'nextReviewAtMillis', 'starred', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'bookId', 'bookTitle', 'word', 'partOfSpeech', 'banglaMeaning', 'literaryNote', 'contextSentence', 'pronunciation', 'pageNumber', 'sourceLanguage', 'targetLanguage', 'highlightColor', 'personalNote', 'startWordIndex', 'endWordIndex', 'masteryLevel', 'reviewCount', 'easeFactor', 'nextReviewAtMillis', 'starred', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         isValidWordEntry(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(wordId) &&
+                         isValidWordEntry(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['bookId', 'bookTitle', 'word', 'partOfSpeech', 'banglaMeaning', 'literaryNote', 'contextSentence', 'pronunciation', 'pageNumber', 'sourceLanguage', 'targetLanguage', 'highlightColor', 'personalNote', 'startWordIndex', 'endWordIndex', 'masteryLevel', 'reviewCount', 'easeFactor', 'nextReviewAtMillis', 'starred', 'updatedAtMillis', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(wordId);
+      }
+
+      match /page_notes/{noteId} {
+        allow get: if isOwner(userId) && isValidId(noteId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(noteId) &&
+                         incoming().keys().hasAll(['userId', 'bookId', 'pageNumber', 'tone', 'englishExcerpt', 'banglaTranslation', 'literaryNotes', 'summaryHeadline', 'summaryBangla', 'keyPoints', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'bookId', 'pageNumber', 'sourceLanguage', 'targetLanguage', 'tone', 'englishExcerpt', 'banglaTranslation', 'literaryNotes', 'summaryHeadline', 'summaryBangla', 'keyPoints', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         isValidPageNote(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(noteId) &&
+                         isValidPageNote(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['bookId', 'pageNumber', 'sourceLanguage', 'targetLanguage', 'tone', 'englishExcerpt', 'banglaTranslation', 'literaryNotes', 'summaryHeadline', 'summaryBangla', 'keyPoints', 'updatedAtMillis', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(noteId);
+      }
+
+      match /glossary/{glossaryId} {
+        allow get: if isOwner(userId) && isValidId(glossaryId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(glossaryId) &&
+                         incoming().keys().hasAll(['userId', 'documentId', 'sourceTerm', 'targetTerm', 'sourceLanguage', 'targetLanguage', 'notes', 'approved', 'locked', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'documentId', 'sourceTerm', 'targetTerm', 'sourceLanguage', 'targetLanguage', 'notes', 'approved', 'locked', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         isValidGlossaryEntry(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(glossaryId) &&
+                         isValidGlossaryEntry(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['documentId', 'sourceTerm', 'targetTerm', 'sourceLanguage', 'targetLanguage', 'notes', 'approved', 'locked', 'updatedAtMillis', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(glossaryId);
+      }
+    }
+  }
+}
