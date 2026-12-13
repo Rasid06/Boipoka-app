@@ -20,7 +20,19 @@ sealed interface EpubContentBlock {
         val isBold: Boolean = false,
         val isQuote: Boolean = false
     ) : EpubContentBlock
-    data class ImageBlock(val imageBytes: ByteArray, val altText: String = "") : EpubContentBlock
+    data class ImageBlock(val imageBytes: ByteArray, val altText: String = "") : EpubContentBlock {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is ImageBlock) return false
+            return altText == other.altText && imageBytes.contentEquals(other.imageBytes)
+        }
+
+        override fun hashCode(): Int {
+            var result = imageBytes.contentHashCode()
+            result = 31 * result + altText.hashCode()
+            return result
+        }
+    }
 }
 
 data class EpubPage(
@@ -312,11 +324,32 @@ class EpubBookSession(private val file: File) {
             return bytes.toString(Charset.forName("UTF-8"))
         }
 
+        private const val MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024
+
         private fun readZipBytes(zip: ZipFile, path: String): ByteArray? {
+            val clean = path.removePrefix("/")
+            val decoded = runCatching { java.net.URLDecoder.decode(clean, "UTF-8") }.getOrDefault(clean)
             val entry = zip.getEntry(path)
-                ?: zip.getEntry(path.removePrefix("/"))
+                ?: zip.getEntry(clean)
+                ?: zip.getEntry(decoded)
+                ?: zip.entries().asSequence().firstOrNull {
+                    it.name.equals(clean, ignoreCase = true) || it.name.equals(decoded, ignoreCase = true)
+                }
                 ?: return null
-            return zip.getInputStream(entry).use { it.readBytes() }
+            if (entry.size > MAX_ZIP_ENTRY_BYTES) return null
+            return zip.getInputStream(entry).use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > MAX_ZIP_ENTRY_BYTES) return null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
         }
 
         private fun extractXmlTagValue(xml: String, tagName: String): String? {

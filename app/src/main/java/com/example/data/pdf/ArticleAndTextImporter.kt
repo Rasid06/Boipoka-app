@@ -71,7 +71,7 @@ object ArticleAndTextImporter {
     ): Result<ImportedArticleBook> = withContext(Dispatchers.IO) {
         try {
             val raw = context.contentResolver.openInputStream(uri)?.use { stream ->
-                stream.bufferedReader(StandardCharsets.UTF_8).readText()
+                readUtf8Bounded(stream, MAX_WEB_ARTICLE_BYTES)
             } ?: return@withContext Result.failure(IllegalStateException("টেক্সট ফাইল পড়া যায়নি।"))
             val title = displayName
                 ?.substringBeforeLast('.')
@@ -124,7 +124,7 @@ object ArticleAndTextImporter {
         return host.contains(".")
     }
 
-    private fun isPublicInetAddress(addr: InetAddress): Boolean {
+    internal fun isPublicInetAddress(addr: InetAddress): Boolean {
         if (addr.isAnyLocalAddress ||
             addr.isLoopbackAddress ||
             addr.isLinkLocalAddress ||
@@ -134,15 +134,32 @@ object ArticleAndTextImporter {
             return false
         }
         val bytes = addr.address
+        fun isPrivateIpv4(a: Int, b: Int): Boolean {
+            if (a == 0 || a == 10 || a == 127) return true
+            if (a == 169 && b == 254) return true
+            if (a == 192 && b == 168) return true
+            if (a == 172 && b in 16..31) return true
+            if (a == 100 && b in 64..127) return true
+            if (a >= 224) return true
+            return false
+        }
         if (bytes.size == 4) {
             val a = bytes[0].toInt() and 0xFF
             val b = bytes[1].toInt() and 0xFF
-            if (a == 0 || a == 10 || a == 127) return false
-            if (a == 169 && b == 254) return false
-            if (a == 192 && b == 168) return false
-            if (a == 172 && b in 16..31) return false
-            if (a == 100 && b in 64..127) return false
-            if (a >= 224) return false
+            if (isPrivateIpv4(a, b)) return false
+        } else if (bytes.size == 16) {
+            val first = bytes[0].toInt() and 0xFF
+            // IPv6 Unique Local Address (fc00::/7)
+            if ((first and 0xFE) == 0xFC) return false
+            // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+            val isIpv4Mapped = (0..9).all { bytes[it].toInt() == 0 } &&
+                (bytes[10].toInt() and 0xFF) == 0xFF &&
+                (bytes[11].toInt() and 0xFF) == 0xFF
+            if (isIpv4Mapped) {
+                val a = bytes[12].toInt() and 0xFF
+                val b = bytes[13].toInt() and 0xFF
+                if (isPrivateIpv4(a, b)) return false
+            }
         }
         return true
     }
@@ -385,14 +402,35 @@ $bodyHtml
             .replace("\"", "&quot;")
             .replace("'", "&apos;")
 
-    private fun decodeBasicEntities(raw: String): String =
-        raw.replace("&nbsp;", " ")
-            .replace("&amp;", "&")
+    private val NUMERIC_ENTITY_REGEX = Regex("&#(x?[0-9a-fA-F]{1,6});")
+
+    private fun decodeBasicEntities(raw: String): String {
+        val named = raw.replace("&nbsp;", " ")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
             .replace("&quot;", "\"")
             .replace("&#39;", "'")
             .replace("&apos;", "'")
+            .replace("&rsquo;", "’")
+            .replace("&lsquo;", "‘")
+            .replace("&rdquo;", "”")
+            .replace("&ldquo;", "“")
+            .replace("&hellip;", "…")
             .replace("&mdash;", "—")
             .replace("&ndash;", "–")
+        val withNumeric = NUMERIC_ENTITY_REGEX.replace(named) { m ->
+            val token = m.groupValues[1]
+            val codePoint = if (token.startsWith("x", ignoreCase = true)) {
+                token.substring(1).toIntOrNull(16)
+            } else {
+                token.toIntOrNull(10)
+            }
+            if (codePoint != null && codePoint in 32..0x10FFFF && Character.isValidCodePoint(codePoint)) {
+                String(Character.toChars(codePoint))
+            } else {
+                m.value
+            }
+        }
+        return withNumeric.replace("&amp;", "&")
+    }
 }

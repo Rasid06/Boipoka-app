@@ -174,9 +174,11 @@ class PdfBookSession(
         if (closed.get() || !file.exists()) return@withContext false
         renderMutex.withLock {
             if (renderer != null) return@withLock true
+            var fd: ParcelFileDescriptor? = null
+            var r: PdfRenderer? = null
             try {
-                val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                val r = PdfRenderer(fd)
+                fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                r = PdfRenderer(fd)
                 pfd = fd
                 renderer = r
                 pageCount = r.pageCount
@@ -192,8 +194,16 @@ class PdfBookSession(
                     }
                 }
                 true
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to open PdfRenderer for ${file.name}", e)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (renderer == null) {
+                    try { r?.close() } catch (_: Exception) {}
+                }
+                if (pfd == null) {
+                    try { fd?.close() } catch (_: Exception) {}
+                }
+                Log.e(TAG, "Failed to open PdfRenderer for ${file.name}", t)
                 false
             }
         }
@@ -246,8 +256,10 @@ class PdfBookSession(
                 bitmapCache.put(pageIndex, bitmap)
                 onRenderTimeMs((System.currentTimeMillis() - startMs).coerceAtLeast(1L))
                 bitmap
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to render page $pageIndex", e)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed to render page $pageIndex", t)
                 null
             } finally {
                 try { page?.close() } catch (_: Exception) {}
@@ -283,8 +295,10 @@ class PdfBookSession(
                 }
                 textLayoutCache.put(pageIndex, finalLayout)
                 finalLayout
-            } catch (e: Exception) {
-                Log.w(TAG, "Could not extract text layout for page $pageIndex", e)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not extract text layout for page $pageIndex", t)
                 PdfPageTextLayout(pageIndex, emptyList(), emptyMap())
             }
         }

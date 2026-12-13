@@ -1,14 +1,15 @@
 # BoiPoka Studio
 
-**BoiPoka Studio** is a free, open-source Android book reader, Bangla literary translator, audiobook studio, and 500-page English-to-Bangla PDF converter built with Kotlin and Jetpack Compose.
+**BoiPoka Studio** is a free, open-source Android book reader, 24-language literary translator, audiobook studio, and 500-page AI PDF converter (default **English → Bangla**) built with Kotlin and Jetpack Compose.
 
 ## Key Features
 
 - **PDF & EPUB Reader:** Smooth page rendering, word/sentence tap-to-translate, bookmarks, highlights, reading themes (AMOLED, Paper, Sepia), and Bangla typography controls.
-- **500-Page English → Bangla PDF Converter:**
-  - Generates clean Bangla-only or side-by-side Bilingual (EN + BN) publication-grade PDFs.
+- **500-Page 24-Language AI PDF Converter (Default: English → বাংলা):**
+  - Convert PDFs between any of **24 supported languages** (with searchable picker, one-tap Swap, Auto-Detect source, and RTL BiDi typesetting for Arabic & Persian).
+  - Generates clean single-language or side-by-side Bilingual publication-grade PDFs.
   - Smart sub-page paragraph chunking (zero truncation on long pages) + multi-page smart batching for short pages.
-  - Sequential queue with adaptive pacing, automatic `429` exponential backoff retry (`4s → 9s → 18s → 32s`) with live countdown, Room per-page checkpointing, and instant Pause/Resume.
+  - Sequential queue with adaptive pacing, automatic `429` exponential backoff retry (`4s → 9s → 18s → 32s`) with live countdown, Room per-page checkpointing per language, and instant Pause/Resume.
   - Automatic on-device ML Kit OCR fallback for scanned / image-only PDFs.
 - **100% Free Forever Architecture (3-Tier AI + Offline):**
   1. **Zero-Setup Offline Mode:** Google ML Kit on-device English↔Bangla translation, OCR, and Android TTS — works completely offline with no API key required.

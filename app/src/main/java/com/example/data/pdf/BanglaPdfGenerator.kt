@@ -12,11 +12,13 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.text.Layout
 import android.text.StaticLayout
+import android.text.TextDirectionHeuristics
 import android.text.TextPaint
 import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
+import com.example.data.language.LanguageRegistry
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.multipdf.PDFMergerUtility
@@ -97,13 +99,23 @@ object BanglaPdfGenerator {
         startPageOneBased: Int,
         endPageOneBased: Int,
         engineSummaryLabel: String,
+        sourceLanguage: String = "en",
+        targetLanguage: String = "bn",
         onBuildProgress: (renderedBatches: Int, totalBatches: Int) -> Unit = { _, _ -> }
     ): GeneratedBanglaPdfResult = withContext(Dispatchers.IO) {
         require(pages.isNotEmpty()) { "কমপক্ষে ১টি অনুবাদ করা পেজ প্রয়োজন।" }
 
+        val sourceCanon = LanguageRegistry.canonicalize(sourceLanguage)
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        val isBanglaTarget = targetCanon == "bn"
         val outDir = File(context.filesDir, "converted_bangla_pdfs").apply { if (!exists()) mkdirs() }
         val safeTitle = sanitizeFileStem(bookTitle)
-        val modeTag = if (layoutMode == BanglaPdfLayoutMode.BILINGUAL) "bilingual" else "bangla"
+        val langSlug = if (isBanglaTarget) "bangla" else targetCanon.lowercase().replace(Regex("[^a-z0-9]"), "")
+        val modeTag = if (layoutMode == BanglaPdfLayoutMode.BILINGUAL) {
+            if (isBanglaTarget) "bilingual" else "${langSlug}_bilingual"
+        } else {
+            langSlug
+        }
         val rangeTag = "p${startPageOneBased}_${endPageOneBased}"
         val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
         val finalFile = File(outDir, "${safeTitle}_${modeTag}_${rangeTag}_$stamp.pdf")
@@ -136,6 +148,8 @@ object BanglaPdfGenerator {
                     startPageOneBased = startPageOneBased,
                     endPageOneBased = endPageOneBased,
                     engineSummaryLabel = engineSummaryLabel,
+                    sourceLanguage = sourceCanon,
+                    targetLanguage = targetCanon,
                     startingOutputPageNumber = runningOutputPageNumber,
                     targetFile = batchFile
                 )
@@ -162,6 +176,7 @@ object BanglaPdfGenerator {
                     bookTitle = bookTitle,
                     pages = pages,
                     layoutMode = layoutMode,
+                    targetLanguage = targetCanon,
                     outputFile = finalFile
                 )
                 onBuildProgress(batches.size, batches.size)
@@ -189,6 +204,8 @@ object BanglaPdfGenerator {
         startPageOneBased: Int,
         endPageOneBased: Int,
         engineSummaryLabel: String,
+        sourceLanguage: String = "en",
+        targetLanguage: String = "bn",
         startingOutputPageNumber: Int,
         targetFile: File
     ): Int {
@@ -197,26 +214,50 @@ object BanglaPdfGenerator {
             val document = PdfDocument()
             doc = document
 
-            val banglaTypeface = runCatching {
+            val sourceCanon = LanguageRegistry.canonicalize(sourceLanguage)
+            val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+            val isBanglaTarget = targetCanon == "bn"
+            val isRtlTarget = LanguageRegistry.isRtl(targetCanon)
+            val isRtlSource = LanguageRegistry.isRtl(sourceCanon)
+            val targetEnglishName = LanguageRegistry.displayName(targetCanon, includeNative = false)
+            val targetNativeDisplay = LanguageRegistry.displayName(targetCanon, includeNative = true)
+            val sourceDisplay = if (sourceCanon == LanguageRegistry.AUTO) {
+                "Original"
+            } else {
+                LanguageRegistry.displayName(sourceCanon, includeNative = false)
+            }
+
+            val bundledBanglaTypeface = runCatching {
                 ResourcesCompat.getFont(context, R.font.hind_siliguri)
             }.getOrNull() ?: Typeface.SANS_SERIF
-            val banglaBold = Typeface.create(banglaTypeface, Typeface.BOLD)
+            // Use bundled Hind Siliguri for Bangla; use Android system SANS_SERIF fallback cascade for all other 23 scripts
+            // (Arabic, Persian, Hindi, Tamil, Mandarin, Japanese, Cyrillic, Greek, Berber, Quechua, European Latin)
+            val bodyTypeface = if (isBanglaTarget) bundledBanglaTypeface else Typeface.SANS_SERIF
+            val bodyBold = Typeface.create(bodyTypeface, Typeface.BOLD)
+            val uiTypeface = if (isBanglaTarget) bundledBanglaTypeface else Typeface.SANS_SERIF
+            val uiBold = Typeface.create(uiTypeface, Typeface.BOLD)
+            val sourceTypeface = when {
+                sourceCanon == "bn" -> bundledBanglaTypeface
+                sourceCanon in setOf("en", "fr", "es", "pt", "de", "it", "nl", "ro", "tr", "sw", "id", "ms", "qu", "sr-Latn") ->
+                    Typeface.create(Typeface.SERIF, Typeface.NORMAL)
+                else -> Typeface.SANS_SERIF
+            }
             val contentWidth = (PAGE_WIDTH - MARGIN_X * 2).toInt()
 
             val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(16, 130, 95)
                 textSize = 9.5f
-                typeface = banglaBold
+                typeface = uiBold
             }
             val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(110, 118, 129)
                 textSize = 9.5f
-                typeface = banglaTypeface
+                typeface = uiTypeface
             }
             val sectionBadgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(6, 95, 70)
                 textSize = 11f
-                typeface = banglaBold
+                typeface = uiBold
             }
             val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(212, 222, 218)
@@ -226,20 +267,20 @@ object BanglaPdfGenerator {
                 color = Color.rgb(16, 185, 129)
                 strokeWidth = 3f
             }
-            val banglaBodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            val targetBodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(22, 28, 36)
-                textSize = 13.5f
-                typeface = banglaTypeface
+                textSize = if (isRtlTarget) 14.2f else 13.5f
+                typeface = bodyTypeface
             }
-            val banglaHeadingPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            val targetHeadingPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(6, 78, 59)
                 textSize = 15.5f
-                typeface = banglaBold
+                typeface = bodyBold
             }
-            val englishSourcePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            val sourceTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(71, 85, 105)
                 textSize = 10.5f
-                typeface = Typeface.create(Typeface.SERIF, Typeface.NORMAL)
+                typeface = sourceTypeface
             }
             val labelPillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(236, 253, 245)
@@ -267,32 +308,40 @@ object BanglaPdfGenerator {
                 val brandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.rgb(52, 211, 153)
                     textSize = 13f
-                    typeface = banglaBold
+                    typeface = uiBold
                     letterSpacing = 0.08f
                 }
                 val brandSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.rgb(203, 213, 225)
                     textSize = 10.5f
-                    typeface = banglaTypeface
+                    typeface = uiTypeface
                 }
-                canvas.drawText("BOIPOKA STUDIO  •  BANGLA EDITION", MARGIN_X, 56f, brandPaint)
-                canvas.drawText(
-                    if (layoutMode == BanglaPdfLayoutMode.BILINGUAL) {
-                        "দ্বিভাষিক সংস্করণ (English + বাংলা)"
-                    } else {
+                val editionBanner = if (isBanglaTarget) {
+                    "BOIPOKA STUDIO  •  BANGLA EDITION"
+                } else {
+                    "BOIPOKA STUDIO  •  ${targetEnglishName.uppercase(Locale.US)} EDITION"
+                }
+                val editionSub = when {
+                    isBanglaTarget && layoutMode == BanglaPdfLayoutMode.BILINGUAL ->
+                        "দ্বিভাষিক সংস্করণ ($sourceDisplay + বাংলা)"
+                    isBanglaTarget ->
                         "সম্পূর্ণ বাংলা সংস্করণ (Clean Bangla Book PDF)"
-                    },
-                    MARGIN_X,
-                    82f,
-                    brandSubPaint
-                )
+                    layoutMode == BanglaPdfLayoutMode.BILINGUAL ->
+                        "Bilingual Edition ($sourceDisplay + $targetNativeDisplay)"
+                    else ->
+                        "Clean Book Edition ($targetNativeDisplay PDF)"
+                }
+                canvas.drawText(editionBanner, MARGIN_X, 56f, brandPaint)
+                canvas.drawText(editionSub, MARGIN_X, 82f, brandSubPaint)
 
                 val coverTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.rgb(15, 23, 42)
                     textSize = 24f
-                    typeface = banglaBold
+                    typeface = uiBold
                 }
-                val titleText = bookTitle.ifBlank { "বাংলা অনূদিত বই" }
+                val titleText = bookTitle.ifBlank {
+                    if (isBanglaTarget) "বাংলা অনূদিত বই" else "$targetEnglishName Translated Book"
+                }
                 val titleLayout = StaticLayout.Builder
                     .obtain(titleText, 0, titleText.length, coverTitlePaint, contentWidth)
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL)
@@ -310,14 +359,23 @@ object BanglaPdfGenerator {
                 val metaPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.rgb(51, 65, 85)
                     textSize = 12.5f
-                    typeface = banglaTypeface
+                    typeface = uiTypeface
                 }
                 val dateLabel = SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date())
                 val metaBlock = buildString {
-                    if (author.isNotBlank()) appendLine("মূল লেখক / উৎস: $author")
-                    appendLine("অনূদিত পাতা: পাতা $startPageOneBased – $endPageOneBased (মোট $totalSourcePages পাতা)")
-                    appendLine("অনুবাদ ইঞ্জিন: $engineSummaryLabel")
-                    appendLine("তৈরির তারিখ: $dateLabel")
+                    if (isBanglaTarget) {
+                        if (author.isNotBlank()) appendLine("মূল লেখক / উৎস: $author")
+                        appendLine("ভাষা: $sourceDisplay → বাংলা")
+                        appendLine("অনূদিত পাতা: পাতা $startPageOneBased – $endPageOneBased (মোট $totalSourcePages পাতা)")
+                        appendLine("অনুবাদ ইঞ্জিন: $engineSummaryLabel")
+                        appendLine("তৈরির তারিখ: $dateLabel")
+                    } else {
+                        if (author.isNotBlank()) appendLine("Author / Source: $author")
+                        appendLine("Languages: $sourceDisplay → $targetNativeDisplay")
+                        appendLine("Translated Pages: $startPageOneBased – $endPageOneBased ($totalSourcePages pages)")
+                        appendLine("Engine: $engineSummaryLabel")
+                        appendLine("Generated: $dateLabel")
+                    }
                 }.trim()
                 val metaLayout = StaticLayout.Builder
                     .obtain(metaBlock, 0, metaBlock.length, metaPaint, contentWidth)
@@ -330,7 +388,7 @@ object BanglaPdfGenerator {
                 canvas.restore()
 
                 canvas.drawText(
-                    "Generated on-device by BoiPoka Studio",
+                    "Generated by BoiPoka Studio (24-Language Book Converter)",
                     MARGIN_X,
                     FOOTER_Y,
                     footerPaint
@@ -343,7 +401,12 @@ object BanglaPdfGenerator {
             // 2. Render each converted source page with automatic multi-page flow (zero text clipping!)
             val shortHeaderTitle = bookTitle.take(44)
             for (item in batchPages) {
-                val blocks = buildPageTextBlocks(item, layoutMode)
+                val blocks = buildPageTextBlocks(
+                    item = item,
+                    layoutMode = layoutMode,
+                    sourceLanguage = sourceCanon,
+                    targetLanguage = targetCanon
+                )
                 if (blocks.isEmpty()) continue
 
                 var continuationIndex = 0
@@ -354,12 +417,12 @@ object BanglaPdfGenerator {
                 fun startNewOutputPage() {
                     currentPage?.let { prev ->
                         canvas?.drawLine(MARGIN_X, FOOTER_Y - 16f, PAGE_WIDTH - MARGIN_X, FOOTER_Y - 16f, dividerPaint)
-                        canvas?.drawText(
-                            "মূল পাতা ${item.sourcePageNumberOneBased}  •  পাতা $pageSeq",
-                            MARGIN_X,
-                            FOOTER_Y,
-                            footerPaint
-                        )
+                        val footerText = if (isBanglaTarget) {
+                            "মূল পাতা ${item.sourcePageNumberOneBased}  •  পাতা $pageSeq"
+                        } else {
+                            "Source p.${item.sourcePageNumberOneBased}  •  Page $pageSeq"
+                        }
+                        canvas?.drawText(footerText, MARGIN_X, FOOTER_Y, footerPaint)
                         document.finishPage(prev)
                         pageSeq += 1
                     }
@@ -372,10 +435,11 @@ object BanglaPdfGenerator {
                     val c = started.canvas
                     c.drawColor(Color.rgb(253, 252, 248))
                     c.drawText(shortHeaderTitle, MARGIN_X, HEADER_TOP_Y, headerPaint)
-                    val pageMarker = if (continuationIndex == 0) {
-                        "মূল পাতা ${item.sourcePageNumberOneBased}"
-                    } else {
-                        "মূল পাতা ${item.sourcePageNumberOneBased} (চলমান)"
+                    val pageMarker = when {
+                        isBanglaTarget && continuationIndex == 0 -> "মূল পাতা ${item.sourcePageNumberOneBased}"
+                        isBanglaTarget -> "মূল পাতা ${item.sourcePageNumberOneBased} (চলমান)"
+                        continuationIndex == 0 -> "Source p.${item.sourcePageNumberOneBased}"
+                        else -> "Source p.${item.sourcePageNumberOneBased} (cont.)"
                     }
                     val markerWidth = headerPaint.measureText(pageMarker)
                     c.drawText(pageMarker, PAGE_WIDTH - MARGIN_X - markerWidth, HEADER_TOP_Y, headerPaint)
@@ -388,10 +452,11 @@ object BanglaPdfGenerator {
 
                 // Source page badge pill at start of each original page
                 canvas?.let { c ->
+                    val pageWord = if (isBanglaTarget) "পাতা" else "Page"
                     val badgeText = if (item.engineBadge.isNotBlank()) {
-                        "পাতা ${item.sourcePageNumberOneBased}  •  ${item.engineBadge}"
+                        "$pageWord ${item.sourcePageNumberOneBased}  •  ${item.engineBadge}"
                     } else {
-                        "পাতা ${item.sourcePageNumberOneBased}"
+                        "$pageWord ${item.sourcePageNumberOneBased}"
                     }
                     val badgeW = (sectionBadgePaint.measureText(badgeText) + 18f).coerceAtMost(contentWidth.toFloat())
                     c.drawRoundRect(
@@ -409,9 +474,15 @@ object BanglaPdfGenerator {
 
                 for (block in blocks) {
                     val paint = when {
-                        block.isEnglishSource -> englishSourcePaint
-                        block.isChapterHeading -> banglaHeadingPaint
-                        else -> banglaBodyPaint
+                        block.isEnglishSource -> sourceTextPaint
+                        block.isChapterHeading -> targetHeadingPaint
+                        else -> targetBodyPaint
+                    }
+                    val isBlockRtl = if (block.isEnglishSource) isRtlSource else isRtlTarget
+                    val textDirHeuristic = if (isBlockRtl) {
+                        TextDirectionHeuristics.RTL
+                    } else {
+                        TextDirectionHeuristics.FIRSTSTRONG_LTR
                     }
                     val lineSpacingAdd = when {
                         block.isEnglishSource -> 3.5f
@@ -443,6 +514,7 @@ object BanglaPdfGenerator {
                     val fullLayout = StaticLayout.Builder
                         .obtain(block.text, 0, block.text.length, paint, contentWidth)
                         .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setTextDirection(textDirHeuristic)
                         .setLineSpacing(lineSpacingAdd, lineSpacingMult)
                         .build()
 
@@ -472,6 +544,7 @@ object BanglaPdfGenerator {
                             val sliceLayout = StaticLayout.Builder
                                 .obtain(sliceText, 0, sliceText.length, paint, contentWidth)
                                 .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                                .setTextDirection(textDirHeuristic)
                                 .setLineSpacing(lineSpacingAdd, lineSpacingMult)
                                 .build()
                             canvas?.let { c ->
@@ -502,12 +575,12 @@ object BanglaPdfGenerator {
                 // Finish final output page for this source page
                 currentPage?.let { lastPage ->
                     canvas?.drawLine(MARGIN_X, FOOTER_Y - 16f, PAGE_WIDTH - MARGIN_X, FOOTER_Y - 16f, dividerPaint)
-                    canvas?.drawText(
-                        "মূল পাতা ${item.sourcePageNumberOneBased}  •  পাতা $pageSeq",
-                        MARGIN_X,
-                        FOOTER_Y,
-                        footerPaint
-                    )
+                    val footerText = if (isBanglaTarget) {
+                        "মূল পাতা ${item.sourcePageNumberOneBased}  •  পাতা $pageSeq"
+                    } else {
+                        "Source p.${item.sourcePageNumberOneBased}  •  Page $pageSeq"
+                    }
+                    canvas?.drawText(footerText, MARGIN_X, FOOTER_Y, footerPaint)
                     document.finishPage(lastPage)
                     pageSeq += 1
                 }
@@ -534,13 +607,13 @@ object BanglaPdfGenerator {
     )
 
     private val CHAPTER_HEADING_PREFIX_REGEX = Regex(
-        pattern = "^(?:অধ্যায়|পরিচ্ছেদ|পর্ব|খণ্ড|ভূমিকা|প্রাককথন|উপসংহার|উপক্রমণিকা|সূচিপত্র|পরিশিষ্ট|মুখবন্ধ|Chapter|Part|Section|Prologue|Epilogue|Introduction|Preface|Conclusion|Appendix|Book|Act|Scene)(?:\\b|[\\s:：\\-—০-৯0-9])",
+        pattern = "^(?:অধ্যায়|পরিচ্ছেদ|পর্ব|খণ্ড|ভূমিকা|প্রাককথন|উপসংহার|উপক্রমণিকা|সূচিপত্র|পরিশিষ্ট|মুখবন্ধ|Chapter|Part|Section|Prologue|Epilogue|Introduction|Preface|Conclusion|Appendix|Book|Act|Scene|Chapitre|Capítulo|Kapitel|Capitolo|Глава|الفصل|فصل|अध्याय|அத்தியாயம்|第|Bölüm|Capitol|Κεφάλαιο|Bab|Hoofdstuk|Sura)(?:\\b|[\\s:：\\-—০-৯0-9])",
         option = RegexOption.IGNORE_CASE
     )
     private val PURE_NUMBER_REGEX = Regex("^[0-9০-৯.\\-–—()\\[\\]\\s]+$")
 
     /**
-     * Detects standalone chapter/section heading lines in translated Bengali book prose
+     * Detects standalone chapter/section heading lines in translated book prose
      * so the PDF typesetter renders them in bold editorial heading typography with clean spacing.
      */
     internal fun isChapterOrSectionHeading(rawLine: String): Boolean {
@@ -550,22 +623,24 @@ object BanglaPdfGenerator {
 
         val endsLikeSentence = line.endsWith('।') ||
             line.endsWith('.') ||
+            line.endsWith('。') ||
             line.endsWith(',') ||
             line.endsWith(';') ||
             line.endsWith('?') ||
+            line.endsWith('؟') ||
             line.endsWith('!') ||
             line.endsWith('"') ||
             line.endsWith('”') ||
             line.endsWith('’')
 
         if (CHAPTER_HEADING_PREFIX_REGEX.containsMatchIn(line)) {
-            return line.length <= 84 && !line.endsWith('।') && !line.endsWith('.')
+            return line.length <= 84 && !line.endsWith('।') && !line.endsWith('.') && !line.endsWith('。')
         }
 
         // Short standalone title line without sentence-ending punctuation
         if (!endsLikeSentence && line.length <= 58) {
             val words = line.split(Regex("\\s+")).filter { it.isNotBlank() }
-            if (words.size in 1..8 && !line.contains('।')) {
+            if (words.size in 1..8 && !line.contains('।') && !line.contains('。')) {
                 return true
             }
         }
@@ -574,16 +649,32 @@ object BanglaPdfGenerator {
 
     private fun buildPageTextBlocks(
         item: ConvertedPageContent,
-        layoutMode: BanglaPdfLayoutMode
+        layoutMode: BanglaPdfLayoutMode,
+        sourceLanguage: String = "en",
+        targetLanguage: String = "bn"
     ): List<RenderTextBlock> {
-        val cleanBangla = item.banglaText.replace("\r\n", "\n").trim()
+        val sourceCanon = LanguageRegistry.canonicalize(sourceLanguage)
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        val isBanglaTarget = targetCanon == "bn"
+        val sourceHeadingLabel = if (sourceCanon == LanguageRegistry.AUTO) {
+            "Original Text"
+        } else {
+            "Original ${LanguageRegistry.displayName(sourceCanon, includeNative = false)}"
+        }
+        val targetHeadingLabel = if (isBanglaTarget) {
+            "বাংলা অনুবাদ"
+        } else {
+            "${LanguageRegistry.displayName(targetCanon, includeNative = true)} Translation"
+        }
+
+        val cleanTranslated = item.banglaText.replace("\r\n", "\n").trim()
         val cleanSource = item.sourceText.replace("\r\n", "\n").trim()
         val blocks = mutableListOf<RenderTextBlock>()
         val isBilingual = layoutMode == BanglaPdfLayoutMode.BILINGUAL && cleanSource.isNotBlank()
         if (isBilingual) {
             blocks.add(
                 RenderTextBlock(
-                    heading = "Original English",
+                    heading = sourceHeadingLabel,
                     text = cleanSource,
                     isEnglishSource = true,
                     drawBottomDivider = true
@@ -591,35 +682,40 @@ object BanglaPdfGenerator {
             )
         }
 
-        val banglaContent = cleanBangla.ifBlank { "(এই পাতায় অনুবাদযোগ্য লেখা পাওয়া যায়নি)" }
-        val paragraphs = banglaContent
+        val emptyFallback = if (isBanglaTarget) {
+            "(এই পাতায় অনুবাদযোগ্য লেখা পাওয়া যায়নি)"
+        } else {
+            "(No translatable text found on this page)"
+        }
+        val targetContent = cleanTranslated.ifBlank { emptyFallback }
+        val paragraphs = targetContent
             .split(Regex("\\n{2,}"))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
 
-        var attachBanglaSectionHeader = isBilingual
+        var attachTargetSectionHeader = isBilingual
         for (paragraph in paragraphs) {
             val lines = paragraph.lines().map { it.trim() }.filter { it.isNotEmpty() }
             if (lines.size == 1 && isChapterOrSectionHeading(lines.first())) {
                 blocks.add(
                     RenderTextBlock(
-                        heading = if (attachBanglaSectionHeader) "বাংলা অনুবাদ" else null,
+                        heading = if (attachTargetSectionHeader) targetHeadingLabel else null,
                         text = lines.first(),
                         isEnglishSource = false,
                         isChapterHeading = true
                     )
                 )
-                attachBanglaSectionHeader = false
+                attachTargetSectionHeader = false
             } else if (lines.size > 1 && isChapterOrSectionHeading(lines.first())) {
                 blocks.add(
                     RenderTextBlock(
-                        heading = if (attachBanglaSectionHeader) "বাংলা অনুবাদ" else null,
+                        heading = if (attachTargetSectionHeader) targetHeadingLabel else null,
                         text = lines.first(),
                         isEnglishSource = false,
                         isChapterHeading = true
                     )
                 )
-                attachBanglaSectionHeader = false
+                attachTargetSectionHeader = false
                 val rest = lines.drop(1).joinToString("\n").trim()
                 if (rest.isNotEmpty()) {
                     blocks.add(
@@ -634,13 +730,13 @@ object BanglaPdfGenerator {
             } else {
                 blocks.add(
                     RenderTextBlock(
-                        heading = if (attachBanglaSectionHeader) "বাংলা অনুবাদ" else null,
+                        heading = if (attachTargetSectionHeader) targetHeadingLabel else null,
                         text = paragraph,
                         isEnglishSource = false,
                         isChapterHeading = false
                     )
                 )
-                attachBanglaSectionHeader = false
+                attachTargetSectionHeader = false
             }
         }
         return blocks
@@ -669,14 +765,16 @@ object BanglaPdfGenerator {
         bookTitle: String,
         pages: List<ConvertedPageContent>,
         layoutMode: BanglaPdfLayoutMode,
+        targetLanguage: String = "bn",
         outputFile: File
     ): Int {
         runCatching { PDFBoxResourceLoader.init(context.applicationContext) }
+        val targetName = LanguageRegistry.displayName(targetLanguage, includeNative = false)
         PDDocument().use { doc ->
             doc.documentInformation.apply {
-                title = "${bookTitle.ifBlank { "BoiPoka Book" }} (Bangla Edition)"
+                title = "${bookTitle.ifBlank { "BoiPoka Book" }} ($targetName Edition)"
                 author = "BoiPoka Studio"
-                subject = "${layoutMode.titleBangla} (${pages.size} pages)"
+                subject = "${layoutMode.titleBangla} [$targetName] (${pages.size} pages)"
             }
             for (pageItem in pages) {
                 val page = PDPage(PDRectangle.A4)
@@ -697,18 +795,28 @@ object BanglaPdfGenerator {
     }
 
     /**
-     * Saves the generated Bangla PDF to the device's public Downloads folder using
+     * Saves the generated PDF to the device's public Downloads folder using
      * zero-permission MediaStore.Downloads on Android 10+ (API 29+).
      */
     suspend fun savePdfToPublicDownloads(
         context: Context,
         sourceFile: File,
-        desiredTitle: String
+        desiredTitle: String,
+        targetLanguage: String = "bn"
     ): Result<String> = withContext(Dispatchers.IO) {
         if (!sourceFile.exists() || sourceFile.length() < 64L) {
             return@withContext Result.failure(IllegalStateException("PDF ফাইলটি পাওয়া যায়নি।"))
         }
-        val cleanName = "${sanitizeFileStem(desiredTitle)}_Bangla.pdf"
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        val langSuffix = if (targetCanon == "bn") {
+            "Bangla"
+        } else {
+            LanguageRegistry.displayName(targetCanon, includeNative = false)
+                .replace(Regex("[^A-Za-z0-9]+"), "_")
+                .trim('_')
+                .ifBlank { targetCanon.uppercase(Locale.US) }
+        }
+        val cleanName = "${sanitizeFileStem(desiredTitle)}_${langSuffix}.pdf"
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return@withContext Result.success(sourceFile.absolutePath)
         }
@@ -766,18 +874,29 @@ object BanglaPdfGenerator {
         return "${stem}_${System.currentTimeMillis() % 10000}.pdf"
     }
 
-    fun sharePdfFile(context: Context, pdfFile: File, title: String): Boolean {
+    fun sharePdfFile(
+        context: Context,
+        pdfFile: File,
+        title: String,
+        targetLanguage: String = "bn"
+    ): Boolean {
         if (!pdfFile.exists()) return false
         return runCatching {
+            val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+            val langLabel = if (targetCanon == "bn") {
+                "বাংলা"
+            } else {
+                LanguageRegistry.displayName(targetCanon, includeNative = false)
+            }
             val authority = "${context.packageName}.fileprovider"
             val uri = FileProvider.getUriForFile(context, authority, pdfFile)
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "application/pdf"
                 putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "$title — বাংলা PDF")
+                putExtra(Intent.EXTRA_SUBJECT, "$title — $langLabel PDF")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            val chooser = Intent.createChooser(intent, "Share Bangla PDF").apply {
+            val chooser = Intent.createChooser(intent, "Share $langLabel PDF").apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(chooser)

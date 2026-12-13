@@ -46,7 +46,8 @@ object ByokRestClient {
         systemInstruction: String,
         prompt: String,
         temperature: Float = 0.28f,
-        maxOutputTokens: Int = 8192
+        maxOutputTokens: Int = 8192,
+        disableThinking: Boolean = false
     ): String = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotEmpty()) { "Google Gemini API key is empty." }
@@ -78,6 +79,9 @@ object ByokRestClient {
                 JSONObject().apply {
                     put("temperature", temperature.toDouble())
                     put("maxOutputTokens", maxOutputTokens)
+                    if (disableThinking && safeModel.startsWith("gemini-2.5", ignoreCase = true)) {
+                        put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                    }
                 }
             )
         }
@@ -193,7 +197,8 @@ object ByokRestClient {
                     systemInstruction = "Reply concisely.",
                     prompt = "Reply with only: OK",
                     temperature = 0f,
-                    maxOutputTokens = 16
+                    maxOutputTokens = 128,
+                    disableThinking = true
                 )
                 AiProviderMode.OPENROUTER -> generateWithOpenRouter(
                     apiKey = trimmed,
@@ -201,7 +206,7 @@ object ByokRestClient {
                     systemInstruction = "Reply concisely.",
                     prompt = "Reply with only: OK",
                     temperature = 0f,
-                    maxOutputTokens = 16
+                    maxOutputTokens = 128
                 )
                 AiProviderMode.BUILT_IN -> "OK"
             }
@@ -269,36 +274,54 @@ object ByokRestClient {
     }
 
     internal fun parseGeminiGenerateContentResponse(jsonStr: String): String {
-        val root = JSONObject(jsonStr)
-        val candidates = root.optJSONArray("candidates") ?: return ""
-        if (candidates.length() == 0) return ""
-        val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return ""
-        val parts = content.optJSONArray("parts") ?: return ""
-        val sb = StringBuilder()
-        for (i in 0 until parts.length()) {
-            val piece = parts.optJSONObject(i)?.optString("text").orEmpty()
-            if (piece.isNotEmpty()) sb.append(piece)
-        }
-        return sb.toString().trim()
+        if (jsonStr.isBlank()) return ""
+        return runCatching {
+            val root = JSONObject(jsonStr)
+            val candidates = root.optJSONArray("candidates") ?: return@runCatching ""
+            if (candidates.length() == 0) return@runCatching ""
+            val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return@runCatching ""
+            val parts = content.optJSONArray("parts") ?: return@runCatching ""
+            val answerBuilder = StringBuilder()
+            val fallbackBuilder = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                val piece = part.optString("text", "")
+                if (piece.isEmpty()) continue
+                fallbackBuilder.append(piece)
+                if (!part.optBoolean("thought", false)) {
+                    answerBuilder.append(piece)
+                }
+            }
+            val answer = answerBuilder.toString().trim()
+            if (answer.isNotEmpty()) answer else fallbackBuilder.toString().trim()
+        }.getOrDefault("")
     }
 
     internal fun parseOpenRouterChatResponse(jsonStr: String): String {
-        val root = JSONObject(jsonStr)
-        val choices = root.optJSONArray("choices") ?: return ""
-        if (choices.length() == 0) return ""
-        val msg = choices.optJSONObject(0)?.optJSONObject("message") ?: return ""
-        val rawContent = msg.opt("content") ?: return ""
-        return when (rawContent) {
-            is String -> rawContent.trim()
-            is JSONArray -> buildString {
-                for (i in 0 until rawContent.length()) {
-                    val part = rawContent.optJSONObject(i)
-                    val txt = part?.optString("text").orEmpty()
-                    if (txt.isNotEmpty()) append(txt)
-                }
-            }.trim()
-            else -> rawContent.toString().trim()
-        }
+        if (jsonStr.isBlank()) return ""
+        return runCatching {
+            val root = JSONObject(jsonStr)
+            val choices = root.optJSONArray("choices") ?: return@runCatching ""
+            if (choices.length() == 0) return@runCatching ""
+            val msg = choices.optJSONObject(0)?.optJSONObject("message") ?: return@runCatching ""
+            val rawContent = msg.opt("content") ?: return@runCatching ""
+            if (rawContent === JSONObject.NULL) return@runCatching ""
+            when (rawContent) {
+                is String -> rawContent.trim()
+                is JSONArray -> buildString {
+                    for (i in 0 until rawContent.length()) {
+                        val item = rawContent.opt(i)
+                        if (item is String) {
+                            append(item)
+                        } else if (item is JSONObject) {
+                            val txt = item.optString("text", "")
+                            if (txt.isNotEmpty()) append(txt)
+                        }
+                    }
+                }.trim()
+                else -> rawContent.toString().trim().takeUnless { it.equals("null", ignoreCase = true) }.orEmpty()
+            }
+        }.getOrDefault("")
     }
 
     internal fun extractApiErrorMessage(jsonBody: String): String {

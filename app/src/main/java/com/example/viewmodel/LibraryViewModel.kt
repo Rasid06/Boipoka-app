@@ -531,6 +531,17 @@ class LibraryViewModel(
         ttsManager.speakBangla(text, tag)
     }
 
+    fun speakSummaryReadAlong(sections: List<String>, startIndex: Int, langTag: String) {
+        val cleaned = sections.map { it.trim() }.filter { it.isNotBlank() }
+        if (cleaned.isEmpty()) return
+        ttsManager.startReadAlong(
+            sentences = cleaned,
+            startIndex = startIndex.coerceIn(0, cleaned.lastIndex),
+            langTag = langTag,
+            tag = "full_summary_tts"
+        )
+    }
+
     fun previewVoicePersona(personaId: String) {
         val persona = BANGLA_VOICE_PERSONAS.firstOrNull { it.id == personaId } ?: BANGLA_VOICE_PERSONAS.first()
         val mode = dashboardState.value.preferences.banglaVoiceMode
@@ -689,6 +700,7 @@ class LibraryViewModel(
         viewModelScope.launch {
             bookDao.deleteBookById(book.id)
             pageAiCacheDao.deleteCachesForBook(book.id)
+            bookChatDao?.clearMessagesForBook(book.id)
             pdfManager.deleteLocalPdf(book.localFilePath, book.coverThumbnailPath)
             if (Firebase.auth.currentUser != null) {
                 cloudSyncRepository.deleteCloudBook(book.id)

@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -12,6 +13,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -93,6 +96,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -121,6 +125,8 @@ import com.example.data.ai.BANGLA_VOICE_PERSONAS
 import com.example.data.audio.TtsPlaybackState
 import com.example.data.local.BookEntity
 import com.example.data.local.WordEntryEntity
+import com.example.data.summary.SummaryGenerationPhase
+import com.example.ui.components.ActiveFullBookSummaryBanner
 import com.example.ui.theme.BanglaCaptionStyle
 import com.example.ui.theme.BanglaHeadlineStyle
 import com.example.ui.theme.BoiPokaBrandTitleStyle
@@ -170,11 +176,17 @@ fun LibraryScreen(
     var showTextWebImportSheet by remember { mutableStateOf(false) }
     var showBanglaConverterSheet by remember { mutableStateOf(false) }
     var converterTargetBookId by remember { mutableStateOf<String?>(null) }
+    var showFullBookSummaryModal by remember { mutableStateOf(false) }
+    var summaryTargetBookId by remember { mutableStateOf<String?>(null) }
 
     val banglaConverter = remember(context) {
         com.example.viewmodel.AppContainer.getInstance(context).banglaPdfConverter
     }
     val conversionState by banglaConverter.state.collectAsStateWithLifecycle()
+    val fullBookSummaryEngine = remember(context) {
+        com.example.viewmodel.AppContainer.getInstance(context).fullBookSummaryEngine
+    }
+    val summaryState by fullBookSummaryEngine.state.collectAsStateWithLifecycle()
     val offlineModelState by viewModel.offlineModelState.collectAsStateWithLifecycle()
 
     val pdfPickerLauncher = rememberLauncherForActivityResult(
@@ -194,6 +206,17 @@ fun LibraryScreen(
             viewModel.importPdf(uri) { newBookId ->
                 converterTargetBookId = newBookId
                 showBanglaConverterSheet = true
+            }
+        }
+    }
+
+    val summaryBookPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.importPdf(uri) { newBookId ->
+                summaryTargetBookId = newBookId
+                showFullBookSummaryModal = true
             }
         }
     }
@@ -280,6 +303,21 @@ fun LibraryScreen(
                 }
             }
 
+            if (summaryState.phase != SummaryGenerationPhase.IDLE && summaryState.phase != SummaryGenerationPhase.COMPLETED) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 760.dp)
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    ActiveFullBookSummaryBanner(
+                        state = summaryState,
+                        onClick = { showFullBookSummaryModal = true },
+                        onPause = { fullBookSummaryEngine.pauseGeneration() }
+                    )
+                }
+            }
+
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
@@ -359,6 +397,10 @@ fun LibraryScreen(
                         onBanglaPdfConverterClick = {
                             converterTargetBookId = null
                             showBanglaConverterSheet = true
+                        },
+                        onFullBookSummaryClick = {
+                            summaryTargetBookId = null
+                            showFullBookSummaryModal = true
                         },
                         onTextWebImportClick = { showTextWebImportSheet = true },
                         onVoiceStudioClick = { showVoiceStudioSheet = true },
@@ -593,6 +635,37 @@ fun LibraryScreen(
                 scope.launch { snackbarHostState.showSnackbar(msg) }
             },
             onDismiss = { showBanglaConverterSheet = false }
+        )
+    }
+
+    if (showFullBookSummaryModal) {
+        FullBookSummaryModal(
+            engine = fullBookSummaryEngine,
+            summaryState = summaryState,
+            availableBooks = dashboard.books,
+            initialSelectedBookId = summaryTargetBookId,
+            importingNewBook = importing,
+            ttsState = ttsState,
+            voicePersonaName = activePersona.banglaName,
+            onPickNewBookClick = {
+                summaryBookPickerLauncher.launch(arrayOf("application/pdf", "application/epub+zip"))
+            },
+            onListenSummarySections = { sections, startIndex, langTag ->
+                viewModel.speakSummaryReadAlong(sections, startIndex, langTag)
+            },
+            onStopAudio = viewModel::stopAudio,
+            onOpenSavedBookshelfBook = { savedBookId ->
+                showFullBookSummaryModal = false
+                onOpenBook(savedBookId)
+            },
+            onOpenByokSettings = {
+                showFullBookSummaryModal = false
+                onNavigateSync()
+            },
+            onNotice = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            },
+            onDismiss = { showFullBookSummaryModal = false }
         )
     }
 
@@ -1125,6 +1198,7 @@ internal fun FeatureActionDock(
     onWordbookClick: () -> Unit,
     onScannerClick: () -> Unit = {},
     onBanglaPdfConverterClick: () -> Unit = {},
+    onFullBookSummaryClick: () -> Unit = {},
     onWidgetPinClick: () -> Unit = {},
     onTextWebImportClick: () -> Unit = {}
 ) {
@@ -1238,7 +1312,7 @@ internal fun FeatureActionDock(
                         modifier = Modifier.size(17.dp)
                     )
                     Text(
-                        text = "English → বাংলা PDF কনভার্টার",
+                        text = "AI PDF কনভার্টার (EN → বাংলা + ২৪ ভাষা)",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -1252,7 +1326,71 @@ internal fun FeatureActionDock(
                     shape = RoundedCornerShape(50)
                 ) {
                     Text(
-                        text = "500p",
+                        text = "24 Langs",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        }
+
+        // Full Book Summary Engine (24-Language Genre-Adaptive) Banner Button — directly below PDF Converter & above Text/Web + Voice row
+        val summaryInteractionSource = remember { MutableInteractionSource() }
+        val summaryPressed by summaryInteractionSource.collectIsPressedAsState()
+        val summaryPressScale by animateFloatAsState(
+            targetValue = if (summaryPressed) 0.98f else 1f,
+            label = "full_book_summary_press_scale"
+        )
+        Surface(
+            onClick = onFullBookSummaryClick,
+            interactionSource = summaryInteractionSource,
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer {
+                    scaleX = summaryPressScale
+                    scaleY = summaryPressScale
+                }
+                .testTag("feature_full_book_summary_button")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Text(
+                        text = "ফুল বুক সামারি ইঞ্জিন",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text(
+                        text = "24 ভাষা",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary,

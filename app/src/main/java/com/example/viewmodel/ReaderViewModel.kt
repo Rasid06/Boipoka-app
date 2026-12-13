@@ -376,14 +376,13 @@ class ReaderViewModel(
                 } else {
                     loadedBook.coverThumbnailPath
                 }
-                bookDao.upsertBook(
-                    loadedBook.copy(
-                        coverThumbnailPath = coverPath,
-                        lastOpenedAtMillis = System.currentTimeMillis(),
-                        updatedAtMillis = System.currentTimeMillis(),
-                        pendingSync = true
-                    )
+                val openedBook = loadedBook.copy(
+                    coverThumbnailPath = coverPath,
+                    lastOpenedAtMillis = System.currentTimeMillis(),
+                    updatedAtMillis = System.currentTimeMillis(),
+                    pendingSync = true
                 )
+                bookDao.upsertBook(openedBook)
                 // Load offline cached Story & Character Recap immediately (0ms)
                 storyRecapDao?.getForBook(bookId)?.let { cachedRecap ->
                     _storyRecap.value = cachedRecap.toStoryRecapResult()
@@ -400,13 +399,13 @@ class ReaderViewModel(
                         )
                     }
                 }
-                if (loadedBook.isEpub) {
-                    val epub = pdfManager.openEpubSession(loadedBook.localFilePath)
+                if (openedBook.isEpub) {
+                    val epub = pdfManager.openEpubSession(openedBook.localFilePath)
                     if (epub != null && epub.open()) {
                         _epubSession.value = epub
                         _tocEntries.value = epub.tocEntries
-                        if (epub.pageCount > 0 && epub.pageCount != loadedBook.totalPages) {
-                            bookDao.upsertBook(loadedBook.copy(totalPages = epub.pageCount))
+                        if (epub.pageCount > 0 && epub.pageCount != openedBook.totalPages) {
+                            bookDao.upsertBook(openedBook.copy(totalPages = epub.pageCount))
                         }
                         _scrollToPageEvent.value = safePage.coerceAtMost((epub.pageCount - 1).coerceAtLeast(0)) to System.nanoTime()
                     }
@@ -2265,33 +2264,37 @@ class ReaderViewModel(
         viewModelScope.launch {
             _exportingAudiobookWav.value = true
             _toastMessage.value = "স্টুডিও অডিওবুক WAV তৈরি হচ্ছে..."
-            val res = com.example.data.audio.AudiobookWavExporter.exportPageToWav(
-                context = context,
-                aiRepository = aiRepository,
-                bookTitle = title,
-                pageNumberOneBased = pageNum,
-                sentences = activeSentences,
-                languageTag = effectiveTargetTag,
-                voicePersona = prefs.banglaVoicePersona,
-                useLiteQuality = prefs.ttsAudioQuality == "lite",
-                narrationStyle = prefs.ttsNarrationStyle,
-                banglaAccent = prefs.ttsBanglaAccent
-            )
-            _exportingAudiobookWav.value = false
-            res.fold(
-                onSuccess = { exportResult ->
-                    _toastMessage.value = "অডিওবুক সেভ সম্পন্ন (${exportResult.file.length() / 1024} KB, ${exportResult.durationSeconds}s)!"
-                    com.example.data.audio.AudiobookWavExporter.launchShareIntent(
-                        context = context,
-                        file = exportResult.file,
-                        bookTitle = title,
-                        pageNumberOneBased = pageNum
-                    )
-                },
-                onFailure = { err ->
-                    _toastMessage.value = err.localizedMessage ?: "অডিওবুক WAV তৈরি করা যায়নি।"
-                }
-            )
+            try {
+                val res = com.example.data.audio.AudiobookWavExporter.exportPageToWav(
+                    context = context,
+                    aiRepository = aiRepository,
+                    bookTitle = title,
+                    pageNumberOneBased = pageNum,
+                    sentences = activeSentences,
+                    languageTag = effectiveTargetTag,
+                    voicePersona = prefs.banglaVoicePersona,
+                    useLiteQuality = prefs.ttsAudioQuality == "lite",
+                    narrationStyle = prefs.ttsNarrationStyle,
+                    banglaAccent = prefs.ttsBanglaAccent
+                )
+                res.fold(
+                    onSuccess = { exportResult ->
+                        _toastMessage.value = "অডিওবুক সেভ সম্পন্ন (${exportResult.file.length() / 1024} KB, ${exportResult.durationSeconds}s)!"
+                        com.example.data.audio.AudiobookWavExporter.launchShareIntent(
+                            context = context,
+                            file = exportResult.file,
+                            bookTitle = title,
+                            pageNumberOneBased = pageNum,
+                            languageTag = effectiveTargetTag
+                        )
+                    },
+                    onFailure = { err ->
+                        _toastMessage.value = err.localizedMessage ?: "অডিওবুক WAV তৈরি করা যায়নি।"
+                    }
+                )
+            } finally {
+                _exportingAudiobookWav.value = false
+            }
         }
     }
 

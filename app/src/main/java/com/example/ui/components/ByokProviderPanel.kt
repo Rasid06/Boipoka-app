@@ -45,7 +45,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -93,14 +95,16 @@ fun ByokProviderConfigPanel(
     var geminiKeyDraft by remember { mutableStateOf("") }
     var openRouterKeyDraft by remember { mutableStateOf("") }
     var showKeyText by remember { mutableStateOf(false) }
-    var customModelDraft by remember(config.mode, config.geminiModelId, config.openRouterModelId) {
-        mutableStateOf(
-            when (config.mode) {
-                AiProviderMode.GOOGLE_GEMINI -> config.geminiModelId
-                AiProviderMode.OPENROUTER -> config.openRouterModelId
-                AiProviderMode.BUILT_IN -> ""
-            }
-        )
+    val activeModelForMode = when (config.mode) {
+        AiProviderMode.GOOGLE_GEMINI -> config.geminiModelId
+        AiProviderMode.OPENROUTER -> config.openRouterModelId
+        AiProviderMode.BUILT_IN -> ""
+    }
+    var customModelDraft by remember(config.mode) { mutableStateOf(activeModelForMode) }
+    LaunchedEffect(config.mode, activeModelForMode) {
+        if (customModelDraft.trim() != activeModelForMode) {
+            customModelDraft = activeModelForMode
+        }
     }
 
     Surface(
@@ -312,7 +316,8 @@ fun ByokProviderConfigPanel(
                                     }
                                 },
                                 modifier = Modifier
-                                    .size(36.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .size(40.dp)
                                     .testTag("byok_clear_key_button")
                             ) {
                                 Icon(

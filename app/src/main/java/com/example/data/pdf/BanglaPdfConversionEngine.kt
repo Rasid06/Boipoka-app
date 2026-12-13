@@ -83,6 +83,8 @@ data class BanglaPdfConversionConfig(
     val engine: BanglaConvertEngine = BanglaConvertEngine.OFFLINE_FAST,
     val layoutMode: BanglaPdfLayoutMode = BanglaPdfLayoutMode.CLEAN_BANGLA,
     val tone: String = "literary",
+    val sourceLanguage: String = "en",
+    val targetLanguage: String = "bn",
     val autoFallbackToOfflineOnQuota: Boolean = true,
     val autoAddToLibrary: Boolean = true
 )
@@ -91,6 +93,8 @@ data class BanglaPdfConversionState(
     val phase: BanglaConversionPhase = BanglaConversionPhase.IDLE,
     val bookId: String = "",
     val bookTitle: String = "",
+    val sourceLanguage: String = "en",
+    val targetLanguage: String = "bn",
     val startPageOneBased: Int = 1,
     val endPageOneBased: Int = 1,
     val totalPagesInJob: Int = 0,
@@ -186,13 +190,17 @@ class BanglaPdfConversionEngine(
         }
     }
 
-    suspend fun countBookGlossaryTerms(bookId: String): Int = withContext(Dispatchers.IO) {
+    suspend fun countBookGlossaryTerms(
+        bookId: String,
+        targetLanguage: String = "bn"
+    ): Int = withContext(Dispatchers.IO) {
         if (bookId.isBlank() || glossaryDao == null) return@withContext 0
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
         runCatching {
             glossaryDao.getAllGlossaryOnce().count {
                 it.approved &&
                     (it.documentId == bookId || it.documentId == "global") &&
-                    LanguageRegistry.canonicalize(it.targetLanguage) == "bn" &&
+                    LanguageRegistry.canonicalize(it.targetLanguage) == targetCanon &&
                     it.sourceTerm.isNotBlank() &&
                     it.targetTerm.isNotBlank()
             }
@@ -203,9 +211,13 @@ class BanglaPdfConversionEngine(
         bookId: String,
         startPageOneBased: Int,
         endPageOneBased: Int,
-        requireBookGradeAi: Boolean = false
+        requireBookGradeAi: Boolean = false,
+        targetLanguage: String = "bn",
+        tone: String? = null
     ): Int = withContext(Dispatchers.IO) {
         if (bookId.isBlank()) return@withContext 0
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        val normalizedTone = tone?.trim()?.takeIf { it.isNotBlank() }
         val startZero = (startPageOneBased - 1).coerceAtLeast(0)
         val endZero = (endPageOneBased - 1).coerceAtLeast(startZero)
         val caches = pageAiCacheDao.getCachesForBook(bookId)
@@ -213,12 +225,25 @@ class BanglaPdfConversionEngine(
             .filter {
                 it.pageNumber in startZero..endZero &&
                     it.banglaTranslation.isNotBlank() &&
-                    LanguageRegistry.canonicalize(it.targetLanguage) == "bn" &&
-                    (!requireBookGradeAi || isBookGradeCacheEntry(it))
+                    LanguageRegistry.canonicalize(it.targetLanguage) == targetCanon &&
+                    (!requireBookGradeAi || isBookGradeCacheEntry(it)) &&
+                    (!requireBookGradeAi || normalizedTone == null || it.tone.equals(normalizedTone, ignoreCase = true))
             }
             .map { it.pageNumber }
             .distinct()
             .count()
+    }
+
+    suspend fun isPairReadyOffline(
+        sourceLanguage: String = "en",
+        targetLanguage: String = "bn"
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!isOfflineSupportedForPair(sourceLanguage, targetLanguage)) return@withContext false
+        val tgt = LanguageRegistry.canonicalize(targetLanguage)
+        val src = effectiveMlKitSource(sourceLanguage, tgt)
+        runCatching {
+            withTimeoutOrNull(4_000L) { onDeviceTranslator.isPairReadyOffline(src, tgt) } ?: false
+        }.getOrDefault(false)
     }
 
     fun startConversion(rawConfig: BanglaPdfConversionConfig) {
@@ -228,12 +253,17 @@ class BanglaPdfConversionEngine(
             requestedEnd = rawConfig.endPageOneBased,
             bookTotalPages = rawConfig.book.totalPages
         )
+        val sourceCanon = LanguageRegistry.canonicalize(rawConfig.sourceLanguage)
+        val targetCanon = LanguageRegistry.canonicalize(rawConfig.targetLanguage)
         val config = rawConfig.copy(
             startPageOneBased = clampedRange.first,
-            endPageOneBased = clampedRange.second
+            endPageOneBased = clampedRange.second,
+            sourceLanguage = sourceCanon,
+            targetLanguage = targetCanon
         )
         lastConfig = config
         val totalJobPages = (config.endPageOneBased - config.startPageOneBased + 1).coerceAtLeast(1)
+        val targetPdfLabel = targetLanguagePdfBadge(targetCanon)
 
         activeJob?.cancel()
         val nowMs = System.currentTimeMillis()
@@ -242,6 +272,8 @@ class BanglaPdfConversionEngine(
                 phase = BanglaConversionPhase.PREPARING_MODEL,
                 bookId = config.book.id,
                 bookTitle = config.book.title,
+                sourceLanguage = sourceCanon,
+                targetLanguage = targetCanon,
                 startPageOneBased = config.startPageOneBased,
                 endPageOneBased = config.endPageOneBased,
                 totalPagesInJob = totalJobPages,
@@ -254,7 +286,7 @@ class BanglaPdfConversionEngine(
             )
             BanglaPdfConversionService.startOrUpdate(
                 context = appContext,
-                title = "${config.book.title.take(28)} → বাংলা PDF",
+                title = "${config.book.title.take(26)} → $targetPdfLabel",
                 detail = "অনুবাদ ইঞ্জিন প্রস্তুত হচ্ছে...",
                 progress = 0,
                 max = totalJobPages,
@@ -275,13 +307,13 @@ class BanglaPdfConversionEngine(
                 }
                 BanglaPdfConversionService.stop(appContext)
             } catch (t: Throwable) {
-                Log.e(TAG, "Bangla PDF conversion failed", t)
+                Log.e(TAG, "PDF conversion ($sourceCanon->$targetCanon) failed", t)
                 _state.update {
                     it.copy(
                         phase = BanglaConversionPhase.FAILED,
                         isRateLimitRetrying = false,
                         retryCountdownSeconds = 0,
-                        errorMessage = t.localizedMessage ?: "বাংলা PDF তৈরি করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।",
+                        errorMessage = t.localizedMessage ?: "$targetPdfLabel তৈরি করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।",
                         statusDetail = "সমস্যা হয়েছে (আগে অনূদিত পাতাগুলো সেভ আছে)"
                     )
                 }
@@ -315,7 +347,8 @@ class BanglaPdfConversionEngine(
         val res = BanglaPdfGenerator.savePdfToPublicDownloads(
             context = appContext,
             sourceFile = File(st.outputFilePath),
-            desiredTitle = st.bookTitle
+            desiredTitle = st.bookTitle,
+            targetLanguage = st.targetLanguage
         )
         res.onSuccess { savedPath ->
             _state.update { it.copy(savedDownloadsPath = savedPath) }
@@ -326,7 +359,12 @@ class BanglaPdfConversionEngine(
     fun shareLastOutputPdf(): Boolean {
         val st = _state.value
         if (st.outputFilePath.isBlank()) return false
-        return BanglaPdfGenerator.sharePdfFile(appContext, File(st.outputFilePath), st.bookTitle)
+        return BanglaPdfGenerator.sharePdfFile(
+            context = appContext,
+            pdfFile = File(st.outputFilePath),
+            title = st.bookTitle,
+            targetLanguage = st.targetLanguage
+        )
     }
 
     suspend fun addLastOutputToLibrary(): Result<BookEntity> {
@@ -339,13 +377,21 @@ class BanglaPdfConversionEngine(
             bookDao.getBookById(existingId)?.let { return Result.success(it) }
         }
         val file = File(st.outputFilePath)
-        val suffix = if (st.layoutMode == BanglaPdfLayoutMode.BILINGUAL) "(EN+বাংলা)" else "(বাংলা)"
-        val newTitle = "${st.bookTitle.removeSuffix(" (বাংলা)").removeSuffix(" (EN+বাংলা)")} $suffix".take(180)
+        val targetCanon = LanguageRegistry.canonicalize(st.targetLanguage)
+        val sourceCanon = LanguageRegistry.canonicalize(st.sourceLanguage)
+        val newTitle = buildConvertedLibraryTitle(
+            originalTitle = st.bookTitle,
+            sourceLanguage = sourceCanon,
+            targetLanguage = targetCanon,
+            layoutMode = st.layoutMode
+        )
+        val targetBadge = targetLanguagePdfBadge(targetCanon)
+        val shelfName = if (targetCanon == "bn") "Bangla PDF" else "Translated PDF"
         val res = pdfManager.importGeneratedPdfIntoLibrary(
             sourcePdfFile = file,
             title = newTitle,
-            author = "BoiPoka Bangla PDF • ${st.sourcePagesLabel()}",
-            shelfName = "Bangla PDF"
+            author = "BoiPoka $targetBadge • ${st.sourcePagesLabel()}",
+            shelfName = shelfName
         )
         res.onSuccess { book ->
             bookDao.upsertBook(book)
@@ -366,62 +412,94 @@ class BanglaPdfConversionEngine(
             throw IllegalStateException("বইটির লোকাল ফাইল পাওয়া যায়নি।")
         }
 
-        // Step 1: Only download the 30MB ML Kit pack upfront when Fast Offline mode is explicitly selected.
+        val sourceCanon = LanguageRegistry.canonicalize(config.sourceLanguage)
+        val targetCanon = LanguageRegistry.canonicalize(config.targetLanguage)
+        val mlKitSource = effectiveMlKitSource(sourceCanon, targetCanon)
+        val targetShortName = if (targetCanon == "bn") {
+            "বাংলা"
+        } else {
+            LanguageRegistry.displayName(targetCanon, includeNative = false)
+        }
+        val targetPdfLabel = targetLanguagePdfBadge(targetCanon)
+        val offlineSupported = isOfflineSupportedForPair(sourceCanon, targetCanon)
+
+        // Step 1: Only download the ML Kit pack upfront when Fast Offline mode is explicitly selected.
         // In Smart Hybrid mode, start Gemini 4 Book-Grade AI IMMEDIATELY on page 1 without blocking!
-        var offlineReady = runCatching {
-            withTimeoutOrNull(4_000L) { onDeviceTranslator.isPairReadyOffline("en", "bn") } ?: false
-        }.getOrDefault(false)
+        var offlineReady = if (offlineSupported) {
+            runCatching {
+                withTimeoutOrNull(4_000L) {
+                    onDeviceTranslator.isPairReadyOffline(mlKitSource, targetCanon)
+                } ?: false
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        if (config.engine == BanglaConvertEngine.OFFLINE_FAST && !offlineSupported) {
+            throw IllegalStateException(
+                "$targetShortName ভাষার জন্য এই ভাষা জোড়ায় অফলাইন ML Kit সাপোর্ট নেই। মূল ভাষা নির্দিষ্ট করুন অথবা 'Gemini AI' বাটনে ট্যাপ করে ২৪ ভাষার Book-Grade AI ব্যবহার করুন।"
+            )
+        }
+
         if (!offlineReady && config.engine == BanglaConvertEngine.OFFLINE_FAST) {
             _state.update {
                 it.copy(
                     phase = BanglaConversionPhase.PREPARING_MODEL,
-                    statusDetail = "অফলাইন বাংলা অনুবাদ প্যাক (~৩০ MB) ডাউনলোড হচ্ছে..."
+                    statusDetail = "অফলাইন $targetShortName অনুবাদ প্যাক (~৩০ MB) ডাউনলোড হচ্ছে..."
                 )
             }
             BanglaPdfConversionService.startOrUpdate(
                 context = appContext,
-                title = "${config.book.title.take(28)} → বাংলা PDF",
-                detail = "অফলাইন বাংলা অনুবাদ প্যাক ডাউনলোড হচ্ছে...",
+                title = "${config.book.title.take(26)} → $targetPdfLabel",
+                detail = "অফলাইন $targetShortName প্যাক ডাউনলোড হচ্ছে...",
                 progress = 0,
                 max = totalJobPages,
                 indeterminate = true
             )
-            val dl = withTimeoutOrNull(45_000L) {
-                onDeviceTranslator.downloadLanguagePack("bn", requireWifi = false)
+            if (mlKitSource != "en") {
+                withTimeoutOrNull(45_000L) {
+                    onDeviceTranslator.downloadLanguagePack(mlKitSource, requireWifi = false)
+                }
             }
-            offlineReady = (dl?.isSuccess == true) ||
-                (withTimeoutOrNull(4_000L) { onDeviceTranslator.isPairReadyOffline("en", "bn") } ?: false)
+            val dl = if (targetCanon != "en") {
+                withTimeoutOrNull(45_000L) {
+                    onDeviceTranslator.downloadLanguagePack(targetCanon, requireWifi = false)
+                }
+            } else {
+                Result.success(Unit)
+            }
+            offlineReady = (dl?.isSuccess == true) &&
+                (withTimeoutOrNull(4_000L) { onDeviceTranslator.isPairReadyOffline(mlKitSource, targetCanon) } ?: false)
             if (!offlineReady) {
                 throw IllegalStateException(
-                    "অফলাইন বাংলা প্যাক ডাউনলোড হতে বেশি সময় লাগছে বা ইন্টারনেট নেই। নিচের 'Gemini 4 AI দিয়ে শুরু করুন' বাটনে ট্যাপ করে সাথে সাথে কনভার্ট শুরু করতে পারবেন।"
+                    "অফলাইন $targetShortName প্যাক ডাউনলোড হতে বেশি সময় লাগছে বা ইন্টারনেট নেই। নিচের 'Gemini AI' বাটনে ট্যাপ করে সাথে সাথে কনভার্ট শুরু করতে পারবেন।"
                 )
             }
         }
 
-        // Step 2: Load existing Room per-page translation checkpoints for instant 0ms resume
-        // In strict Book-Grade AI mode, automatically upgrade any previous ML Kit Offline pages
-        // instead of reusing lower-grade offline cache.
+        // Step 2: Load existing Room per-page translation checkpoints for this target language (0ms resume!)
+        // In strict Book-Grade AI mode, require both Book-Grade quality AND matching tone so switching tones
+        // produces a fresh translation instead of returning a different tone's cached page.
         val requireBookGradeCache = config.engine == BanglaConvertEngine.GEMINI_LITERARY
-        val existingCaches = pageAiCacheDao.getCachesForBook(config.book.id)
-            .filter {
-                it.banglaTranslation.isNotBlank() &&
-                    LanguageRegistry.canonicalize(it.targetLanguage) == "bn" &&
-                    (!requireBookGradeCache || isBookGradeCacheEntry(it))
-            }
-            .sortedByDescending { if (isBookGradeCacheEntry(it)) 1 else 0 }
-            .associateBy { it.pageNumber }
+        val desiredTone = config.tone.ifBlank { "literary" }
+        val existingCaches = selectBestCachedPages(
+            caches = pageAiCacheDao.getCachesForBook(config.book.id),
+            targetCanon = targetCanon,
+            desiredTone = desiredTone,
+            requireBookGradeAndTone = requireBookGradeCache
+        )
 
-        // Load approved Book + Global Bengali Glossary terms for consistent character & domain names
+        // Load approved Book + Global Glossary terms for this target language
         val activeGlossary: List<GlossaryEntity> = runCatching {
             glossaryDao?.getAllGlossaryOnce()?.filter {
                 it.approved &&
                     (it.documentId == config.book.id || it.documentId == "global") &&
-                    LanguageRegistry.canonicalize(it.targetLanguage) == "bn" &&
+                    LanguageRegistry.canonicalize(it.targetLanguage) == targetCanon &&
                     it.sourceTerm.isNotBlank() &&
                     it.targetTerm.isNotBlank()
             }.orEmpty()
         }.getOrDefault(emptyList())
-        val glossaryHash = PageAiCacheEntity.computeGlossaryHash(config.book.id, "bn", activeGlossary)
+        val glossaryHash = PageAiCacheEntity.computeGlossaryHash(config.book.id, targetCanon, activeGlossary)
 
         val isEpub = config.book.localFilePath.endsWith(".epub", ignoreCase = true)
         var epubSession: EpubBookSession? = null
@@ -477,20 +555,21 @@ class BanglaPdfConversionEngine(
                 val pageOneBased = pageZero + 1
                 val doneBefore = pageZero - startZero
 
-                // Extract source text (needed both for translation and for Bilingual layout)
-                var sourceText = extractSinglePageText(
-                    isEpub = isEpub,
-                    epubSession = epubSession,
-                    pdDocument = pdDocument,
-                    textStripper = textStripper,
-                    pageZero = pageZero
-                )
-
-                // Check Room checkpoint first (0ms resume!)
+                // Check Room checkpoint first (true 0ms resume — skip PDFBox text extraction in CLEAN_BANGLA mode!)
                 val cached = existingCaches[pageZero]
                 if (cached != null && cached.banglaTranslation.isNotBlank()) {
                     reusedCached += 1
-                    val effectiveSrc = sourceText.ifBlank { cached.englishExcerpt }
+                    val effectiveSrc = if (config.layoutMode == BanglaPdfLayoutMode.BILINGUAL) {
+                        extractSinglePageText(
+                            isEpub = isEpub,
+                            epubSession = epubSession,
+                            pdDocument = pdDocument,
+                            textStripper = textStripper,
+                            pageZero = pageZero
+                        ).ifBlank { cached.englishExcerpt }
+                    } else {
+                        cached.englishExcerpt
+                    }
                     convertedPages.add(
                         ConvertedPageContent(
                             sourcePageNumberOneBased = pageOneBased,
@@ -518,6 +597,15 @@ class BanglaPdfConversionEngine(
                     pageZero += 1
                     continue
                 }
+
+                // Extract source text for uncached pages
+                var sourceText = extractSinglePageText(
+                    isEpub = isEpub,
+                    epubSession = epubSession,
+                    pdDocument = pdDocument,
+                    textStripper = textStripper,
+                    pageZero = pageZero
+                )
 
                 // If digital text is missing (scanned PDF), run on-device ML Kit OCR on that page!
                 if (!isEpub && sourceText.length < 15) {
@@ -562,8 +650,9 @@ class BanglaPdfConversionEngine(
                     continue
                 }
 
-                // Check if page is ALREADY primarily Bengali (no need to re-translate!)
-                if (isMostlyBanglaText(sourceText)) {
+                // Only skip already-Bangla pages when target language is ALSO Bangla!
+                // (When converting Bangla -> English/Arabic/Hindi etc., we MUST translate the Bangla text.)
+                if (targetCanon == "bn" && isMostlyBanglaText(sourceText)) {
                     convertedPages.add(
                         ConvertedPageContent(
                             sourcePageNumberOneBased = pageOneBased,
@@ -598,7 +687,7 @@ class BanglaPdfConversionEngine(
                 }
 
                 // Multi-Page Smart Batching: group up to 3 consecutive short uncached digital pages
-                // (total <= 3,800 chars) into ONE Gemini Book-Grade request to cut API calls & 429s!
+                // (total <= 3,800 chars) into ONE Book-Grade AI request to cut API calls & 429s!
                 if (useGeminiNow && sourceText.length in 15..SHORT_PAGE_BATCH_MAX_CHARS && pageZero < endZero) {
                     val batchInputs = mutableListOf(BanglaPdfBatchPageInput(pageZero, sourceText))
                     var combinedChars = sourceText.length
@@ -614,7 +703,7 @@ class BanglaPdfConversionEngine(
                             pageZero = peek
                         )
                         if (peekText.length !in 15..SHORT_PAGE_BATCH_MAX_CHARS) break
-                        if (isMostlyBanglaText(peekText)) break
+                        if (targetCanon == "bn" && isMostlyBanglaText(peekText)) break
                         if (combinedChars + peekText.length > SMART_BATCH_COMBINED_MAX_CHARS) break
                         batchInputs.add(BanglaPdfBatchPageInput(peek, peekText))
                         combinedChars += peekText.length
@@ -637,7 +726,7 @@ class BanglaPdfConversionEngine(
                             totalRetryRecoveries = totalRetryRecoveries,
                             batchedApiCallsSaved = batchedApiCallsSaved,
                             chunkedLongPages = chunkedLongPages,
-                            detail = "$batchLabel (${batchInputs.size} পাতা স্মার্ট ব্যাচ) • Gemini 4 Book-Grade অনুবাদ করছে..."
+                            detail = "$batchLabel (${batchInputs.size} পাতা স্মার্ট ব্যাচ) • $targetShortName অনুবাদ করছে..."
                         )
                         if (aiRequestsMade > 0) {
                             delay(currentPacingDelayMs)
@@ -654,6 +743,8 @@ class BanglaPdfConversionEngine(
                                 pages = batchInputs,
                                 bookTitle = config.book.title,
                                 tone = config.tone,
+                                sourceLanguage = sourceCanon,
+                                targetLanguage = targetCanon,
                                 previousPageContext = previousBanglaTail,
                                 glossaryMatches = batchGlossaryMatches,
                                 preferDeepStandardModel = true
@@ -770,6 +861,8 @@ class BanglaPdfConversionEngine(
                             bookTitle = config.book.title,
                             pageNumber = pageZero,
                             tone = config.tone,
+                            sourceLanguage = sourceCanon,
+                            targetLanguage = targetCanon,
                             previousPageContext = previousBanglaTail,
                             glossaryMatches = pageGlossaryMatches,
                             preferDeepStandardModel = true,
@@ -808,6 +901,8 @@ class BanglaPdfConversionEngine(
                             bookTitle = config.book.title,
                             pageNumber = pageZero,
                             tone = config.tone,
+                            sourceLanguage = sourceCanon,
+                            targetLanguage = targetCanon,
                             previousPageContext = previousBanglaTail,
                             glossaryMatches = pageGlossaryMatches,
                             preferDeepStandardModel = true,
@@ -850,11 +945,12 @@ class BanglaPdfConversionEngine(
                         }
                     } else {
                         val err = aiRes.exceptionOrNull()
-                        val allowOfflineFallback = config.engine == BanglaConvertEngine.SMART_HYBRID &&
+                        val allowOfflineFallback = offlineSupported &&
+                            config.engine == BanglaConvertEngine.SMART_HYBRID &&
                             config.autoFallbackToOfflineOnQuota
                         if (allowOfflineFallback && !offlineReady) {
                             offlineReady = withTimeoutOrNull(4_000L) {
-                                onDeviceTranslator.isPairReadyOffline("en", "bn")
+                                onDeviceTranslator.isPairReadyOffline(mlKitSource, targetCanon)
                             } ?: false
                             if (!offlineReady) {
                                 updateTranslatingProgress(
@@ -869,20 +965,32 @@ class BanglaPdfConversionEngine(
                                     totalRetryRecoveries = totalRetryRecoveries,
                                     batchedApiCallsSaved = batchedApiCallsSaved,
                                     chunkedLongPages = chunkedLongPages,
-                                    detail = "পাতা $pageOneBased • AI ব্যস্ত, অফলাইন বাংলা প্যাক প্রস্তুত হচ্ছে..."
+                                    detail = "পাতা $pageOneBased • AI ব্যস্ত, অফলাইন $targetShortName প্যাক প্রস্তুত হচ্ছে..."
                                 )
-                                val dl = withTimeoutOrNull(25_000L) {
-                                    onDeviceTranslator.downloadLanguagePack("bn", requireWifi = false)
+                                if (mlKitSource != "en") {
+                                    withTimeoutOrNull(25_000L) {
+                                        onDeviceTranslator.downloadLanguagePack(mlKitSource, requireWifi = false)
+                                    }
                                 }
-                                offlineReady = dl?.isSuccess == true
+                                val dl = if (targetCanon != "en") {
+                                    withTimeoutOrNull(25_000L) {
+                                        onDeviceTranslator.downloadLanguagePack(targetCanon, requireWifi = false)
+                                    }
+                                } else {
+                                    Result.success(Unit)
+                                }
+                                offlineReady = (dl?.isSuccess == true) &&
+                                    (withTimeoutOrNull(4_000L) {
+                                        onDeviceTranslator.isPairReadyOffline(mlKitSource, targetCanon)
+                                    } ?: false)
                             }
                         }
                         if (allowOfflineFallback && offlineReady) {
                             switchedHybridToOffline = true
                             val mlRes = onDeviceTranslator.translateIfDownloaded(
                                 text = sourceText,
-                                sourceLanguage = "en",
-                                targetLanguage = "bn"
+                                sourceLanguage = sourceCanon,
+                                targetLanguage = targetCanon
                             )
                             if (mlRes != null && mlRes.translatedText.isNotBlank()) {
                                 translatedBangla = mlRes.translatedText.trim()
@@ -893,7 +1001,7 @@ class BanglaPdfConversionEngine(
                         if (translatedBangla.isBlank()) {
                             // Clean Checkpoint Pause! All previous pages are safely persisted in Room.
                             val reason = if (err != null && aiRepository.isQuotaError(err)) {
-                                "Gemini AI লিমিট পূর্ণ হয়েছে ($MAX_429_RETRY_ATTEMPTS বার অটো-রিট্রাইয়ের পরও) — পাতা $pageOneBased-এ বিরতি দেওয়া হলো। আগে অনূদিত $doneBefore পাতা সেভ আছে; পরে রিজিউম করতে পারবেন অথবা Fast Offline মোডে বাকিটা শেষ করতে পারবেন।"
+                                "Gemini AI লিমিট পূর্ণ হয়েছে ($MAX_429_RETRY_ATTEMPTS বার অটো-রিট্রাইয়ের পরও) — পাতা $pageOneBased-এ বিরতি দেওয়া হলো। আগে অনূদিত $doneBefore পাতা সেভ আছে; পরে রিজিউম করতে পারবেন অথবা নিজের ফ্রি API Key বসিয়ে বাকিটা শেষ করতে পারবেন।"
                             } else {
                                 err?.localizedMessage ?: "ইন্টারনেট বা AI সংযোগে সমস্যা — পাতা $pageOneBased-এ বিরতি দেওয়া হয়েছে।"
                             }
@@ -921,8 +1029,8 @@ class BanglaPdfConversionEngine(
                 } else {
                     val mlRes = onDeviceTranslator.translateIfDownloaded(
                         text = sourceText,
-                        sourceLanguage = "en",
-                        targetLanguage = "bn"
+                        sourceLanguage = sourceCanon,
+                        targetLanguage = targetCanon
                     )
                     if (mlRes != null && mlRes.translatedText.isNotBlank()) {
                         translatedBangla = mlRes.translatedText.trim()
@@ -930,7 +1038,7 @@ class BanglaPdfConversionEngine(
                         offlineTranslated += 1
                     } else {
                         throw IllegalStateException(
-                            "পাতা $pageOneBased অফলাইনে অনুবাদ করা যায়নি। Settings থেকে বাংলা অফলাইন প্যাক ডাউনলোড আছে কিনা দেখুন।"
+                            "পাতা $pageOneBased অফলাইনে অনুবাদ করা যায়নি। Settings থেকে $targetShortName অফলাইন প্যাক ডাউনলোড আছে কিনা দেখুন।"
                         )
                     }
                 }
@@ -939,12 +1047,14 @@ class BanglaPdfConversionEngine(
                 savePageCheckpoint(config, pageZero, sourceText, translatedBangla, usedModelLabel, glossaryHash)
                 previousBanglaTail = translatedBangla.takeLast(420)
 
+                val isOfflineUsed = usedModelLabel.contains("Offline", ignoreCase = true) ||
+                    usedModelLabel.contains("ML Kit", ignoreCase = true)
                 convertedPages.add(
                     ConvertedPageContent(
                         sourcePageNumberOneBased = pageOneBased,
                         sourceText = sourceText,
                         banglaText = translatedBangla,
-                        engineBadge = if (usedModelLabel.contains("Gemini")) "Book-Grade AI" else "Offline"
+                        engineBadge = if (isOfflineUsed) "Offline" else "Book-Grade AI"
                     )
                 )
 
@@ -975,7 +1085,7 @@ class BanglaPdfConversionEngine(
             runCatching { pdfPfd?.close() }
         }
 
-        // Step 3: Build the low-memory batched Bangla PDF
+        // Step 3: Build the low-memory batched PDF
         val totalBatches = ((convertedPages.size + BanglaPdfGenerator.BATCH_SOURCE_PAGES - 1) / BanglaPdfGenerator.BATCH_SOURCE_PAGES).coerceAtLeast(1)
         _state.update {
             it.copy(
@@ -988,12 +1098,12 @@ class BanglaPdfConversionEngine(
                 chunkedLongPages = chunkedLongPages,
                 buildBatchDone = 0,
                 buildBatchTotal = totalBatches,
-                statusDetail = "ঝকঝকে বাংলা PDF ফাইল তৈরি হচ্ছে..."
+                statusDetail = "ঝকঝকে $targetPdfLabel ফাইল তৈরি হচ্ছে..."
             )
         }
         BanglaPdfConversionService.startOrUpdate(
             context = appContext,
-            title = "${config.book.title.take(28)} → বাংলা PDF",
+            title = "${config.book.title.take(26)} → $targetPdfLabel",
             detail = "PDF পেজগুলো সাজানো হচ্ছে...",
             progress = totalJobPages,
             max = totalJobPages,
@@ -1003,9 +1113,9 @@ class BanglaPdfConversionEngine(
         val engineSummary = buildString {
             when {
                 aiTranslated > 0 && offlineTranslated > 0 -> append("Smart Hybrid (Book-Grade AI $aiTranslated + Offline $offlineTranslated)")
-                aiTranslated > 0 -> append("Gemini 4 Book-Grade AI (${config.tone.replaceFirstChar { it.uppercase() }})")
+                aiTranslated > 0 -> append("${aiRepository.activeProviderBadge()} Book-Grade (${config.tone.replaceFirstChar { it.uppercase() }})")
                 offlineTranslated > 0 -> append("ML Kit On-Device Offline")
-                else -> append("BoiPoka Book-Grade Bangla")
+                else -> append("BoiPoka Book-Grade $targetShortName")
             }
         }
 
@@ -1018,27 +1128,34 @@ class BanglaPdfConversionEngine(
             startPageOneBased = config.startPageOneBased,
             endPageOneBased = config.endPageOneBased,
             engineSummaryLabel = engineSummary,
+            sourceLanguage = sourceCanon,
+            targetLanguage = targetCanon,
             onBuildProgress = { done, total ->
                 _state.update {
                     it.copy(
                         buildBatchDone = done,
                         buildBatchTotal = total,
-                        statusDetail = "বাংলা PDF তৈরি হচ্ছে (ব্যাচ $done/$total)..."
+                        statusDetail = "$targetPdfLabel তৈরি হচ্ছে (ব্যাচ $done/$total)..."
                     )
                 }
             }
         )
 
-        // Step 4: Optionally auto-add newly created Bangla PDF directly into BoiPoka Library
+        // Step 4: Optionally auto-add newly created PDF directly into BoiPoka Library
         var importedBookId = ""
         if (config.autoAddToLibrary) {
-            val suffix = if (config.layoutMode == BanglaPdfLayoutMode.BILINGUAL) "(EN+বাংলা)" else "(বাংলা)"
-            val newTitle = "${config.book.title.removeSuffix(" (বাংলা)").removeSuffix(" (EN+বাংলা)")} $suffix".take(180)
+            val newTitle = buildConvertedLibraryTitle(
+                originalTitle = config.book.title,
+                sourceLanguage = sourceCanon,
+                targetLanguage = targetCanon,
+                layoutMode = config.layoutMode
+            )
+            val shelfName = if (targetCanon == "bn") "Bangla PDF" else "Translated PDF"
             val addRes = pdfManager.importGeneratedPdfIntoLibrary(
                 sourcePdfFile = generated.outputFile,
                 title = newTitle,
-                author = "BoiPoka Bangla PDF • p.${config.startPageOneBased}–${config.endPageOneBased}",
-                shelfName = "Bangla PDF"
+                author = "BoiPoka $targetPdfLabel • p.${config.startPageOneBased}–${config.endPageOneBased}",
+                shelfName = shelfName
             )
             addRes.onSuccess { book ->
                 bookDao.upsertBook(book)
@@ -1063,7 +1180,7 @@ class BanglaPdfConversionEngine(
                 outputRenderedPages = generated.totalRenderedPages,
                 outputFileSizeBytes = generated.fileSizeBytes,
                 importedLibraryBookId = importedBookId,
-                statusDetail = "সম্পন্ন! ${generated.totalRenderedPages} পাতার নতুন বাংলা PDF তৈরি হয়েছে।"
+                statusDetail = "সম্পন্ন! ${generated.totalRenderedPages} পাতার নতুন $targetPdfLabel তৈরি হয়েছে।"
             )
         }
         BanglaPdfConversionService.stop(appContext)
@@ -1143,9 +1260,10 @@ class BanglaPdfConversionEngine(
                     )
                 }
                 if (secLeft == waitSeconds || secLeft % 3 == 0 || secLeft == 1) {
+                    val targetPdfLabel = targetLanguagePdfBadge(config.targetLanguage)
                     BanglaPdfConversionService.startOrUpdate(
                         context = appContext,
-                        title = "${config.book.title.take(24)} → বাংলা PDF",
+                        title = "${config.book.title.take(22)} → $targetPdfLabel",
                         detail = "অটো-রিট্রাই ${secLeft}s ($attempt/$MAX_429_RETRY_ATTEMPTS) • পাতা $completedSoFar/$totalJobPages",
                         progress = completedSoFar,
                         max = totalJobPages,
@@ -1207,9 +1325,10 @@ class BanglaPdfConversionEngine(
         // Throttle notification updates slightly for huge 500-page runs (every page for <= 30p, every 2 pages for larger)
         if (total <= 30 || completed == 1 || completed == total || completed % 2 == 0) {
             val pct = if (total > 0) ((completed * 100) / total).coerceIn(0, 100) else 0
+            val targetPdfLabel = targetLanguagePdfBadge(config.targetLanguage)
             BanglaPdfConversionService.startOrUpdate(
                 context = appContext,
-                title = "${config.book.title.take(26)} → বাংলা PDF",
+                title = "${config.book.title.take(24)} → $targetPdfLabel",
                 detail = "পাতা $completed/$total ($pct%) • ${config.engine.badge}",
                 progress = completed,
                 max = total,
@@ -1227,11 +1346,13 @@ class BanglaPdfConversionEngine(
         glossaryHash: String = PageAiCacheEntity.DEFAULT_GLOSSARY_HASH
     ) {
         val toneKey = config.tone.ifBlank { "literary" }
+        val sourceCanon = LanguageRegistry.canonicalize(config.sourceLanguage)
+        val targetCanon = LanguageRegistry.canonicalize(config.targetLanguage)
         val cacheId = PageAiCacheEntity.buildId(
             bookId = config.book.id,
             pageNumber = pageZero,
             tone = toneKey,
-            targetLanguage = "bn",
+            targetLanguage = targetCanon,
             glossaryHash = glossaryHash
         )
         pageAiCacheDao.upsertCache(
@@ -1239,8 +1360,8 @@ class BanglaPdfConversionEngine(
                 id = cacheId,
                 bookId = config.book.id,
                 pageNumber = pageZero,
-                sourceLanguage = "en",
-                targetLanguage = "bn",
+                sourceLanguage = sourceCanon,
+                targetLanguage = targetCanon,
                 tone = toneKey,
                 glossaryHash = glossaryHash,
                 englishExcerpt = sourceText.take(4000),
@@ -1361,6 +1482,94 @@ class BanglaPdfConversionEngine(
                 .filter { entry -> lowerPage.contains(entry.sourceTerm.trim().lowercase()) }
                 .sortedByDescending { if (it.locked) 1 else 0 }
                 .take(maxTerms)
+        }
+
+        internal fun selectBestCachedPages(
+            caches: List<PageAiCacheEntity>,
+            targetCanon: String,
+            desiredTone: String,
+            requireBookGradeAndTone: Boolean
+        ): Map<Int, PageAiCacheEntity> {
+            val cleanTone = desiredTone.ifBlank { "literary" }
+            return caches
+                .asSequence()
+                .filter {
+                    it.banglaTranslation.isNotBlank() &&
+                        LanguageRegistry.canonicalize(it.targetLanguage) == targetCanon &&
+                        (!requireBookGradeAndTone || (isBookGradeCacheEntry(it) && it.tone.equals(cleanTone, ignoreCase = true)))
+                }
+                // associateBy keeps the LAST entry per key, so sort ascending by quality/tone priority
+                // (lowest priority first, highest priority last -> wins in associateBy).
+                .sortedWith(
+                    compareBy<PageAiCacheEntity>(
+                        { if (isBookGradeCacheEntry(it)) 1 else 0 },
+                        { if (it.tone.equals(cleanTone, ignoreCase = true)) 1 else 0 },
+                        { it.updatedAtMillis }
+                    )
+                )
+                .associateBy { it.pageNumber }
+        }
+
+        internal fun isOfflineSupportedForPair(
+            sourceLanguage: String,
+            targetLanguage: String
+        ): Boolean {
+            val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+            val sourceCanon = LanguageRegistry.canonicalize(sourceLanguage)
+            if (sourceCanon == targetCanon) return false
+            // Auto-detect to English cannot pre-download an unknown source language pack in ML Kit;
+            // require explicit source language for Offline mode (Book-Grade AI handles Auto -> English).
+            if (sourceCanon == LanguageRegistry.AUTO && targetCanon == "en") return false
+            val targetOk = OnDeviceMlKitTranslator.toMlKitCode(targetCanon) != null
+            val sourceOk = sourceCanon == LanguageRegistry.AUTO ||
+                OnDeviceMlKitTranslator.toMlKitCode(sourceCanon) != null
+            return targetOk && sourceOk
+        }
+
+        internal fun effectiveMlKitSource(
+            sourceLanguage: String,
+            targetLanguage: String = "bn"
+        ): String {
+            val canon = LanguageRegistry.canonicalize(sourceLanguage)
+            if (canon != LanguageRegistry.AUTO) return canon
+            return if (LanguageRegistry.canonicalize(targetLanguage) == "en") "bn" else "en"
+        }
+
+        internal fun targetLanguagePdfBadge(targetLanguage: String): String {
+            val canon = LanguageRegistry.canonicalize(targetLanguage)
+            return if (canon == "bn") {
+                "বাংলা PDF"
+            } else {
+                "${LanguageRegistry.displayName(canon, includeNative = false)} PDF"
+            }
+        }
+
+        internal fun buildConvertedLibraryTitle(
+            originalTitle: String,
+            sourceLanguage: String,
+            targetLanguage: String,
+            layoutMode: BanglaPdfLayoutMode
+        ): String {
+            val sourceCanon = LanguageRegistry.canonicalize(sourceLanguage)
+            val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+            val cleanedBase = originalTitle
+                .removeSuffix(" (বাংলা)")
+                .removeSuffix(" (EN+বাংলা)")
+                .trim()
+            val suffix = when {
+                targetCanon == "bn" && layoutMode == BanglaPdfLayoutMode.BILINGUAL -> {
+                    val srcPill = if (sourceCanon == LanguageRegistry.AUTO) "ORIG" else LanguageRegistry.compactCode(sourceCanon)
+                    "($srcPill+বাংলা)"
+                }
+                targetCanon == "bn" -> "(বাংলা)"
+                layoutMode == BanglaPdfLayoutMode.BILINGUAL -> {
+                    val srcPill = if (sourceCanon == LanguageRegistry.AUTO) "ORIG" else LanguageRegistry.compactCode(sourceCanon)
+                    val tgtPill = LanguageRegistry.compactCode(targetCanon)
+                    "($srcPill+$tgtPill)"
+                }
+                else -> "(${LanguageRegistry.displayName(targetCanon, includeNative = false)})"
+            }
+            return "$cleanedBase $suffix".take(180)
         }
 
         internal fun isMostlyBanglaText(text: String): Boolean {

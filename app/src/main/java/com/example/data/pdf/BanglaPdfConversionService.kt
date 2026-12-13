@@ -36,7 +36,7 @@ class BanglaPdfConversionService : Service() {
             return START_NOT_STICKY
         }
 
-        val title = intent?.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "বাংলা PDF তৈরি হচ্ছে" }
+        val title = intent?.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "AI PDF তৈরি হচ্ছে" }
         val detail = intent?.getStringExtra(EXTRA_DETAIL).orEmpty().ifBlank { "পেজ অনুবাদ চলছে..." }
         val progress = intent?.getIntExtra(EXTRA_PROGRESS, 0) ?: 0
         val max = intent?.getIntExtra(EXTRA_MAX, 100) ?: 100
@@ -67,10 +67,10 @@ class BanglaPdfConversionService : Service() {
             if (nm.getNotificationChannel(CHANNEL_ID) == null) {
                 val channel = NotificationChannel(
                     CHANNEL_ID,
-                    "Bangla PDF Converter",
+                    "AI PDF Converter",
                     NotificationManager.IMPORTANCE_LOW
                 ).apply {
-                    description = "Progress notifications while converting English PDFs into Bangla PDFs"
+                    description = "Progress notifications while converting PDFs across 24 languages"
                     setShowBadge(false)
                 }
                 nm.createNotificationChannel(channel)

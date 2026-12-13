@@ -140,29 +140,32 @@ class WordbookViewModel(
                     LanguageRegistry.resolveSelectionTag(prefs.sourceLanguage, prefs.sourceVariant)
                 }
             }
-            val duplicate = if (existingId == null) {
-                wordDao.findByWordAndTarget(cleanWord, resolvedTarget)
-            } else null
+            val existing = existingId?.let { wordDao.getWordById(it) }
+                ?: wordDao.findByWordAndTarget(cleanWord, resolvedTarget)
 
             val now = System.currentTimeMillis()
             val entity = WordEntryEntity(
-                id = existingId ?: duplicate?.id ?: "word_${UUID.randomUUID().toString().replace("-", "").take(16)}",
-                bookId = duplicate?.bookId.orEmpty(),
-                bookTitle = bookTitle.trim().ifBlank { "Personal Wordbook" },
+                id = existingId ?: existing?.id ?: "word_${UUID.randomUUID().toString().replace("-", "").take(16)}",
+                bookId = existing?.bookId.orEmpty(),
+                bookTitle = bookTitle.trim().ifBlank { existing?.bookTitle.orEmpty().ifBlank { "Personal Wordbook" } },
                 word = cleanWord.take(120),
                 partOfSpeech = partOfSpeech.trim().take(40),
                 banglaMeaning = cleanMeaning.take(500),
                 literaryNote = literaryNote.trim().take(1000),
                 contextSentence = contextSentence.trim().take(1000),
                 pronunciation = pronunciation.trim().take(120),
-                pageNumber = duplicate?.pageNumber ?: 0,
+                pageNumber = existing?.pageNumber ?: 0,
                 sourceLanguage = resolvedSource,
                 targetLanguage = resolvedTarget,
-                masteryLevel = duplicate?.masteryLevel ?: 0,
-                reviewCount = duplicate?.reviewCount ?: 0,
-                easeFactor = duplicate?.easeFactor ?: 2.5,
-                nextReviewAtMillis = duplicate?.nextReviewAtMillis ?: now,
-                starred = duplicate?.starred ?: false,
+                highlightColor = existing?.highlightColor.orEmpty(),
+                personalNote = existing?.personalNote.orEmpty(),
+                startWordIndex = existing?.startWordIndex ?: -1,
+                endWordIndex = existing?.endWordIndex ?: -1,
+                masteryLevel = existing?.masteryLevel ?: 0,
+                reviewCount = existing?.reviewCount ?: 0,
+                easeFactor = existing?.easeFactor ?: 2.5,
+                nextReviewAtMillis = existing?.nextReviewAtMillis ?: now,
+                starred = existing?.starred ?: false,
                 updatedAtMillis = now,
                 pendingSync = true
             )

@@ -61,6 +61,30 @@ object LocalBackupManager {
         }
     }
 
+    private const val MAX_BACKUP_BYTES = 20 * 1024 * 1024 // 20 MB safety cap
+
+    private fun readBoundedUtf8(stream: java.io.InputStream, maxBytes: Int = MAX_BACKUP_BYTES): String {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) {
+                throw IllegalArgumentException("ব্যাকআপ ফাইলটি ২০ MB-এর বেশি হওয়ায় রিস্টোর করা যাচ্ছে না।")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toString(StandardCharsets.UTF_8.name())
+    }
+
+    private fun JSONObject.optCleanString(key: String, fallback: String): String {
+        if (isNull(key)) return fallback
+        val raw = optString(key, "").trim()
+        return if (raw.isBlank() || raw.equals("null", ignoreCase = true)) fallback else raw
+    }
+
     suspend fun restoreBackupFromUri(
         context: Context,
         uri: Uri,
@@ -72,7 +96,7 @@ object LocalBackupManager {
     ): Result<LocalBackupSummary> = withContext(Dispatchers.IO) {
         try {
             val jsonText = context.contentResolver.openInputStream(uri)?.use { stream ->
-                stream.bufferedReader(StandardCharsets.UTF_8).readText()
+                readBoundedUtf8(stream, MAX_BACKUP_BYTES)
             } ?: return@withContext Result.failure(IllegalStateException("ব্যাকআপ ফাইল পড়া যায়নি।"))
 
             restoreBackupFromJson(
@@ -216,8 +240,8 @@ object LocalBackupManager {
                     if (updatedAt >= existing.updatedAtMillis) {
                         bookDao.upsertBook(
                             existing.copy(
-                                title = obj.optString("title", existing.title),
-                                author = obj.optString("author", existing.author),
+                                title = obj.optCleanString("title", existing.title),
+                                author = obj.optCleanString("author", existing.author),
                                 currentPage = obj.optInt("currentPage", existing.currentPage)
                                     .coerceIn(0, existing.totalPages.coerceAtLeast(1) - 1),
                                 bookmarkedPagesCsv = obj.optString("bookmarkedPagesCsv", existing.bookmarkedPagesCsv),
@@ -231,14 +255,15 @@ object LocalBackupManager {
                         restoredBooks++
                     }
                 } else {
+                    val safeTotalPages = obj.optInt("totalPages", 1).coerceAtLeast(1)
                     bookDao.upsertBook(
                         BookEntity(
                             id = id,
-                            title = obj.optString("title", "Restored Book"),
-                            author = obj.optString("author", ""),
+                            title = obj.optCleanString("title", "Restored Book"),
+                            author = obj.optCleanString("author", ""),
                             localFilePath = "",
-                            totalPages = obj.optInt("totalPages", 1).coerceAtLeast(1),
-                            currentPage = obj.optInt("currentPage", 0).coerceAtLeast(0),
+                            totalPages = safeTotalPages,
+                            currentPage = obj.optInt("currentPage", 0).coerceIn(0, safeTotalPages - 1),
                             bookmarkedPagesCsv = obj.optString("bookmarkedPagesCsv", ""),
                             shelfName = obj.optString("shelfName", ""),
                             isFavorite = obj.optBoolean("isFavorite", false),
@@ -252,12 +277,18 @@ object LocalBackupManager {
             }
 
             var restoredWords = 0
+            val existingWordsById = wordDao.getAllWordsOnce().associateBy { it.id }
             val wordsArr = root.optJSONArray("words") ?: JSONArray()
             val wordsToUpsert = mutableListOf<WordEntryEntity>()
             for (i in 0 until wordsArr.length()) {
                 val obj = wordsArr.optJSONObject(i) ?: continue
                 val id = obj.optString("id").ifBlank { continue }
                 val word = obj.optString("word").ifBlank { continue }
+                val incomingUpdatedAt = obj.optLong("updatedAtMillis", System.currentTimeMillis())
+                val existingWord = existingWordsById[id]
+                if (existingWord != null && existingWord.updatedAtMillis > incomingUpdatedAt) {
+                    continue
+                }
                 wordsToUpsert += WordEntryEntity(
                     id = id,
                     bookId = obj.optString("bookId", ""),
@@ -268,10 +299,10 @@ object LocalBackupManager {
                     literaryNote = obj.optString("literaryNote", ""),
                     contextSentence = obj.optString("contextSentence", ""),
                     pronunciation = obj.optString("pronunciation", ""),
-                    pageNumber = obj.optInt("pageNumber", 0),
+                    pageNumber = obj.optInt("pageNumber", 0).coerceAtLeast(0),
                     sourceLanguage = obj.optString("sourceLanguage", "en"),
                     targetLanguage = obj.optString("targetLanguage", "bn"),
-                    highlightColor = obj.optString("highlightColor", "amber"),
+                    highlightColor = obj.optString("highlightColor", ""),
                     personalNote = obj.optString("personalNote", ""),
                     startWordIndex = obj.optInt("startWordIndex", -1),
                     endWordIndex = obj.optInt("endWordIndex", -1),
@@ -280,7 +311,7 @@ object LocalBackupManager {
                     easeFactor = obj.optDouble("easeFactor", 2.5).coerceIn(1.0, 5.0),
                     nextReviewAtMillis = obj.optLong("nextReviewAtMillis", System.currentTimeMillis()),
                     starred = obj.optBoolean("starred", false),
-                    updatedAtMillis = obj.optLong("updatedAtMillis", System.currentTimeMillis()),
+                    updatedAtMillis = incomingUpdatedAt,
                     pendingSync = true
                 )
                 restoredWords++
@@ -317,13 +348,17 @@ object LocalBackupManager {
                     val obj = sessionsArr.optJSONObject(i) ?: continue
                     val dateKey = obj.optString("dateKey").ifBlank { continue }
                     val epochDay = obj.optLong("epochDay", System.currentTimeMillis() / 86_400_000L)
+                    val existingSession = readingSessionDao.getByDateKey(dateKey)
+                    val incomingSeconds = obj.optInt("readingSeconds", 0).coerceAtLeast(0)
+                    val incomingPages = obj.optInt("pagesRead", 0).coerceAtLeast(0)
+                    val incomingSessionUpdated = obj.optLong("updatedAtMillis", System.currentTimeMillis())
                     readingSessionDao.upsert(
                         ReadingSessionEntity(
                             dateKey = dateKey,
                             epochDay = epochDay,
-                            readingSeconds = obj.optInt("readingSeconds", 0),
-                            pagesRead = obj.optInt("pagesRead", 0),
-                            updatedAtMillis = obj.optLong("updatedAtMillis", System.currentTimeMillis())
+                            readingSeconds = maxOf(existingSession?.readingSeconds ?: 0, incomingSeconds),
+                            pagesRead = maxOf(existingSession?.pagesRead ?: 0, incomingPages),
+                            updatedAtMillis = maxOf(existingSession?.updatedAtMillis ?: 0L, incomingSessionUpdated)
                         )
                     )
                     restoredSessions++

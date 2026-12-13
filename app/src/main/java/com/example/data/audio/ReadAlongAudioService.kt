@@ -163,15 +163,27 @@ class ReadAlongAudioService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_TOGGLE_PLAY_PAUSE -> {
-                ReadAlongAudioBridge.onTogglePlayPause?.invoke()
+                val cb = ReadAlongAudioBridge.onTogglePlayPause
+                if (cb != null) cb.invoke() else {
+                    stopForegroundCompat()
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
             ACTION_PREV_SENTENCE -> {
-                ReadAlongAudioBridge.onPrevSentence?.invoke()
+                val cb = ReadAlongAudioBridge.onPrevSentence
+                if (cb != null) cb.invoke() else {
+                    stopForegroundCompat()
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
             ACTION_NEXT_SENTENCE -> {
-                ReadAlongAudioBridge.onNextSentence?.invoke()
+                val cb = ReadAlongAudioBridge.onNextSentence
+                if (cb != null) cb.invoke() else {
+                    stopForegroundCompat()
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {

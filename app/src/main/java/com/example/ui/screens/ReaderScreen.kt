@@ -630,7 +630,7 @@ fun ReaderScreen(
                                                 modifier = Modifier.testTag("reader_menu_audiobook_button")
                                             )
                                             DropdownMenuItem(
-                                                text = { Text("Convert to Bangla PDF (বাংলা PDF)") },
+                                                text = { Text("AI PDF Converter (২৪ ভাষা / বাংলা)") },
                                                 leadingIcon = {
                                                     Icon(
                                                         Icons.Default.PictureAsPdf,

@@ -224,6 +224,14 @@ object LanguageRegistry {
         return if (code == "BN") "BN (বাংলা)" else "$code (${entry?.englishName?.substringBefore('/')?.trim() ?: code})"
     }
 
+    fun compactCode(codeOrTag: String?): String {
+        val raw = codeOrTag.orEmpty().trim()
+        if (raw.isEmpty() || raw == AUTO || raw == UNKNOWN) return "AUTO"
+        if (raw == MIXED) return "MIX"
+        val canon = canonicalize(raw)
+        return canon.substringBefore('-').uppercase(Locale.US)
+    }
+
     fun isRtl(codeOrTag: String?): Boolean = getEntry(codeOrTag)?.isRtl == true
 
     fun isSameLanguage(sourceTag: String?, targetTag: String?): Boolean {

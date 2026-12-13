@@ -220,9 +220,47 @@ class ByokProviderStore(context: Context) {
     }
 
     private fun loadConfigSnapshot(): ByokConfig {
-        val mode = AiProviderMode.fromId(prefs.getString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id))
-        val hasGem = !memoryGeminiKey.isNullOrBlank() || !prefs.getString(KEY_GEMINI_SECRET_ENC, null).isNullOrBlank()
-        val hasOr = !memoryOpenRouterKey.isNullOrBlank() || !prefs.getString(KEY_OPENROUTER_SECRET_ENC, null).isNullOrBlank()
+        var mode = AiProviderMode.fromId(prefs.getString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id))
+
+        val gemEnc = prefs.getString(KEY_GEMINI_SECRET_ENC, null)
+        val hasGem = when {
+            !memoryGeminiKey.isNullOrBlank() -> true
+            !gemEnc.isNullOrBlank() -> {
+                val decrypted = decryptSecret(gemEnc)
+                if (!decrypted.isNullOrBlank()) {
+                    true
+                } else {
+                    // Self-heal stale/corrupt ciphertext after Keystore reset or backup restore
+                    prefs.edit().remove(KEY_GEMINI_SECRET_ENC).remove(KEY_GEMINI_MASKED).apply()
+                    if (mode == AiProviderMode.GOOGLE_GEMINI) {
+                        mode = AiProviderMode.BUILT_IN
+                        prefs.edit().putString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id).apply()
+                    }
+                    false
+                }
+            }
+            else -> false
+        }
+
+        val orEnc = prefs.getString(KEY_OPENROUTER_SECRET_ENC, null)
+        val hasOr = when {
+            !memoryOpenRouterKey.isNullOrBlank() -> true
+            !orEnc.isNullOrBlank() -> {
+                val decrypted = decryptSecret(orEnc)
+                if (!decrypted.isNullOrBlank()) {
+                    true
+                } else {
+                    prefs.edit().remove(KEY_OPENROUTER_SECRET_ENC).remove(KEY_OPENROUTER_MASKED).apply()
+                    if (mode == AiProviderMode.OPENROUTER) {
+                        mode = AiProviderMode.BUILT_IN
+                        prefs.edit().putString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id).apply()
+                    }
+                    false
+                }
+            }
+            else -> false
+        }
+
         return ByokConfig(
             mode = mode,
             hasGeminiKey = hasGem,

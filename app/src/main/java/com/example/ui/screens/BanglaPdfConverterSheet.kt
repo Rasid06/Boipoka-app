@@ -59,7 +59,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
+import java.util.Locale
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -80,6 +82,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.data.language.LanguageRegistry
 import com.example.data.local.BookEntity
 import com.example.data.pdf.BanglaConversionPhase
 import com.example.data.pdf.BanglaConvertEngine
@@ -87,6 +90,8 @@ import com.example.data.pdf.BanglaPdfConversionConfig
 import com.example.data.pdf.BanglaPdfConversionEngine
 import com.example.data.pdf.BanglaPdfConversionState
 import com.example.data.pdf.BanglaPdfLayoutMode
+import com.example.ui.components.ConverterLanguagePairCard
+import com.example.ui.components.ConverterLanguagePickerDialog
 import com.example.ui.theme.BanglaCaptionStyle
 import com.example.ui.theme.MasteryAmber
 import com.example.ui.theme.MasteryEmerald
@@ -157,6 +162,10 @@ fun BanglaPdfConverterSheet(
     val selectedPageCount = (parsedRange.second - parsedRange.first + 1).coerceAtLeast(1)
 
     var selectedLayout by remember { mutableStateOf(BanglaPdfLayoutMode.CLEAN_BANGLA) }
+    // Default language pair is strictly English (en) -> Bangla (bn); users can pick any of the 24 languages.
+    var selectedSourceLang by remember { mutableStateOf("en") }
+    var selectedTargetLang by remember { mutableStateOf("bn") }
+    var languagePickerMode by remember { mutableStateOf<String?>(null) } // "source" | "target" | null
     // Default to SMART_HYBRID so page 1 begins translating with Gemini 4 Book-Grade AI IMMEDIATELY
     // (no 30MB upfront wait!), and NEVER reset user's engine choice when page range changes.
     var selectedEngine by remember { mutableStateOf(BanglaConvertEngine.SMART_HYBRID) }
@@ -169,11 +178,59 @@ fun BanglaPdfConverterSheet(
     var activeGlossaryCount by remember { mutableStateOf(0) }
     var savingToDownloads by remember { mutableStateOf(false) }
 
+    val pairSupportsOffline = remember(selectedSourceLang, selectedTargetLang) {
+        BanglaPdfConversionEngine.isOfflineSupportedForPair(selectedSourceLang, selectedTargetLang)
+    }
+    var pairOfflinePackReady by remember(selectedSourceLang, selectedTargetLang, offlinePackReady) {
+        mutableStateOf(
+            if (selectedSourceLang == "en" && selectedTargetLang == "bn") offlinePackReady else false
+        )
+    }
+
+    LaunchedEffect(selectedSourceLang, selectedTargetLang, offlinePackReady) {
+        if (!pairSupportsOffline) {
+            pairOfflinePackReady = false
+            if (selectedEngine == BanglaConvertEngine.OFFLINE_FAST) {
+                selectedEngine = BanglaConvertEngine.SMART_HYBRID
+            }
+        } else {
+            pairOfflinePackReady = converter.isPairReadyOffline(selectedSourceLang, selectedTargetLang)
+        }
+    }
+
+    val sourceShortName = remember(selectedSourceLang) {
+        if (selectedSourceLang == LanguageRegistry.AUTO) {
+            "Auto"
+        } else if (LanguageRegistry.canonicalize(selectedSourceLang) == "bn") {
+            "বাংলা"
+        } else {
+            LanguageRegistry.displayName(selectedSourceLang, includeNative = false)
+        }
+    }
+    val targetShortName = remember(selectedTargetLang) {
+        if (LanguageRegistry.canonicalize(selectedTargetLang) == "bn") {
+            "বাংলা"
+        } else {
+            LanguageRegistry.displayName(selectedTargetLang, includeNative = false)
+        }
+    }
+    val targetPdfBadge = remember(selectedTargetLang) {
+        BanglaPdfConversionEngine.targetLanguagePdfBadge(selectedTargetLang)
+    }
+    val sourcePillCode = remember(selectedSourceLang) {
+        LanguageRegistry.compactCode(selectedSourceLang)
+    }
+    val targetPillCode = remember(selectedTargetLang) {
+        LanguageRegistry.compactCode(selectedTargetLang)
+    }
+
     LaunchedEffect(
         selectedBook?.id,
         parsedRange.first,
         parsedRange.second,
         selectedEngine,
+        selectedTone,
+        selectedTargetLang,
         conversionState.phase
     ) {
         val book = selectedBook
@@ -182,9 +239,11 @@ fun BanglaPdfConverterSheet(
                 bookId = book.id,
                 startPageOneBased = parsedRange.first,
                 endPageOneBased = parsedRange.second,
-                requireBookGradeAi = selectedEngine == BanglaConvertEngine.GEMINI_LITERARY
+                requireBookGradeAi = selectedEngine == BanglaConvertEngine.GEMINI_LITERARY,
+                targetLanguage = selectedTargetLang,
+                tone = selectedTone
             )
-            activeGlossaryCount = converter.countBookGlossaryTerms(book.id)
+            activeGlossaryCount = converter.countBookGlossaryTerms(book.id, targetLanguage = selectedTargetLang)
         } else {
             cachedInRangeCount = 0
             activeGlossaryCount = 0
@@ -209,7 +268,9 @@ fun BanglaPdfConverterSheet(
                     engine = engineToUse,
                     layoutMode = selectedLayout,
                     tone = selectedTone.ifBlank { "literary" },
-                    autoFallbackToOfflineOnQuota = autoFallbackOffline,
+                    sourceLanguage = selectedSourceLang,
+                    targetLanguage = selectedTargetLang,
+                    autoFallbackToOfflineOnQuota = autoFallbackOffline && pairSupportsOffline,
                     autoAddToLibrary = autoAddToLibrary
                 )
             )
@@ -289,7 +350,7 @@ fun BanglaPdfConverterSheet(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "Bangla PDF Converter",
+                                text = "AI PDF Converter",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -300,7 +361,7 @@ fun BanglaPdfConverterSheet(
                                 border = BorderStroke(1.dp, MasteryEmerald.copy(alpha = 0.4f))
                             ) {
                                 Text(
-                                    text = "Up to 500p",
+                                    text = "24 Langs • 500p",
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = MasteryEmerald,
                                     maxLines = 1,
@@ -310,7 +371,7 @@ fun BanglaPdfConverterSheet(
                             }
                         }
                         Text(
-                            text = "ইংরেজি PDF → নতুন ঝকঝকে বাংলা PDF বানান",
+                            text = "$sourceShortName → $targetShortName ঝকঝকে নতুন PDF বানান",
                             style = BanglaCaptionStyle,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -347,14 +408,35 @@ fun BanglaPdfConverterSheet(
                         onPause = { converter.pauseOrCancelConversion() },
                         onResume = { converter.resumeLastConversion() },
                         onResumeWithGeminiAi = {
-                            val book = selectedBook
+                            val book = availableBooks.firstOrNull { it.id == conversionState.bookId }
+                                ?: initialBook?.takeIf { it.id == conversionState.bookId }
+                                ?: selectedBook
                             if (book != null) {
                                 selectedEngine = BanglaConvertEngine.SMART_HYBRID
-                                launchConversionNow(BanglaConvertEngine.SMART_HYBRID)
+                                converter.startConversion(
+                                    BanglaPdfConversionConfig(
+                                        book = book,
+                                        startPageOneBased = conversionState.startPageOneBased,
+                                        endPageOneBased = conversionState.endPageOneBased,
+                                        engine = BanglaConvertEngine.SMART_HYBRID,
+                                        layoutMode = conversionState.layoutMode,
+                                        tone = selectedTone.ifBlank { "literary" },
+                                        sourceLanguage = conversionState.sourceLanguage,
+                                        targetLanguage = conversionState.targetLanguage,
+                                        autoFallbackToOfflineOnQuota = autoFallbackOffline &&
+                                            BanglaPdfConversionEngine.isOfflineSupportedForPair(
+                                                conversionState.sourceLanguage,
+                                                conversionState.targetLanguage
+                                            ),
+                                        autoAddToLibrary = autoAddToLibrary
+                                    )
+                                )
                             }
                         },
                         onResumeOffline = {
-                            val book = selectedBook
+                            val book = availableBooks.firstOrNull { it.id == conversionState.bookId }
+                                ?: initialBook?.takeIf { it.id == conversionState.bookId }
+                                ?: selectedBook
                             if (book != null) {
                                 selectedEngine = BanglaConvertEngine.OFFLINE_FAST
                                 converter.startConversion(
@@ -365,6 +447,8 @@ fun BanglaPdfConverterSheet(
                                         engine = BanglaConvertEngine.OFFLINE_FAST,
                                         layoutMode = conversionState.layoutMode,
                                         tone = selectedTone.ifBlank { "literary" },
+                                        sourceLanguage = conversionState.sourceLanguage,
+                                        targetLanguage = conversionState.targetLanguage,
                                         autoFallbackToOfflineOnQuota = true,
                                         autoAddToLibrary = autoAddToLibrary
                                     )
@@ -492,7 +576,34 @@ fun BanglaPdfConverterSheet(
                         }
                     }
 
-                    // 2. Page Range Selector (up to 500 pages)
+                    // 2. 24-Language Pair Selector (Default: English -> Bangla)
+                    ConverterLanguagePairCard(
+                        sourceLanguage = selectedSourceLang,
+                        targetLanguage = selectedTargetLang,
+                        onOpenSourcePicker = { languagePickerMode = "source" },
+                        onOpenTargetPicker = { languagePickerMode = "target" },
+                        onSwapLanguages = {
+                            if (selectedSourceLang == LanguageRegistry.AUTO) {
+                                val prevTarget = selectedTargetLang
+                                selectedSourceLang = prevTarget
+                                selectedTargetLang = if (LanguageRegistry.isSameLanguage(prevTarget, "en")) "bn" else "en"
+                            } else {
+                                val prevSource = selectedSourceLang
+                                selectedSourceLang = selectedTargetLang
+                                selectedTargetLang = prevSource
+                            }
+                        },
+                        onQuickSelectTarget = { nextTarget ->
+                            if (selectedSourceLang != LanguageRegistry.AUTO &&
+                                LanguageRegistry.isSameLanguage(selectedSourceLang, nextTarget)
+                            ) {
+                                selectedSourceLang = selectedTargetLang
+                            }
+                            selectedTargetLang = nextTarget
+                        }
+                    )
+
+                    // 3. Page Range Selector (up to 500 pages)
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         shape = RoundedCornerShape(16.dp),
@@ -509,7 +620,7 @@ fun BanglaPdfConverterSheet(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "২. পেজ রেঞ্জ (সর্বোচ্চ ৫০০ পাতা)",
+                                    text = "৩. পেজ রেঞ্জ (সর্বোচ্চ ৫০০ পাতা)",
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                                 )
                                 Text(
@@ -623,10 +734,10 @@ fun BanglaPdfConverterSheet(
                         }
                     }
 
-                    // 3. Output PDF Format Selector
+                    // 4. Output PDF Format Selector
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = "৩. PDF ফরম্যাট বাছাই করুন",
+                            text = "৪. PDF ফরম্যাট বাছাই করুন",
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                         )
                         Row(
@@ -657,7 +768,11 @@ fun BanglaPdfConverterSheet(
                                         verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Text(
-                                            text = if (mode == BanglaPdfLayoutMode.CLEAN_BANGLA) "Clean Bangla" else "Bilingual EN+BN",
+                                            text = if (mode == BanglaPdfLayoutMode.CLEAN_BANGLA) {
+                                                if (LanguageRegistry.canonicalize(selectedTargetLang) == "bn") "Clean Bangla" else "Clean $targetShortName"
+                                            } else {
+                                                "Bilingual $sourcePillCode+$targetPillCode"
+                                            },
                                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                             maxLines = 1,
@@ -666,9 +781,9 @@ fun BanglaPdfConverterSheet(
                                         )
                                         Text(
                                             text = if (mode == BanglaPdfLayoutMode.CLEAN_BANGLA) {
-                                                "ছোট ফাইল • ঝকঝকে বাংলা বই"
+                                                "ছোট ফাইল • ঝকঝকে $targetShortName বই"
                                             } else {
-                                                "ইংরেজি + বাংলা একসাথে"
+                                                "$sourceShortName + $targetShortName একসাথে"
                                             },
                                             style = BanglaCaptionStyle,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -680,7 +795,7 @@ fun BanglaPdfConverterSheet(
                         }
                     }
 
-                    // 4. Translation Engine Selector + Optional BYOK Shortcut
+                    // 5. Translation Engine Selector + Optional BYOK Shortcut
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -688,7 +803,7 @@ fun BanglaPdfConverterSheet(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "৪. অনুবাদ ইঞ্জিন",
+                                text = "৫. অনুবাদ ইঞ্জিন",
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                             )
                             Surface(
@@ -723,18 +838,25 @@ fun BanglaPdfConverterSheet(
                         )
                         orderedEngines.forEach { engine ->
                             val selected = selectedEngine == engine
+                            val engineEnabled = engine != BanglaConvertEngine.OFFLINE_FAST || pairSupportsOffline
                             Surface(
-                                onClick = { selectedEngine = engine },
+                                onClick = {
+                                    if (engineEnabled) {
+                                        selectedEngine = engine
+                                    } else {
+                                        onNotice("এই ভাষা জোড়ায় অফলাইন প্যাক নেই — Book-Grade AI ব্যবহার করুন।")
+                                    }
+                                },
                                 shape = RoundedCornerShape(14.dp),
-                                color = if (selected) {
-                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerLow
+                                color = when {
+                                    selected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                    !engineEnabled -> MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.55f)
+                                    else -> MaterialTheme.colorScheme.surfaceContainerLow
                                 },
                                 border = BorderStroke(
                                     width = if (selected) 1.5.dp else 1.dp,
                                     color = if (selected) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (engineEnabled) 0.7f else 0.35f)
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -749,7 +871,10 @@ fun BanglaPdfConverterSheet(
                                 ) {
                                     RadioButton(
                                         selected = selected,
-                                        onClick = { selectedEngine = engine }
+                                        enabled = engineEnabled,
+                                        onClick = {
+                                            if (engineEnabled) selectedEngine = engine
+                                        }
                                     )
                                     Column(
                                         modifier = Modifier.weight(1f),
@@ -797,13 +922,16 @@ fun BanglaPdfConverterSheet(
                                         )
                                         if (engine == BanglaConvertEngine.OFFLINE_FAST) {
                                             Text(
-                                                text = if (offlinePackReady) {
-                                                    "✓ অফলাইন বাংলা প্যাক ডাউনলোড করা আছে"
-                                                } else {
-                                                    "শুরু করলে ~৩০ MB বাংলা প্যাক একবার অটো ডাউনলোড হবে"
+                                                text = when {
+                                                    !pairSupportsOffline ->
+                                                        "⚠ $targetShortName অফলাইন প্যাক নেই — Book-Grade AI ব্যবহার করুন"
+                                                    pairOfflinePackReady ->
+                                                        "✓ অফলাইন $targetShortName প্যাক ডাউনলোড করা আছে"
+                                                    else ->
+                                                        "শুরু করলে ~৩০ MB $targetShortName প্যাক একবার অটো ডাউনলোড হবে"
                                                 },
                                                 style = BanglaCaptionStyle,
-                                                color = if (offlinePackReady) MasteryEmerald else MasteryAmber
+                                                color = if (pairSupportsOffline && pairOfflinePackReady) MasteryEmerald else MasteryAmber
                                             )
                                         }
                                     }
@@ -944,11 +1072,11 @@ fun BanglaPdfConverterSheet(
                             Text(
                                 text = when {
                                     importingNewPdf -> "PDF লোড হচ্ছে..."
-                                    selectedBook == null -> "ফোন থেকে ইংরেজি PDF বাছাই করুন"
+                                    selectedBook == null -> "ফোন থেকে PDF বাছাই করুন"
                                     cachedInRangeCount in 1 until selectedPageCount ->
-                                        "রিজিউম করে বাংলা PDF বানান ($selectedPageCount পাতা)"
+                                        "রিজিউম করে $targetPdfBadge বানান ($selectedPageCount পাতা)"
                                     else ->
-                                        "বাংলা PDF তৈরি শুরু করুন ($selectedPageCount পাতা)"
+                                        "$targetPdfBadge তৈরি শুরু করুন ($selectedPageCount পাতা)"
                                 },
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                 maxLines = 1,
@@ -966,6 +1094,37 @@ fun BanglaPdfConverterSheet(
             store = byokStore,
             onDismiss = { showByokQuickDialog = false },
             onNotice = onNotice
+        )
+    }
+
+    if (languagePickerMode != null) {
+        val isPickingSource = languagePickerMode == "source"
+        ConverterLanguagePickerDialog(
+            title = if (isPickingSource) "মূল ভাষা বাছাই (Source)" else "টার্গেট ভাষা বাছাই (২৪টি ভাষা)",
+            selectedCode = if (isPickingSource) selectedSourceLang else selectedTargetLang,
+            allowAutoDetect = isPickingSource,
+            onSelect = { pickedCode ->
+                if (isPickingSource) {
+                    if (pickedCode != LanguageRegistry.AUTO &&
+                        LanguageRegistry.isSameLanguage(pickedCode, selectedTargetLang)
+                    ) {
+                        selectedTargetLang = if (selectedSourceLang == LanguageRegistry.AUTO) {
+                            if (LanguageRegistry.isSameLanguage(pickedCode, "bn")) "en" else "bn"
+                        } else {
+                            selectedSourceLang
+                        }
+                    }
+                    selectedSourceLang = pickedCode
+                } else {
+                    if (selectedSourceLang != LanguageRegistry.AUTO &&
+                        LanguageRegistry.isSameLanguage(selectedSourceLang, pickedCode)
+                    ) {
+                        selectedSourceLang = selectedTargetLang
+                    }
+                    selectedTargetLang = pickedCode
+                }
+            },
+            onDismiss = { languagePickerMode = null }
         )
     }
 }
@@ -1056,13 +1215,15 @@ private fun ConversionStatusCard(
                         )
                     }
                     Column {
+                        val statePdfLabel = BanglaPdfConversionEngine.targetLanguagePdfBadge(state.targetLanguage)
+                        val statePairLabel = "${LanguageRegistry.compactCode(state.sourceLanguage)} → ${LanguageRegistry.compactCode(state.targetLanguage)}"
                         Text(
                             text = when (state.phase) {
                                 BanglaConversionPhase.PREPARING_MODEL -> "ইঞ্জিন প্রস্তুত হচ্ছে..."
                                 BanglaConversionPhase.TRANSLATING -> "অনুবাদ চলছে • পাতা ${state.completedPages}/${state.totalPagesInJob}"
-                                BanglaConversionPhase.BUILDING_PDF -> "বাংলা PDF তৈরি হচ্ছে..."
+                                BanglaConversionPhase.BUILDING_PDF -> "$statePdfLabel তৈরি হচ্ছে..."
                                 BanglaConversionPhase.PAUSED -> "বিরতিতে আছে (${state.completedPages}/${state.totalPagesInJob})"
-                                BanglaConversionPhase.COMPLETED -> "নতুন বাংলা PDF প্রস্তুত!"
+                                BanglaConversionPhase.COMPLETED -> "নতুন $statePdfLabel প্রস্তুত!"
                                 BanglaConversionPhase.FAILED -> "কনভার্ট থেমে গেছে"
                                 BanglaConversionPhase.IDLE -> ""
                             },
@@ -1073,7 +1234,7 @@ private fun ConversionStatusCard(
                         )
                         if (state.bookTitle.isNotBlank()) {
                             Text(
-                                text = state.bookTitle,
+                                text = "${state.bookTitle}  •  $statePairLabel",
                                 style = BanglaCaptionStyle,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -1242,7 +1403,7 @@ private fun ConversionStatusCard(
                 if (state.phase == BanglaConversionPhase.COMPLETED) {
                     val sizeKb = (state.outputFileSizeBytes / 1024L).coerceAtLeast(1L)
                     val sizeLabel = if (sizeKb >= 1024L) {
-                        String.format("%.1f MB", sizeKb / 1024f)
+                        String.format(Locale.US, "%.1f MB", sizeKb / 1024f)
                     } else {
                         "$sizeKb KB"
                     }
@@ -1303,7 +1464,7 @@ private fun ConversionStatusCard(
                                     Spacer(Modifier.width(4.dp))
                                     Text("Gemini AI", maxLines = 1, softWrap = false)
                                 }
-                            } else {
+                            } else if (BanglaPdfConversionEngine.isOfflineSupportedForPair(state.sourceLanguage, state.targetLanguage)) {
                                 FilledTonalButton(
                                     onClick = onResumeOffline,
                                     shape = RoundedCornerShape(12.dp),
@@ -1332,6 +1493,7 @@ private fun ConversionStatusCard(
                     }
                 }
                 BanglaConversionPhase.COMPLETED -> {
+                    val completedPdfLabel = BanglaPdfConversionEngine.targetLanguagePdfBadge(state.targetLanguage)
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = onOpenInReader,
@@ -1342,7 +1504,7 @@ private fun ConversionStatusCard(
                         ) {
                             Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("BoiPoka-তে বাংলা PDF পড়ুন", maxLines = 1, softWrap = false)
+                            Text("BoiPoka-তে $completedPdfLabel পড়ুন", maxLines = 1, softWrap = false)
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1484,9 +1646,9 @@ internal fun formatDurationMinSec(totalSec: Long): String {
     return if (mins >= 60L) {
         val hrs = mins / 60L
         val remMin = mins % 60L
-        String.format("%d:%02d:%02d", hrs, remMin, secs)
+        String.format(Locale.US, "%d:%02d:%02d", hrs, remMin, secs)
     } else {
-        String.format("%d:%02d", mins, secs)
+        String.format(Locale.US, "%d:%02d", mins, secs)
     }
 }
 
@@ -1554,11 +1716,12 @@ fun ActiveBanglaConversionBanner(
                             modifier = Modifier.size(18.dp)
                         )
                     }
+                    val bannerPdfLabel = BanglaPdfConversionEngine.targetLanguagePdfBadge(state.targetLanguage)
                     Text(
                         text = when (state.phase) {
-                            BanglaConversionPhase.COMPLETED -> "${state.bookTitle.take(20)} • বাংলা PDF রেডি!"
-                            BanglaConversionPhase.BUILDING_PDF -> "${state.bookTitle.take(20)} • PDF তৈরি হচ্ছে"
-                            else -> "${state.bookTitle.take(20)} • পাতা ${state.completedPages}/${state.totalPagesInJob}"
+                            BanglaConversionPhase.COMPLETED -> "${state.bookTitle.take(18)} • $bannerPdfLabel রেডি!"
+                            BanglaConversionPhase.BUILDING_PDF -> "${state.bookTitle.take(18)} • $bannerPdfLabel তৈরি হচ্ছে"
+                            else -> "${state.bookTitle.take(18)} • পাতা ${state.completedPages}/${state.totalPagesInJob}"
                         },
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                         maxLines = 1,
@@ -1585,13 +1748,15 @@ fun ActiveBanglaConversionBanner(
                     if (state.isActive && onPause != null) {
                         IconButton(
                             onClick = onPause,
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(36.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Pause,
                                 contentDescription = "Pause conversion",
                                 tint = accent,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }

@@ -4,7 +4,10 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
 import com.example.data.ai.BoiPokaAiRepository
+import com.example.data.language.LanguageRegistry
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -16,10 +19,51 @@ data class AudiobookExportResult(
 )
 
 /**
- * Exports a page's Bangla Read-Along AI narration into a single studio-mastered offline WAV file
+ * Exports a page's Read-Along AI narration into a single studio-mastered offline WAV file
  * (24 kHz 16-bit mono PCM) that users can keep, replay offline, or share via Android Share Sheet.
  */
 object AudiobookWavExporter {
+
+    internal fun extractWavPcmPayload(bytes: ByteArray): ByteArray {
+        val isRiffWav = bytes.size >= 12 &&
+            bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() &&
+            bytes[9] == 'A'.code.toByte() &&
+            bytes[10] == 'V'.code.toByte() &&
+            bytes[11] == 'E'.code.toByte()
+        if (!isRiffWav) return bytes
+
+        var offset = 12
+        while (offset + 8 <= bytes.size) {
+            val isData = bytes[offset] == 'd'.code.toByte() &&
+                bytes[offset + 1] == 'a'.code.toByte() &&
+                bytes[offset + 2] == 't'.code.toByte() &&
+                bytes[offset + 3] == 'a'.code.toByte()
+            val chunkSize = ((bytes[offset + 4].toInt() and 0xFF)) or
+                ((bytes[offset + 5].toInt() and 0xFF) shl 8) or
+                ((bytes[offset + 6].toInt() and 0xFF) shl 16) or
+                ((bytes[offset + 7].toInt() and 0xFF) shl 24)
+            val dataStart = offset + 8
+            if (isData) {
+                val safeLen = if (chunkSize > 0 && dataStart + chunkSize <= bytes.size) {
+                    chunkSize
+                } else {
+                    (bytes.size - dataStart).coerceAtLeast(0)
+                }
+                return bytes.copyOfRange(dataStart, dataStart + safeLen)
+            }
+            if (chunkSize < 0) break
+            // RIFF subchunks are word-aligned (padded to even byte boundary)
+            val paddedSize = chunkSize + (chunkSize and 1)
+            val nextOffset = dataStart.toLong() + paddedSize.toLong()
+            if (nextOffset <= offset || nextOffset > bytes.size) break
+            offset = nextOffset.toInt()
+        }
+        return if (bytes.size > 44) bytes.copyOfRange(44, bytes.size) else ByteArray(0)
+    }
 
     suspend fun exportPageToWav(
         context: Context,
@@ -40,10 +84,11 @@ object AudiobookWavExporter {
         }
 
         val combinedPcm = ByteArrayOutputStream()
-        var sampleRate = 24000
+        var targetSampleRate: Int? = null
         var synthesized = 0
 
         for ((idx, sentence) in cleanSentences.withIndex()) {
+            currentCoroutineContext().ensureActive()
             onProgress(idx, cleanSentences.size)
             val res = aiRepository.synthesizeHumanSpeech(
                 text = sentence,
@@ -55,21 +100,14 @@ object AudiobookWavExporter {
             )
             val audio = res.getOrNull()
             if (audio != null && audio.bytes.size >= 4) {
-                val isRiffWav = audio.bytes.size > 44 &&
-                    audio.bytes[0] == 'R'.code.toByte() &&
-                    audio.bytes[1] == 'I'.code.toByte() &&
-                    audio.bytes[2] == 'F'.code.toByte() &&
-                    audio.bytes[3] == 'F'.code.toByte()
-                val rawPcm = if (isRiffWav) {
-                    audio.bytes.copyOfRange(44, audio.bytes.size)
-                } else {
-                    audio.bytes
-                }
+                val rawPcm = extractWavPcmPayload(audio.bytes)
                 if (rawPcm.size >= 4) {
-                    sampleRate = BanglaTtsManager.parseSampleRateFromMime(audio.mimeType)
+                    val rate = targetSampleRate ?: BanglaTtsManager.parseSampleRateFromMime(audio.mimeType).also {
+                        targetSampleRate = it
+                    }
                     val mastered = BanglaTtsManager.masterAudiobookPcm(
                         pcmData = rawPcm,
-                        sampleRate = sampleRate,
+                        sampleRate = rate,
                         tailPauseMs = 160
                     )
                     combinedPcm.write(mastered)
@@ -80,11 +118,12 @@ object AudiobookWavExporter {
         onProgress(cleanSentences.size, cleanSentences.size)
 
         val pcmAll = combinedPcm.toByteArray()
+        val finalSampleRate = targetSampleRate ?: 24000
         if (pcmAll.isEmpty() || synthesized == 0) {
             return@withContext Result.failure(IllegalStateException("AI অডিও তৈরি করা যায়নি। ইন্টারনেট সংযোগ পরীক্ষা করুন।"))
         }
 
-        val wavBytes = BanglaTtsManager.wrapPcmAsWav(pcmAll, sampleRate = sampleRate)
+        val wavBytes = BanglaTtsManager.wrapPcmAsWav(pcmAll, sampleRate = finalSampleRate)
         val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
         val safeName = bookTitle
             .replace(Regex("[^a-zA-Z0-9\\u0980-\\u09FF_\\- ]"), "")
@@ -95,7 +134,7 @@ object AudiobookWavExporter {
         val outFile = File(exportDir, "${safeName}_p${pageNumberOneBased}.wav")
         outFile.writeBytes(wavBytes)
 
-        val durationSec = (pcmAll.size / (sampleRate * 2)).coerceAtLeast(1)
+        val durationSec = (pcmAll.size / (finalSampleRate * 2)).coerceAtLeast(1)
         Result.success(
             AudiobookExportResult(
                 file = outFile,
@@ -105,13 +144,20 @@ object AudiobookWavExporter {
         )
     }
 
-    fun launchShareIntent(context: Context, file: File, bookTitle: String, pageNumberOneBased: Int) {
+    fun launchShareIntent(
+        context: Context,
+        file: File,
+        bookTitle: String,
+        pageNumberOneBased: Int,
+        languageTag: String = "bn"
+    ) {
         runCatching {
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val langName = LanguageRegistry.displayName(languageTag, includeNative = false)
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "audio/wav"
                 putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "$bookTitle - Page $pageNumberOneBased Bangla Audiobook")
+                putExtra(Intent.EXTRA_SUBJECT, "$bookTitle - Page $pageNumberOneBased $langName Audiobook")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             val chooser = Intent.createChooser(shareIntent, "Save or Share Offline Audiobook").apply {

@@ -1215,7 +1215,602 @@ class BoiPokaV13RegressionTest {
         composeTestRule.onNodeWithTag("byok_api_key_input").assertExists()
         composeTestRule.onNodeWithTag("byok_test_key_button").assertExists()
     }
+
+    @Test
+    fun v14_pdfConverter_supportsAll24LanguagesWithEnglishToBanglaDefault() {
+        runBlocking {
+        // 1. Registry exposes all 24 languages with RTL flags for Arabic & Persian
+        assertEquals(24, com.example.data.language.LanguageRegistry.languages.size)
+        assertTrue(com.example.data.language.LanguageRegistry.isRtl("ar"))
+        assertTrue(com.example.data.language.LanguageRegistry.isRtl("fa"))
+        assertFalse(com.example.data.language.LanguageRegistry.isRtl("bn"))
+
+        // 2. Default config & state strictly default to English -> Bangla
+        val dummyBook = BookEntity(
+            id = "book_24lang_test",
+            title = "Atomic Habits",
+            author = "James Clear",
+            localFilePath = "/tmp/atomic.pdf",
+            totalPages = 120
+        )
+        val defaultCfg = com.example.data.pdf.BanglaPdfConversionConfig(book = dummyBook)
+        assertEquals("en", defaultCfg.sourceLanguage)
+        assertEquals("bn", defaultCfg.targetLanguage)
+        val defaultState = com.example.data.pdf.BanglaPdfConversionState()
+        assertEquals("en", defaultState.sourceLanguage)
+        assertEquals("bn", defaultState.targetLanguage)
+
+        // 3. Book-Grade prompts & tone directives adapt cleanly across all 24 languages
+        val aiRepo = BoiPokaAiRepository()
+        assertTrue(aiRepo.buildBookGradeSystemPrompt("en", "bn").contains("প্রমিত চলিত বাংলা"))
+        assertTrue(aiRepo.buildBookGradeSystemPrompt("en", "ar").contains("Arabic"))
+        assertTrue(aiRepo.buildBookGradeSystemPrompt("bn", "ja").contains("Japanese"))
+        assertTrue(aiRepo.buildBookPdfToneDirective("literary", "bn").contains("সাহিত্যিক"))
+        assertTrue(aiRepo.buildBookPdfToneDirective("academic", "es").contains("Spanish"))
+
+        // 4. Offline pair capability & converted library title formatting
+        assertTrue(com.example.data.pdf.BanglaPdfConversionEngine.isOfflineSupportedForPair("en", "bn"))
+        assertTrue(com.example.data.pdf.BanglaPdfConversionEngine.isOfflineSupportedForPair("bn", "en"))
+        assertTrue(com.example.data.pdf.BanglaPdfConversionEngine.isOfflineSupportedForPair("en", "ar"))
+        assertFalse(com.example.data.pdf.BanglaPdfConversionEngine.isOfflineSupportedForPair("en", "qu"))
+        assertFalse(com.example.data.pdf.BanglaPdfConversionEngine.isOfflineSupportedForPair("en", "zgh"))
+
+        assertEquals(
+            "Atomic Habits (বাংলা)",
+            com.example.data.pdf.BanglaPdfConversionEngine.buildConvertedLibraryTitle(
+                "Atomic Habits", "en", "bn", com.example.data.pdf.BanglaPdfLayoutMode.CLEAN_BANGLA
+            )
+        )
+        assertEquals(
+            "Atomic Habits (Arabic)",
+            com.example.data.pdf.BanglaPdfConversionEngine.buildConvertedLibraryTitle(
+                "Atomic Habits", "en", "ar", com.example.data.pdf.BanglaPdfLayoutMode.CLEAN_BANGLA
+            )
+        )
+        assertEquals(
+            "Atomic Habits (EN+JA)",
+            com.example.data.pdf.BanglaPdfConversionEngine.buildConvertedLibraryTitle(
+                "Atomic Habits", "en", "ja", com.example.data.pdf.BanglaPdfLayoutMode.BILINGUAL
+            )
+        )
+
+        // 5. Generator produces valid PDF file tagged with target language for RTL Arabic & Japanese
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val arabicResult = com.example.data.pdf.BanglaPdfGenerator.generateBanglaBookPdf(
+            context = context,
+            bookTitle = "Atomic Habits",
+            author = "James Clear",
+            pages = listOf(
+                com.example.data.pdf.ConvertedPageContent(
+                    sourcePageNumberOneBased = 1,
+                    sourceText = "Small habits make a big difference.",
+                    banglaText = "العادات الصغيرة تصنع فرقاً كبيراً.",
+                    engineBadge = "Book-Grade AI"
+                )
+            ),
+            layoutMode = com.example.data.pdf.BanglaPdfLayoutMode.BILINGUAL,
+            startPageOneBased = 1,
+            endPageOneBased = 1,
+            engineSummaryLabel = "Book-Grade AI",
+            sourceLanguage = "en",
+            targetLanguage = "ar"
+        )
+        assertTrue(arabicResult.outputFile.exists())
+        assertTrue(arabicResult.outputFile.name.contains("_ar_bilingual_"))
+        arabicResult.outputFile.delete()
+
+        // 6. ConverterLanguagePairCard shows EN -> BN by default, supports Swap & 24-language quick select
+        var swapped = false
+        var quickSelected = ""
+        composeTestRule.setContent {
+            BoiPokaTheme(themeMode = "amoled", accentColorPreset = "emerald") {
+                com.example.ui.components.ConverterLanguagePairCard(
+                    sourceLanguage = "en",
+                    targetLanguage = "bn",
+                    onOpenSourcePicker = {},
+                    onOpenTargetPicker = {},
+                    onSwapLanguages = { swapped = true },
+                    onQuickSelectTarget = { quickSelected = it }
+                )
+            }
+        }
+        composeTestRule.onNodeWithTag("converter_language_pair_card").assertIsDisplayed()
+        composeTestRule.onNodeWithText("EN → BN").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("converter_swap_languages_button").performClick()
+        assertTrue(swapped)
+        composeTestRule.onNodeWithTag("converter_quick_target_ar").performClick()
+        assertEquals("ar", quickSelected)
+        composeTestRule.onNodeWithTag("converter_all_24_languages_button").assertExists()
+        }
+    }
+
+    @Test
+    fun v14_bugFixes_byokThinkingFilterOpenRouterNullAutoEnOfflineAndToneCachePriority() {
+        // 1. Gemini 2.5 response parser skips thought:true parts & handles malformed HTML safely
+        val geminiThinkingJson = """
+            {
+              "candidates": [{
+                "content": {
+                  "parts": [
+                    {"text": "Internal chain of thought reasoning...", "thought": true},
+                    {"text": "ছোট অভ্যাস বড় পরিবর্তন আনে।"}
+                  ]
+                }
+              }]
+            }
+        """.trimIndent()
+        assertEquals(
+            "ছোট অভ্যাস বড় পরিবর্তন আনে।",
+            com.example.data.ai.ByokRestClient.parseGeminiGenerateContentResponse(geminiThinkingJson)
+        )
+        assertEquals(
+            "",
+            com.example.data.ai.ByokRestClient.parseGeminiGenerateContentResponse("<html>502 Bad Gateway</html>")
+        )
+
+        // 2. OpenRouter response parser handles JSON null content cleanly without returning literal "null"
+        val openRouterNullJson = """{"choices":[{"message":{"role":"assistant","content":null}}]}"""
+        assertEquals(
+            "",
+            com.example.data.ai.ByokRestClient.parseOpenRouterChatResponse(openRouterNullJson)
+        )
+        val openRouterArrayJson = """{"choices":[{"message":{"role":"assistant","content":[{"type":"text","text":"Hello "},{"type":"text","text":"World"}]}}]}"""
+        assertEquals(
+            "Hello World",
+            com.example.data.ai.ByokRestClient.parseOpenRouterChatResponse(openRouterArrayJson)
+        )
+        assertEquals(
+            "",
+            com.example.data.ai.ByokRestClient.parseOpenRouterChatResponse("not-valid-json")
+        )
+
+        // 3. Auto -> English and same-language pairs are rejected from offline ML Kit to avoid no-op untranslated output
+        assertFalse(com.example.data.pdf.BanglaPdfConversionEngine.isOfflineSupportedForPair("auto", "en"))
+        assertFalse(com.example.data.pdf.BanglaPdfConversionEngine.isOfflineSupportedForPair("en", "en"))
+        assertTrue(com.example.data.pdf.BanglaPdfConversionEngine.isOfflineSupportedForPair("auto", "bn"))
+        assertEquals("bn", com.example.data.pdf.BanglaPdfConversionEngine.effectiveMlKitSource("auto", "en"))
+        assertEquals("en", com.example.data.pdf.BanglaPdfConversionEngine.effectiveMlKitSource("auto", "bn"))
+
+        // 4. selectBestCachedPages guarantees Book-Grade AI & matching tone beat Offline cache in associateBy
+        val offlineEntry = PageAiCacheEntity(
+            id = "offline_p0",
+            bookId = "b1",
+            pageNumber = 0,
+            sourceLanguage = "en",
+            targetLanguage = "bn",
+            tone = "literary",
+            banglaTranslation = "অফলাইন অনুবাদ",
+            literaryNotes = "Converted via ML Kit Offline",
+            updatedAtMillis = 2_000L
+        )
+        val bookGradeLiterary = PageAiCacheEntity(
+            id = "ai_lit_p0",
+            bookId = "b1",
+            pageNumber = 0,
+            sourceLanguage = "en",
+            targetLanguage = "bn",
+            tone = "literary",
+            banglaTranslation = "সাহিত্যিক অনুবাদ",
+            literaryNotes = "Converted via Gemini 4 Book-Grade AI",
+            updatedAtMillis = 1_000L
+        )
+        val bookGradeAcademic = PageAiCacheEntity(
+            id = "ai_acad_p0",
+            bookId = "b1",
+            pageNumber = 0,
+            sourceLanguage = "en",
+            targetLanguage = "bn",
+            tone = "academic",
+            banglaTranslation = "একাডেমিক অনুবাদ",
+            literaryNotes = "Converted via Gemini 4 Book-Grade AI",
+            updatedAtMillis = 1_500L
+        )
+
+        val hybridSelected = com.example.data.pdf.BanglaPdfConversionEngine.selectBestCachedPages(
+            caches = listOf(bookGradeLiterary, offlineEntry, bookGradeAcademic),
+            targetCanon = "bn",
+            desiredTone = "literary",
+            requireBookGradeAndTone = false
+        )
+        assertEquals("সাহিত্যিক অনুবাদ", hybridSelected[0]?.banglaTranslation)
+
+        val strictAcademic = com.example.data.pdf.BanglaPdfConversionEngine.selectBestCachedPages(
+            caches = listOf(bookGradeLiterary, offlineEntry),
+            targetCanon = "bn",
+            desiredTone = "academic",
+            requireBookGradeAndTone = true
+        )
+        assertTrue(strictAcademic.isEmpty())
+
+        // 5. Corrupt encrypted BYOK ciphertext in SharedPreferences self-heals cleanly to BUILT_IN
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val rawPrefs = ctx.getSharedPreferences("boipoka_byok_vault_v1", Context.MODE_PRIVATE)
+        rawPrefs.edit()
+            .putString("provider_mode", com.example.data.ai.AiProviderMode.GOOGLE_GEMINI.id)
+            .putString("gemini_key_enc", "corrupt_iv:corrupt_ciphertext")
+            .putString("gemini_key_masked", "AIza••••••1234")
+            .commit()
+        val store = com.example.data.ai.ByokProviderStore(ctx)
+        assertEquals(com.example.data.ai.AiProviderMode.BUILT_IN, store.currentConfig().mode)
+        assertFalse(store.currentConfig().hasGeminiKey)
+        assertFalse(store.currentConfig().isCustomProviderActive)
+    }
+
+    @Test
+    fun v14_bugFixesPass2_wordEditBackupWavEpubAndImporterSafety() {
+        runBlocking {
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            val db = androidx.room.Room.inMemoryDatabaseBuilder(ctx, com.example.data.local.BoiPokaDatabase::class.java)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                // 1. WordDao.getWordById + LocalBackupManager preserve newer local reviews, clamp currentPage, and keep non-blank titles
+                val localBook = BookEntity(
+                    id = "bk_backup_1",
+                    title = "Pather Panchali",
+                    author = "Bibhutibhushan",
+                    totalPages = 50,
+                    currentPage = 10,
+                    updatedAtMillis = 1_000L
+                )
+                db.bookDao().upsertBook(localBook)
+                val localWord = WordEntryEntity(
+                    id = "w_srs_1",
+                    bookId = "bk_backup_1",
+                    bookTitle = "Pather Panchali",
+                    word = "ephemeral",
+                    banglaMeaning = "ক্ষণস্থায়ী",
+                    highlightColor = "emerald",
+                    personalNote = "Exam favorite",
+                    startWordIndex = 12,
+                    endWordIndex = 14,
+                    masteryLevel = 4,
+                    reviewCount = 9,
+                    easeFactor = 2.8,
+                    starred = true,
+                    updatedAtMillis = 5_000L
+                )
+                db.wordDao().upsertWord(localWord)
+                assertEquals("Exam favorite", db.wordDao().getWordById("w_srs_1")?.personalNote)
+
+                val backupJson = """
+                    {
+                      "app": "BoiPokaStudio",
+                      "version": 14,
+                      "books": [
+                        {"id": "bk_backup_1", "title": "", "author": "null", "totalPages": 50, "currentPage": 999, "updatedAtMillis": 2000},
+                        {"id": "bk_backup_2", "title": "New Book", "totalPages": 10, "currentPage": 99, "updatedAtMillis": 2000}
+                      ],
+                      "words": [
+                        {"id": "w_srs_1", "word": "ephemeral", "banglaMeaning": "পুরনো মানে", "masteryLevel": 0, "reviewCount": 0, "updatedAtMillis": 1000}
+                      ],
+                      "readingSessions": [
+                        {"dateKey": "2026-12-13", "epochDay": 20800, "readingSeconds": -50, "pagesRead": -3, "updatedAtMillis": 2000}
+                      ]
+                    }
+                """.trimIndent()
+                val restoreRes = com.example.data.local.LocalBackupManager.restoreBackupFromJson(
+                    jsonText = backupJson,
+                    bookDao = db.bookDao(),
+                    wordDao = db.wordDao(),
+                    glossaryDao = db.glossaryDao(),
+                    readingSessionDao = db.readingSessionDao(),
+                    bookChatDao = db.bookChatDao()
+                )
+                assertTrue(restoreRes.isSuccess)
+                val restoredBk1 = db.bookDao().getBookById("bk_backup_1")!!
+                assertEquals("Pather Panchali", restoredBk1.title)
+                assertEquals("Bibhutibhushan", restoredBk1.author)
+                assertEquals(49, restoredBk1.currentPage)
+                val restoredBk2 = db.bookDao().getBookById("bk_backup_2")!!
+                assertEquals(9, restoredBk2.currentPage)
+                // Older backup word MUST NOT wipe newer local SRS review progress & highlight
+                val keptWord = db.wordDao().getWordById("w_srs_1")!!
+                assertEquals(4, keptWord.masteryLevel)
+                assertEquals("ক্ষণস্থায়ী", keptWord.banglaMeaning)
+                assertEquals("Exam favorite", keptWord.personalNote)
+                val session = db.readingSessionDao().getByDateKey("2026-12-13")!!
+                assertEquals(0, session.readingSeconds)
+                assertEquals(0, session.pagesRead)
+
+                // 2. AudiobookWavExporter.extractWavPcmPayload skips JUNK/LIST metadata chunks before "data"
+                val pcmPayload = byteArrayOf(0x11, 0x22, 0x33, 0x44, 0x55, 0x66)
+                val wavOut = java.io.ByteArrayOutputStream()
+                fun writeAscii(s: String) = wavOut.write(s.toByteArray(Charsets.US_ASCII))
+                fun writeIntLE(v: Int) {
+                    wavOut.write(v and 0xFF); wavOut.write((v shr 8) and 0xFF)
+                    wavOut.write((v shr 16) and 0xFF); wavOut.write((v shr 24) and 0xFF)
+                }
+                writeAscii("RIFF"); writeIntLE(64); writeAscii("WAVE")
+                writeAscii("fmt "); writeIntLE(16); wavOut.write(ByteArray(16))
+                writeAscii("JUNK"); writeIntLE(6); wavOut.write(ByteArray(6) { 0x7F })
+                writeAscii("data"); writeIntLE(pcmPayload.size); wavOut.write(pcmPayload)
+                val extractedPcm = com.example.data.audio.AudiobookWavExporter.extractWavPcmPayload(wavOut.toByteArray())
+                assertTrue(pcmPayload.contentEquals(extractedPcm))
+
+                // 3. EpubContentBlock.ImageBlock structural equality + URL-encoded chapter filename parsing
+                val imgA = com.example.data.pdf.EpubContentBlock.ImageBlock(byteArrayOf(1, 2, 3), "cover")
+                val imgB = com.example.data.pdf.EpubContentBlock.ImageBlock(byteArrayOf(1, 2, 3), "cover")
+                assertEquals(imgA, imgB)
+                assertEquals(imgA.hashCode(), imgB.hashCode())
+
+                val encodedEpubFile = java.io.File(ctx.cacheDir, "url_encoded_test.epub")
+                java.util.zip.ZipOutputStream(encodedEpubFile.outputStream()).use { z ->
+                    fun putEntry(name: String, body: String) {
+                        z.putNextEntry(java.util.zip.ZipEntry(name))
+                        z.write(body.toByteArray(Charsets.UTF_8))
+                        z.closeEntry()
+                    }
+                    putEntry("META-INF/container.xml", """<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>""")
+                    putEntry(
+                        "OEBPS/content.opf",
+                        """<package><metadata><dc:title>Encoded EPUB</dc:title></metadata><manifest><item id="c1" href="Chapter%201.xhtml"/></manifest><spine><itemref idref="c1"/></spine></package>"""
+                    )
+                    putEntry("OEBPS/Chapter 1.xhtml", """<html><body><h1>First Chapter</h1><p>Hello URL encoded EPUB world.</p></body></html>""")
+                }
+                val epubSess = com.example.data.pdf.EpubBookSession(encodedEpubFile)
+                assertTrue(epubSess.open())
+                assertTrue(epubSess.getPagePlainText(0).contains("Hello URL encoded EPUB world."))
+                encodedEpubFile.delete()
+
+                // 4. ArticleAndTextImporter decodes numeric & typographic HTML entities and blocks IPv6 ULA
+                val html = "<html><head><title>Reader&rsquo;s Digest</title></head><body><article><p>It&#8217;s a &ldquo;great&rdquo; day&#x2026; &amp; bright.</p></article></body></html>"
+                val (_, paragraphs) = com.example.data.pdf.ArticleAndTextImporter.extractReadableArticleFromHtml(html, "https://example.com")
+                assertTrue(paragraphs.any { it.contains("It’s a “great” day… & bright.") })
+                assertFalse(com.example.data.pdf.ArticleAndTextImporter.isPublicInetAddress(java.net.InetAddress.getByName("fd12:3456:789a::1")))
+                assertTrue(com.example.data.pdf.ArticleAndTextImporter.isPublicInetAddress(java.net.InetAddress.getByName("93.184.216.34")))
+            } finally {
+                db.close()
+            }
+        }
+    }
+
+    @Test
+    fun v14_fullBookSummaryEngine_scalingFormulaScriptProfilesAndBudgetAllocation() {
+        // Exact target page formula at Novel Edition (1.0x)
+        assertEquals(16, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(100, com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION))
+        assertEquals(30, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(250, com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION))
+        assertEquals(49, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(500, com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION))
+        assertEquals(68, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(800, com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION))
+
+        // Clamp bounds [5, 85] and Quick / Deep multipliers
+        assertEquals(5, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(10, com.example.data.summary.SummaryDepthPreset.QUICK))
+        assertEquals(85, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(2000, com.example.data.summary.SummaryDepthPreset.DEEP))
+        assertEquals(12, com.example.data.summary.SummaryLanguageConfig.calculateChunkSizePages(150))
+        assertEquals(20, com.example.data.summary.SummaryLanguageConfig.calculateChunkSizePages(151))
+
+        // Script-aware density profiles
+        val latin = com.example.data.summary.SummaryLanguageConfig.scriptProfileFor("en")
+        assertEquals(350, latin.unitsPerPage)
+        assertEquals(com.example.data.summary.SummaryUnitType.WORDS, latin.unitType)
+        assertFalse(latin.isRtl)
+
+        val bengali = com.example.data.summary.SummaryLanguageConfig.scriptProfileFor("bn")
+        assertEquals(300, bengali.unitsPerPage)
+        assertEquals(com.example.data.summary.SummaryUnitType.WORDS, bengali.unitType)
+        assertEquals(1.85f, bengali.recommendedLineHeightMultiplier, 0.01f)
+        assertFalse(bengali.isRtl)
+
+        val arabic = com.example.data.summary.SummaryLanguageConfig.scriptProfileFor("ar")
+        assertEquals(290, arabic.unitsPerPage)
+        assertTrue(arabic.isRtl)
+
+        val korean = com.example.data.summary.SummaryLanguageConfig.scriptProfileFor("ko")
+        assertEquals(260, korean.unitsPerPage)
+        assertEquals(com.example.data.summary.SummaryUnitType.WORDS, korean.unitType)
+
+        val japanese = com.example.data.summary.SummaryLanguageConfig.scriptProfileFor("ja")
+        assertEquals(620, japanese.unitsPerPage)
+        assertEquals(com.example.data.summary.SummaryUnitType.CHARACTERS, japanese.unitType)
+
+        // Importance-weighted allocation stays clamped and rewards high-weight sections
+        val budgets = com.example.data.summary.SummaryLanguageConfig.allocateSectionBudgets(
+            weights = listOf(1, 3, 5, 5),
+            totalTargetUnits = 3000,
+            profile = bengali
+        )
+        assertEquals(4, budgets.size)
+        assertTrue(budgets.all { it in bengali.minSectionUnits..bengali.maxSectionUnits })
+        assertTrue(budgets[2] > budgets[0])
+    }
+
+    @Test
+    fun v14_fullBookSummaryEngine_blueprintNormalizationAntiSpoilerXmlAndStorage() {
+        runBlocking {
+            val rawBlueprint = """
+                ```json
+                {
+                  "sourceLanguage": "en",
+                  "bookDNA": {
+                    "primaryGenre": "literary_drama",
+                    "emotionalPalette": ["resilience", "heartbreak", "betrayal", "warm humor"],
+                    "narrativeVoice": "intimate third-person",
+                    "pacingStyle": "sweeping multi-decade"
+                  },
+                  "majorTwists": [
+                    {
+                      "revealPage": 95,
+                      "cluePages": [14, 62],
+                      "clueToPreserve": "The locked brass box hidden under the floorboards."
+                    },
+                    {
+                      "revealPage": 100,
+                      "cluePages": [88],
+                      "clueToPreserve": "A forged signature on the harbor ledger."
+                    }
+                  ],
+                  "sections": [
+                    { "sectionId": 1, "startPage": 1, "endPage": 25, "importanceWeight": 4, "tone": "tender", "mustKeepMoments": ["First meeting at the station"] },
+                    { "sectionId": 2, "startPage": 30, "endPage": 70, "importanceWeight": 5, "tone": "tense", "mustKeepMoments": ["The argument in the rain"] }
+                  ]
+                }
+                ```
+            """.trimIndent()
+
+            val bp = com.example.data.summary.FullBookSummaryEngine.parseAndNormalizeBlueprint(
+                rawJson = rawBlueprint,
+                bookId = "bk_test_summary",
+                bookTitle = "The Harbor Letters",
+                totalPages = 100,
+                fallbackSourceLang = "en",
+                fallbackChunkSize = 12
+            )
+            assertEquals(com.example.data.summary.BookPrimaryGenre.LITERARY_DRAMA, bp.bookDna.primaryGenre)
+            assertEquals(1, bp.sections.first().startPage)
+            assertEquals(100, bp.sections.last().endPage)
+            // Verify zero gaps & zero overlaps across entire 1..100 span
+            for (i in 1 until bp.sections.size) {
+                assertEquals(bp.sections[i - 1].endPage + 1, bp.sections[i].startPage)
+            }
+
+            // Anti-spoiler guard: section 1 (1..25) gets ONLY clue on page 14, NOT page 88!
+            val sec1Clues = com.example.data.summary.FullBookSummaryEngine.findAntiSpoilerCluesForSection(
+                twists = bp.majorTwists,
+                startPage = 1,
+                endPage = 25
+            )
+            assertEquals(1, sec1Clues.size)
+            assertTrue(sec1Clues.first().clueToPreserve.contains("brass box"))
+
+            // XML parser handles normal tags AND missing closing tags gracefully
+            val parsedClosed = com.example.data.summary.FullBookSummaryEngine.parseSectionXmlOutput(
+                raw = "<title>বর্ষার বিকেল</title><story>নদীর ধারে তখন মেঘ জমেছিল।</story><memory>Mariam met Tariq.</memory>",
+                fallbackTitle = "Fallback"
+            )
+            assertEquals("বর্ষার বিকেল", parsedClosed.title)
+            assertEquals("নদীর ধারে তখন মেঘ জমেছিল।", parsedClosed.story)
+            assertEquals("Mariam met Tariq.", parsedClosed.memory)
+
+            val parsedUnclosed = com.example.data.summary.FullBookSummaryEngine.parseSectionXmlOutput(
+                raw = "<title>অধ্যায় ২\n<story>তখন গভীর রাত নেমেছে।\n<memory>They boarded the train.",
+                fallbackTitle = "Fallback"
+            )
+            assertEquals("অধ্যায় ২", parsedUnclosed.title)
+            assertEquals("তখন গভীর রাত নেমেছে।", parsedUnclosed.story)
+            assertEquals("They boarded the train.", parsedUnclosed.memory)
+
+            // Crash-safe storage round-trip for Pass 1 blueprint & Pass 2 progressive summary
+            val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+            val storage = com.example.data.summary.SummaryStorage(ctx)
+            storage.saveBlueprint(bp)
+            val loadedBp = storage.loadBlueprint("bk_test_summary")
+            assertNotNull(loadedBp)
+            assertEquals(bp.sections.size, loadedBp!!.sections.size)
+            assertEquals(bp.bookDna.primaryGenre, loadedBp.bookDna.primaryGenre)
+
+            val summaryKey = com.example.data.summary.SummaryStorage.buildSummaryKey(
+                "bk_test_summary",
+                "bn",
+                com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION
+            )
+            val saved = com.example.data.summary.SavedFullBookSummary(
+                summaryKey = summaryKey,
+                bookId = "bk_test_summary",
+                bookTitle = "The Harbor Letters",
+                author = "A. Writer",
+                totalPages = 100,
+                requestedTargetLanguage = "bn",
+                resolvedTargetLanguage = "bn",
+                depthPreset = com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION,
+                targetPages = 16,
+                genre = com.example.data.summary.BookPrimaryGenre.LITERARY_DRAMA,
+                emotionalPalette = bp.bookDna.emotionalPalette,
+                totalSections = bp.sections.size,
+                sections = listOf(
+                    com.example.data.summary.SummarySectionOutput(
+                        sectionId = 1,
+                        startPage = 1,
+                        endPage = 25,
+                        title = "বর্ষার বিকেল",
+                        story = "নদীর ধারে তখন মেঘ জমেছিল।",
+                        memory = "Mariam met Tariq."
+                    )
+                ),
+                rollingMemory = "Mariam met Tariq.",
+                completed = false
+            )
+            storage.saveSummary(saved)
+            val loadedSummary = storage.loadSummary("bk_test_summary", "bn", com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION)
+            assertNotNull(loadedSummary)
+            assertEquals(1, loadedSummary!!.sections.size)
+            assertEquals("বর্ষার বিকেল", loadedSummary.sections.first().title)
+
+            // Export HTML preserves RTL for Arabic and LTR for Bengali
+            val bnUiState = com.example.data.summary.FullBookSummaryUiState(
+                bookId = saved.bookId,
+                bookTitle = saved.bookTitle,
+                author = saved.author,
+                totalBookPages = saved.totalPages,
+                requestedTargetLanguage = "bn",
+                resolvedTargetLanguage = "bn",
+                depthPreset = saved.depthPreset,
+                targetPages = saved.targetPages,
+                genre = saved.genre,
+                emotionalPalette = saved.emotionalPalette,
+                totalSections = saved.totalSections,
+                sections = saved.sections
+            )
+            val bnHtml = com.example.data.summary.SummaryExporter.buildPrintableHtml(bnUiState)
+            assertTrue(bnHtml.contains("""dir="ltr""""))
+            val arHtml = com.example.data.summary.SummaryExporter.buildPrintableHtml(
+                bnUiState.copy(requestedTargetLanguage = "ar", resolvedTargetLanguage = "ar")
+            )
+            assertTrue(arHtml.contains("""dir="rtl""""))
+        }
+    }
+
+    @Test
+    fun v14_homeActionDockAndSummaryReader_renderFullBookSummaryEngineProperly() {
+        var summaryClicked = false
+        composeTestRule.setContent {
+            BoiPokaTheme(themeMode = "amoled", accentColorPreset = "emerald") {
+                FeatureActionDock(
+                    importing = false,
+                    voicePersonaName = "সোহিনী",
+                    voiceMode = "human_ai",
+                    wordCount = 7,
+                    dueCount = 7,
+                    onImportClick = {},
+                    onVoiceStudioClick = {},
+                    onFlashcardsClick = {},
+                    onWordbookClick = {},
+                    onFullBookSummaryClick = { summaryClicked = true }
+                )
+            }
+        }
+        composeTestRule.onNodeWithTag("feature_bangla_pdf_converter_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("feature_full_book_summary_button").assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithText("ফুল বুক সামারি ইঞ্জিন").assertIsDisplayed()
+        composeTestRule.onNodeWithText("24 ভাষা").assertIsDisplayed()
+        assertTrue(summaryClicked)
+    }
+
+    @Test
+    fun v14_fullBookSummaryEngine_unknownExceptionTransientFailoverAndSafePayloadLimits() {
+        val repo = BoiPokaAiRepository()
+        // Built-in Firebase AI Logic must keep single-pass Pass 1 compact so 300+ page books use Beat-Sheet synthesis
+        assertTrue(repo.recommendedSinglePassCharLimit() in 40_000..60_000)
+        assertTrue(repo.recommendedSectionRawCharLimit() in 14_000..22_000)
+
+        // Ktor EOF / stream UnknownException must be retryable, while App Check / 403 must NOT be treated as transient
+        val ctor = com.google.firebase.ai.type.UnknownException::class.java
+            .getDeclaredConstructor(String::class.java, Throwable::class.java)
+            .apply { isAccessible = true }
+        val streamGlitch = ctor.newInstance(
+            "Something unexpected happened.",
+            java.io.EOFException("Unexpected end of stream")
+        )
+        assertTrue(repo.isTransientAiFailure(streamGlitch))
+        assertTrue(repo.isRetryableRateLimitOrTransient(streamGlitch))
+
+        val appCheckFailure = ctor.newInstance(
+            "HTTP 403 App Check token invalid",
+            null
+        )
+        assertFalse(repo.isTransientAiFailure(appCheckFailure))
+    }
 }
+
 
 
 

@@ -279,15 +279,20 @@ class BanglaTtsManager(
         }
     }
 
-    private fun requestAudioFocus(): Boolean {
+    private fun requestAudioFocus(continuousAudiobook: Boolean = false): Boolean {
         val am = audioManager ?: return true
+        val focusGain = if (continuousAudiobook) {
+            AudioManager.AUDIOFOCUS_GAIN
+        } else {
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        }
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val attrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
-                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                val req = AudioFocusRequest.Builder(focusGain)
                     .setAudioAttributes(attrs)
                     .setOnAudioFocusChangeListener(audioFocusChangeListener)
                     .build()
@@ -298,7 +303,7 @@ class BanglaTtsManager(
                 am.requestAudioFocus(
                     audioFocusChangeListener,
                     AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                    focusGain
                 ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             }
         } catch (e: Exception) {
@@ -868,7 +873,7 @@ class BanglaTtsManager(
         val effectiveLang = if (canon in setOf("auto", "mixed", "und")) "en" else canon
 
         stopInternal(clearReadAlongSession = false)
-        requestAudioFocus()
+        requestAudioFocus(continuousAudiobook = true)
 
         readAlongSentences.clear()
         readAlongSentences.addAll(cleaned)
@@ -902,7 +907,7 @@ class BanglaTtsManager(
         val effectiveLang = if (canon in setOf("auto", "mixed", "und")) "en" else canon
 
         stopInternal(clearReadAlongSession = false)
-        requestAudioFocus()
+        requestAudioFocus(continuousAudiobook = true)
 
         readAlongSentences.clear()
         readAlongSentences.add(cleanedFirst)
@@ -960,7 +965,7 @@ class BanglaTtsManager(
     fun resumeReadAlong() {
         val cur = _state.value
         if (!cur.readAlongActive || !cur.paused || readAlongSentences.isEmpty()) return
-        requestAudioFocus()
+        requestAudioFocus(continuousAudiobook = true)
         launchReadAlongFrom(readAlongCurrentIndex.coerceIn(0, readAlongSentences.lastIndex))
     }
 

@@ -23,6 +23,7 @@ import com.google.firebase.ai.type.SpeechConfig
 import com.google.firebase.ai.type.SpeechMetadata
 import com.google.firebase.ai.type.TextPart
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.UnknownException
 import com.google.firebase.ai.type.Voice
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
@@ -702,12 +703,16 @@ class BoiPokaAiRepository(
         if (isQuotaError(t)) return true
         if (t is TimeoutCancellationException || t is RequestTimeoutException) return true
         if (t is Exception && isTransientAiFailure(t)) return true
-        val msg = (t.message ?: t.localizedMessage ?: "").lowercase()
+        val msg = listOfNotNull(t.message, t.localizedMessage, t.cause?.message, t.cause?.localizedMessage)
+            .joinToString(" ")
+            .lowercase()
         return msg.contains("timeout") ||
             msg.contains("timed out") ||
             msg.contains("temporarily unavailable") ||
             msg.contains("overloaded") ||
             msg.contains("connection reset") ||
+            msg.contains("unexpected end of stream") ||
+            msg.contains("eof") ||
             msg.contains("try again")
     }
 
@@ -715,13 +720,23 @@ class BoiPokaAiRepository(
         if (e is RequestTimeoutException || e is QuotaExceededException) {
             return true
         }
-        val message = (e.message ?: e.localizedMessage ?: "").lowercase()
-        if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+        val combinedMessage = listOfNotNull(
+            e.message,
+            e.localizedMessage,
+            e.cause?.message,
+            e.cause?.localizedMessage
+        ).joinToString(" ").lowercase()
+        if ("app check" in combinedMessage || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combinedMessage)) {
             return false
         }
+        if (e is UnknownException) {
+            // Firebase AI Logic wraps Ktor stream/EOF/socket/proxy transport glitches in UnknownException.
+            // Treat as transient so the engine can retry unary/fallback models cleanly.
+            return true
+        }
         if (e is ServerException || isQuotaError(e)) {
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combinedMessage) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in combinedMessage }
         }
         return false
     }
@@ -774,6 +789,8 @@ class BoiPokaAiRepository(
         preferLite: Boolean,
         standardModel: GenerativeModel,
         liteModel: GenerativeModel,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
         block: suspend (GenerativeModel) -> T
     ): T {
         val order = if (preferLite) {
@@ -790,9 +807,9 @@ class BoiPokaAiRepository(
         for ((index, pair) in prioritized.withIndex()) {
             val (modelName, model) = pair
             val attemptTimeoutMs = if (index == 0 && prioritized.size > 1) {
-                PRIMARY_TIMEOUT_MS
+                primaryTimeoutMs
             } else {
-                FALLBACK_TIMEOUT_MS
+                fallbackTimeoutMs
             }
             try {
                 val result = withTimeout(attemptTimeoutMs) {
@@ -982,19 +999,47 @@ class BoiPokaAiRepository(
     }
 
     private val bookGradePdfSystemPromptText =
-        "You are a master Bengali literary translator and book editor producing publication-grade Bengali editions of English books. " +
-            "Translate faithfully, completely, and idiomatically into natural, rhythmic standard Bengali (প্রমিত চলিত বাংলা) that reads as if originally written in Bengali. " +
+        "You are a master literary translator and book editor producing publication-grade translated editions of books across 24 world languages. " +
+            "Translate faithfully, completely, and idiomatically into natural, rhythmic standard prose in the requested Target Language so it reads as if originally written by a master author in that language. " +
             "NEVER summarize, abridge, skip sentences, or add commentary. " +
-            "Preserve paragraph breaks, dialogue quotation marks (“...”), chapter headings, lists, and factual accuracy. " +
-            "Maintain consistent character names, honorifics (তুমি/আপনি/তুই), and narrative continuity across pages. " +
-            "Output ONLY the pure translated Bengali text with no markdown symbols (**, ##, ```) and no extra labels."
+            "Preserve paragraph breaks, dialogue quotation marks, chapter headings, lists, and factual accuracy. " +
+            "Maintain consistent character names, appropriate register/honorifics (e.g., তুমি/আপনি/তুই in Bengali, formal/informal pronouns in other languages), and narrative continuity across pages. " +
+            "Output ONLY the pure translated text in the requested Target Language with no markdown symbols (**, ##, ```) and no extra labels."
 
     private val bookGradePdfSystemInstruction = content {
         text(bookGradePdfSystemPromptText)
     }
 
+    internal fun buildBookGradeSystemPrompt(
+        sourceLanguage: String = "en",
+        targetLanguage: String = "bn"
+    ): String {
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        val sourceCanon = LanguageRegistry.canonicalize(sourceLanguage)
+        val targetLabel = LanguageRegistry.displayName(targetCanon, includeNative = true)
+        val sourceLabel = if (sourceCanon == LanguageRegistry.AUTO) {
+            "the book's source language"
+        } else {
+            LanguageRegistry.displayName(sourceCanon, includeNative = true)
+        }
+        if (targetCanon == "bn") {
+            return "You are a master Bengali literary translator and book editor producing publication-grade Bengali editions from $sourceLabel books. " +
+                "Translate faithfully, completely, and idiomatically into natural, rhythmic standard Bengali (প্রমিত চলিত বাংলা) that reads as if originally written in Bengali. " +
+                "NEVER summarize, abridge, skip sentences, or add commentary. " +
+                "Preserve paragraph breaks, dialogue quotation marks (“...”), chapter headings, lists, and factual accuracy. " +
+                "Maintain consistent character names, honorifics (তুমি/আপনি/তুই), and narrative continuity across pages. " +
+                "Output ONLY the pure translated Bengali text with no markdown symbols (**, ##, ```) and no extra labels."
+        }
+        return "You are a master literary translator and book editor producing publication-grade $targetLabel editions from $sourceLabel books. " +
+            "Translate faithfully, completely, and idiomatically into natural, rhythmic standard $targetLabel prose that reads as if originally written in $targetLabel. " +
+            "NEVER summarize, abridge, skip sentences, or add commentary. " +
+            "Preserve paragraph breaks, dialogue quotation marks, chapter headings, lists, and factual accuracy. " +
+            "Maintain consistent character names, culturally appropriate pronouns/honorifics, and narrative continuity across pages. " +
+            "Output ONLY the pure translated $targetLabel text with no markdown symbols (**, ##, ```) and no extra labels."
+    }
+
     /**
-     * Routes Book-Grade Bangla prose requests through the user's selected AI provider:
+     * Routes Book-Grade prose requests through the user's selected AI provider:
      * 1. Optional BYOK Google Gemini API Key (direct HTTPS with x-goog-api-key header)
      * 2. Optional BYOK OpenRouter API Key (direct HTTPS with Bearer token)
      * 3. Built-in Default Firebase AI Logic (`Firebase.ai`)
@@ -1005,7 +1050,8 @@ class BoiPokaAiRepository(
     private suspend fun generateBookGradeProseViaActiveProvider(
         prompt: String,
         preferDeepStandardModel: Boolean,
-        forceBuiltInFallback: Boolean = false
+        forceBuiltInFallback: Boolean = false,
+        systemInstructionOverride: String = bookGradePdfSystemPromptText
     ): String {
         val store = byokStore
         val cfg = store?.currentConfig()
@@ -1018,7 +1064,7 @@ class BoiPokaAiRepository(
                         ByokRestClient.generateWithGoogleGemini(
                             apiKey = key,
                             modelId = cfg.geminiModelId,
-                            systemInstruction = bookGradePdfSystemPromptText,
+                            systemInstruction = systemInstructionOverride,
                             prompt = prompt,
                             temperature = 0.28f,
                             maxOutputTokens = 8192
@@ -1030,7 +1076,7 @@ class BoiPokaAiRepository(
                         ByokRestClient.generateWithOpenRouter(
                             apiKey = key,
                             modelId = cfg.openRouterModelId,
-                            systemInstruction = bookGradePdfSystemPromptText,
+                            systemInstruction = systemInstructionOverride,
                             prompt = prompt,
                             temperature = 0.28f,
                             maxOutputTokens = 4096
@@ -1066,6 +1112,179 @@ class BoiPokaAiRepository(
                 buffer.append(chunk.text.orEmpty())
             }
             buffer.toString()
+        }
+    }
+
+    /**
+     * Returns true when the currently active AI provider supports large 1M+ context windows
+     * (Built-in Gemini or BYOK Google Gemini, or Gemini models on OpenRouter).
+     */
+    fun isActiveProviderLargeContext(): Boolean {
+        val cfg = byokStore?.currentConfig() ?: return true
+        return when {
+            !cfg.isCustomProviderActive -> true
+            cfg.mode == AiProviderMode.GOOGLE_GEMINI -> true
+            cfg.mode == AiProviderMode.OPENROUTER -> cfg.openRouterModelId.contains("gemini", ignoreCase = true)
+            else -> true
+        }
+    }
+
+    /**
+     * Safe maximum character size for a single-call Pass 1 full-book scan.
+     * Built-in Firebase AI Logic uses a mobile streaming proxy where oversized UTF-8 payloads
+     * (e.g. 300+ page Bengali books > 1MB UTF-8) can trigger Ktor stream EOF / UnknownException;
+     * capping Built-in single-call at 55k chars ensures longer books automatically use the fast,
+     * reliable 25-page Beat-Sheet Pass 1 synthesis pipeline.
+     */
+    fun recommendedSinglePassCharLimit(): Int {
+        val cfg = byokStore?.currentConfig()
+        return when {
+            cfg == null || !cfg.isCustomProviderActive -> 55_000
+            cfg.mode == AiProviderMode.GOOGLE_GEMINI -> 180_000
+            cfg.mode == AiProviderMode.OPENROUTER -> if (cfg.openRouterModelId.contains("gemini", ignoreCase = true)) 120_000 else 36_000
+            else -> 55_000
+        }
+    }
+
+    fun recommendedSectionRawCharLimit(): Int {
+        val cfg = byokStore?.currentConfig()
+        return if (cfg != null && cfg.isCustomProviderActive && cfg.mode == AiProviderMode.GOOGLE_GEMINI) {
+            32_000
+        } else {
+            18_000
+        }
+    }
+
+    /**
+     * General-purpose long-form AI call for the 2-Pass Full Book Summary Engine.
+     * Routes cleanly through the user's active BYOK provider (Google Gemini / OpenRouter)
+     * or Built-in Firebase AI Logic with automatic fallback.
+     */
+    suspend fun generateFullBookSummaryCall(
+        systemInstruction: String,
+        prompt: String,
+        preferDeepStandardModel: Boolean = true,
+        temperature: Float = 0.45f,
+        maxOutputTokens: Int = 8192
+    ): String {
+        val startMs = System.currentTimeMillis()
+        val store = byokStore
+        val cfg = store?.currentConfig()
+        val output: String = if (store != null && cfg != null && cfg.isCustomProviderActive) {
+            try {
+                when (cfg.mode) {
+                    AiProviderMode.GOOGLE_GEMINI -> {
+                        val key = store.getDecryptedGeminiKey()
+                        if (key.isBlank()) throw IllegalStateException("Google Gemini BYOK key missing.")
+                        ByokRestClient.generateWithGoogleGemini(
+                            apiKey = key,
+                            modelId = cfg.geminiModelId,
+                            systemInstruction = systemInstruction,
+                            prompt = prompt,
+                            temperature = temperature,
+                            maxOutputTokens = maxOutputTokens
+                        )
+                    }
+                    AiProviderMode.OPENROUTER -> {
+                        val key = store.getDecryptedOpenRouterKey()
+                        if (key.isBlank()) throw IllegalStateException("OpenRouter BYOK key missing.")
+                        ByokRestClient.generateWithOpenRouter(
+                            apiKey = key,
+                            modelId = cfg.openRouterModelId,
+                            systemInstruction = systemInstruction,
+                            prompt = prompt,
+                            temperature = temperature,
+                            maxOutputTokens = maxOutputTokens.coerceAtMost(4096)
+                        )
+                    }
+                    AiProviderMode.BUILT_IN -> error("Unreachable")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ByokApiException) {
+                val isPermanentByokError = e.httpStatusCode in listOf(401, 402, 403, 404)
+                if (isPermanentByokError && cfg.autoFallbackToBuiltIn) {
+                    Log.w(TAG, "Summary BYOK ${cfg.mode.id} HTTP ${e.httpStatusCode}; falling back to Built-in AI")
+                    runBuiltInSummaryModelCall(systemInstruction, prompt, preferDeepStandardModel, temperature, maxOutputTokens)
+                } else {
+                    throw e
+                }
+            } catch (e: Exception) {
+                if (!isRetryableRateLimitOrTransient(e) && cfg.autoFallbackToBuiltIn) {
+                    Log.w(TAG, "Summary BYOK ${cfg.mode.id} non-retryable error; falling back to Built-in AI", e)
+                    runBuiltInSummaryModelCall(systemInstruction, prompt, preferDeepStandardModel, temperature, maxOutputTokens)
+                } else {
+                    throw e
+                }
+            }
+        } else {
+            runBuiltInSummaryModelCall(systemInstruction, prompt, preferDeepStandardModel, temperature, maxOutputTokens)
+        }
+
+        val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+        _perfMetrics.update {
+            it.copy(
+                totalAiCalls = it.totalAiCalls + 1,
+                lastTranslationMs = elapsed
+            )
+        }
+        return output
+    }
+
+    private suspend fun runBuiltInSummaryModelCall(
+        systemInstruction: String,
+        prompt: String,
+        preferDeepStandardModel: Boolean,
+        temperature: Float,
+        maxOutputTokens: Int
+    ): String {
+        val safeMaxTokens = maxOutputTokens.coerceIn(512, 8192)
+        val sysContent = systemInstruction.trim().takeIf { it.isNotBlank() }?.let { sys ->
+            content { text(sys) }
+        }
+        val stdModel = Firebase.ai.generativeModel(
+            modelName = MODEL_STANDARD,
+            generationConfig = generationConfig {
+                this.temperature = temperature
+                this.maxOutputTokens = safeMaxTokens
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+            systemInstruction = sysContent
+        )
+        val liteModel = Firebase.ai.generativeModel(
+            modelName = MODEL_LITE,
+            generationConfig = generationConfig {
+                this.temperature = temperature
+                this.maxOutputTokens = safeMaxTokens
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+            systemInstruction = sysContent
+        )
+        return executeWithModelFallback(
+            preferLite = !preferDeepStandardModel,
+            standardModel = stdModel,
+            liteModel = liteModel,
+            primaryTimeoutMs = 45_000L,
+            fallbackTimeoutMs = 55_000L
+        ) { model ->
+            try {
+                val buffer = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                val streamed = buffer.toString()
+                if (streamed.isNotBlank()) return@executeWithModelFallback streamed
+                // Fallback to unary call if stream yielded no text chunks
+                model.generateContent(prompt).text.orEmpty()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: UnknownException) {
+                // Known Firebase AI Logic Ktor SSE chunking/EOF glitch on long responses:
+                // cleanly retry once using unary generateContent() on the same model before failing over.
+                Log.w(TAG, "Stream hit UnknownException (cause=${e.cause?.javaClass?.simpleName}: ${e.cause?.message}); retrying unary generateContent()")
+                currentCoroutineContext().ensureActive()
+                model.generateContent(prompt).text.orEmpty()
+            }
         }
     }
 
@@ -1528,18 +1747,20 @@ class BoiPokaAiRepository(
     }
 
     /**
-     * Dedicated Publisher-Grade Book Translation for English -> Bangla PDF conversion.
+     * Dedicated Publisher-Grade Book Translation for 24-language PDF conversion (default: English -> Bangla).
      *
-     * Uses Gemini 4 Hydrogen ([MODEL_STANDARD]) with automatic failover to [MODEL_LITE],
+     * Uses Gemini 4 Hydrogen ([MODEL_STANDARD]) with automatic failover to [MODEL_LITE] (or optional BYOK),
      * injects matched Book + Global Glossary terms, carries rolling previous-page narrative
-     * context for seamless pronoun/honorific continuity, and outputs pure clean Bengali book
-     * prose with ZERO JSON/vocabulary token waste so even dense 600+ word pages translate in full.
+     * context for seamless pronoun/honorific continuity, and outputs pure clean book prose
+     * with ZERO JSON/vocabulary token waste so even dense 600+ word pages translate in full.
      */
     suspend fun translatePageForBanglaBookPdf(
         extractedText: String,
         bookTitle: String,
         pageNumber: Int,
         tone: String = "literary",
+        sourceLanguage: String = "en",
+        targetLanguage: String = "bn",
         previousPageContext: String = "",
         glossaryMatches: List<GlossaryEntity> = emptyList(),
         preferDeepStandardModel: Boolean = true,
@@ -1551,7 +1772,16 @@ class BoiPokaAiRepository(
             return Result.failure(IllegalArgumentException("Page text is empty."))
         }
         val startMs = System.currentTimeMillis()
-        val toneDirective = buildBookPdfToneDirective(tone)
+        val sourceCanon = LanguageRegistry.canonicalize(sourceLanguage)
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        val sourceLabel = if (sourceCanon == LanguageRegistry.AUTO) {
+            "Auto-detected source language"
+        } else {
+            LanguageRegistry.displayName(sourceCanon, includeNative = true)
+        }
+        val targetLabel = LanguageRegistry.displayName(targetCanon, includeNative = true)
+        val toneDirective = buildBookPdfToneDirective(tone, targetCanon)
+        val dynamicSystemPrompt = buildBookGradeSystemPrompt(sourceCanon, targetCanon)
         val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
         val chunks = splitTextIntoBookChunks(cleanSource, BOOK_PDF_MAX_CHUNK_CHARS)
 
@@ -1572,19 +1802,26 @@ class BoiPokaAiRepository(
                 } else {
                     "Page ${pageNumber + 1}"
                 }
+                val continuityHint = if (targetCanon == "bn") {
+                    "character honorifics তুমি/আপনি, and pronoun continuity"
+                } else {
+                    "character register, honorifics, and pronoun continuity"
+                }
                 val continuitySection = if (rollingContext.isNotBlank()) {
-                    "\nPrevious translated ending (strictly maintain narrative flow, character honorifics তুমি/আপনি, and pronoun continuity):\n\"$rollingContext\"\n"
+                    "\nPrevious translated ending (strictly maintain narrative flow, $continuityHint):\n\"$rollingContext\"\n"
                 } else ""
 
                 val prompt = """
                     Book: "$bookTitle" — $chunkLabel
+                    Source Language: $sourceLabel
+                    Target Language: $targetLabel (STRICTLY write the ENTIRE translation in $targetLabel)
                     Style: $toneDirective
                     $glossarySection$continuitySection
                     Strict Book-Grade Requirements:
-                    1. Translate EVERY sentence and paragraph below completely into publication-quality Bengali (বাংলা). Do NOT omit, skip, or summarize any sentence.
-                    2. Keep natural Bengali sentence structure and idioms (avoid literal robotic English word order).
-                    3. Preserve exact paragraph breaks (blank line between paragraphs), chapter/section titles on their own lines, dialogue quotes (“...”), lists, dates, and numbers.
-                    4. Output ONLY the clean Bengali translation text—no markdown (** or ##), no "পৃষ্ঠা" header, no translator notes.
+                    1. Translate EVERY sentence and paragraph below completely into publication-quality $targetLabel. Do NOT omit, skip, or summarize any sentence.
+                    2. Keep natural $targetLabel sentence structure and idioms (avoid literal robotic source-language word order).
+                    3. Preserve exact paragraph breaks (blank line between paragraphs), chapter/section titles on their own lines, dialogue quotes, lists, dates, and numbers.
+                    4. Output ONLY the clean $targetLabel translation text—no markdown (** or ##), no page-number header, no translator notes.
 
                     Source Text:
                     $chunkText
@@ -1593,7 +1830,8 @@ class BoiPokaAiRepository(
                 val rawText = generateBookGradeProseViaActiveProvider(
                     prompt = prompt,
                     preferDeepStandardModel = preferDeepStandardModel,
-                    forceBuiltInFallback = forceBuiltInFallback
+                    forceBuiltInFallback = forceBuiltInFallback,
+                    systemInstructionOverride = dynamicSystemPrompt
                 )
                 val cleaned = cleanBookGradeBanglaProse(rawText)
                 if (cleaned.isBlank()) {
@@ -1615,7 +1853,7 @@ class BoiPokaAiRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Book-grade Bangla PDF page translation failed on page ${pageNumber + 1}", e)
+            Log.e(TAG, "Book-grade PDF page translation ($sourceCanon->$targetCanon) failed on page ${pageNumber + 1}", e)
             Result.failure(e)
         }
     }
@@ -1630,6 +1868,8 @@ class BoiPokaAiRepository(
         pages: List<BanglaPdfBatchPageInput>,
         bookTitle: String,
         tone: String = "literary",
+        sourceLanguage: String = "en",
+        targetLanguage: String = "bn",
         previousPageContext: String = "",
         glossaryMatches: List<GlossaryEntity> = emptyList(),
         preferDeepStandardModel: Boolean = true,
@@ -1639,10 +1879,24 @@ class BoiPokaAiRepository(
             return Result.failure(IllegalArgumentException("Batch is empty."))
         }
         val startMs = System.currentTimeMillis()
-        val toneDirective = buildBookPdfToneDirective(tone)
+        val sourceCanon = LanguageRegistry.canonicalize(sourceLanguage)
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        val sourceLabel = if (sourceCanon == LanguageRegistry.AUTO) {
+            "Auto-detected source language"
+        } else {
+            LanguageRegistry.displayName(sourceCanon, includeNative = true)
+        }
+        val targetLabel = LanguageRegistry.displayName(targetCanon, includeNative = true)
+        val toneDirective = buildBookPdfToneDirective(tone, targetCanon)
+        val dynamicSystemPrompt = buildBookGradeSystemPrompt(sourceCanon, targetCanon)
         val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+        val continuityHint = if (targetCanon == "bn") {
+            "character honorifics তুমি/আপনি, and pronoun continuity"
+        } else {
+            "character register, honorifics, and pronoun continuity"
+        }
         val continuitySection = if (previousPageContext.isNotBlank()) {
-            "\nPrevious translated ending (strictly maintain narrative flow, character honorifics তুমি/আপনি, and pronoun continuity):\n\"${previousPageContext.takeLast(420)}\"\n"
+            "\nPrevious translated ending (strictly maintain narrative flow, $continuityHint):\n\"${previousPageContext.takeLast(420)}\"\n"
         } else ""
 
         val pagesPayload = buildString {
@@ -1663,15 +1917,17 @@ class BoiPokaAiRepository(
 
         val prompt = """
             Book: "$bookTitle" — $pageRangeLabel (Batched Book-Grade Translation)
+            Source Language: $sourceLabel
+            Target Language: $targetLabel (STRICTLY write ALL translated pages in $targetLabel)
             Style: $toneDirective
             $glossarySection$continuitySection
             Strict Book-Grade Multi-Page Requirements:
-            1. Translate EVERY sentence and paragraph inside each <<<PAGE_N>>> ... <<<END_PAGE_N>>> block completely into publication-quality Bengali (বাংলা). Do NOT omit, merge, or summarize any page.
-            2. Keep natural Bengali sentence structure and idioms with smooth continuity across consecutive pages.
-            3. Preserve exact paragraph breaks, headings, dialogue quotes (“...”), lists, dates, and numbers.
+            1. Translate EVERY sentence and paragraph inside each <<<PAGE_N>>> ... <<<END_PAGE_N>>> block completely into publication-quality $targetLabel. Do NOT omit, merge, or summarize any page.
+            2. Keep natural $targetLabel sentence structure and idioms with smooth continuity across consecutive pages.
+            3. Preserve exact paragraph breaks, headings, dialogue quotes, lists, dates, and numbers.
             4. CRITICAL FORMAT: Wrap each translated page with the EXACT SAME markers:
                <<<PAGE_N>>>
-               [pure Bengali translation of page N — no markdown ** or ##, no extra headers]
+               [pure $targetLabel translation of page N — no markdown ** or ##, no extra headers]
                <<<END_PAGE_N>>>
                Output ONLY the marked page blocks and nothing else.
 
@@ -1683,7 +1939,8 @@ class BoiPokaAiRepository(
             val rawText = generateBookGradeProseViaActiveProvider(
                 prompt = prompt,
                 preferDeepStandardModel = preferDeepStandardModel,
-                forceBuiltInFallback = forceBuiltInFallback
+                forceBuiltInFallback = forceBuiltInFallback,
+                systemInstructionOverride = dynamicSystemPrompt
             )
             val expectedOneBased = pages.map { it.pageZero + 1 }
             val parsedOneBased = parseBatchedPagesResponse(rawText, expectedOneBased)
@@ -1714,15 +1971,26 @@ class BoiPokaAiRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "Book-grade batched Bangla PDF translation failed for $pageRangeLabel", e)
+            Log.w(TAG, "Book-grade batched PDF translation ($sourceCanon->$targetCanon) failed for $pageRangeLabel", e)
             Result.failure(e)
         }
     }
 
-    private fun buildBookPdfToneDirective(tone: String): String = when (tone.lowercase()) {
-        "modern" -> "আধুনিক ও সাবলীল প্রমিত চলিত বাংলা (Modern Natural Book Prose — clear, engaging, effortless readability for non-fiction & contemporary books)"
-        "academic" -> "নির্ভুল ও বিশ্লেষণাত্মক একাডেমিক বাংলা (Academic Precise Register — preserve technical terminology, exact concepts, and scholarly precision)"
-        else -> "সমৃদ্ধ সাহিত্যিক প্রমিত চলিত বাংলা (Rich Literary Book Prose — preserve metaphors, atmosphere, emotional cadence, dialogues, and literary beauty)"
+    internal fun buildBookPdfToneDirective(tone: String, targetLanguage: String = "bn"): String {
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        if (targetCanon == "bn") {
+            return when (tone.lowercase()) {
+                "modern" -> "আধুনিক ও সাবলীল প্রমিত চলিত বাংলা (Modern Natural Book Prose — clear, engaging, effortless readability for non-fiction & contemporary books)"
+                "academic" -> "নির্ভুল ও বিশ্লেষণাত্মক একাডেমিক বাংলা (Academic Precise Register — preserve technical terminology, exact concepts, and scholarly precision)"
+                else -> "সমৃদ্ধ সাহিত্যিক প্রমিত চলিত বাংলা (Rich Literary Book Prose — preserve metaphors, atmosphere, emotional cadence, dialogues, and literary beauty)"
+            }
+        }
+        val targetName = LanguageRegistry.displayName(targetCanon, includeNative = true)
+        return when (tone.lowercase()) {
+            "modern" -> "Modern Natural $targetName Book Prose — clear, contemporary, engaging, effortless readability for non-fiction and modern books"
+            "academic" -> "Academic Precise $targetName Register — preserve technical terminology, exact concepts, citations, and scholarly clarity"
+            else -> "Rich Literary $targetName Book Prose — preserve metaphors, atmosphere, emotional cadence, dialogues, and published-book literary beauty"
+        }
     }
 
     internal fun cleanBookGradeBanglaProse(raw: String): String {
@@ -1732,7 +2000,7 @@ class BoiPokaAiRepository(
             .replace(Regex("^```[a-zA-Z]*\\s*"), "")
             .replace(Regex("```\\s*$"), "")
             .trim()
-            .replace(Regex("^(?:বাংলা অনুবাদ|অনুবাদ|Translation|Bengali Translation)\\s*[:：\\-]\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^(?:বাংলা অনুবাদ|অনুবাদ|Translated Text|Translation|[A-Za-z]+\\s+Translation)\\s*[:：\\-]\\s*", RegexOption.IGNORE_CASE), "")
             .replace(Regex("(?m)^#{1,6}\\s+"), "")
             .replace("**", "")
             .replace("__", "")
@@ -3400,7 +3668,7 @@ class BoiPokaAiRepository(
             val matchedPos = if (parsedId != null) orderedPdfIds.indexOf(parsedId) else -1
             val resolvedId = if (matchedPos >= 0) {
                 fallbackCursor[0] = (matchedPos + 1).coerceAtMost(orderedPdfIds.size)
-                parsedId!!
+                orderedPdfIds[matchedPos]
             } else {
                 val idx = fallbackCursor[0].coerceIn(0, orderedPdfIds.lastIndex)
                 fallbackCursor[0] = (idx + 1).coerceAtMost(orderedPdfIds.size)

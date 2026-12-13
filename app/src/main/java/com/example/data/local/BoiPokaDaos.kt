@@ -53,6 +53,9 @@ interface WordDao {
     @Query("SELECT * FROM wordbook_entries")
     suspend fun getAllWordsOnce(): List<WordEntryEntity>
 
+    @Query("SELECT * FROM wordbook_entries WHERE id = :wordId LIMIT 1")
+    suspend fun getWordById(wordId: String): WordEntryEntity?
+
     @Query("SELECT * FROM wordbook_entries WHERE LOWER(word) = LOWER(:word) AND bookId = :bookId LIMIT 1")
     suspend fun findByWordAndBook(word: String, bookId: String): WordEntryEntity?
 
