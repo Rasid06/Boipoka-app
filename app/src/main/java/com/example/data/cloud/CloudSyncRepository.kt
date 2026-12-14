@@ -41,17 +41,33 @@ data class CloudDeletionSummary(
 )
 
 class CloudSyncRepository(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val db: FirebaseFirestore?,
+    private val auth: FirebaseAuth? = safeFirebaseAuthOrNull()
 ) {
     constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        db = try {
+            val dbId = context.applicationContext.getString(R.string.firestore_database_id)
+            FirebaseFirestore.getInstance(dbId)
+        } catch (_: Throwable) {
+            null
+        },
+        auth = safeFirebaseAuthOrNull()
     )
 
+    private fun requireDb(): FirebaseFirestore {
+        return db ?: throw IllegalStateException(
+            "Firebase Cloud Sync is not configured in this build. Local offline library remains fully available."
+        )
+    }
+
+    private fun requireAuth(): FirebaseAuth {
+        return auth ?: throw IllegalStateException(
+            "Firebase Authentication is not configured in this build."
+        )
+    }
+
     private fun requireUserId(): String {
-        val uid = auth.currentUser?.uid
+        val uid = requireAuth().currentUser?.uid
         if (uid.isNullOrBlank()) {
             throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
         }
@@ -70,9 +86,9 @@ class CloudSyncRepository(
         var docPath = "users/unauthenticated"
         return try {
             val uid = requireUserId()
-            val user = auth.currentUser
+            val user = requireAuth().currentUser
             docPath = "users/$uid"
-            val docRef = db.collection("users").document(uid)
+            val docRef = requireDb().collection("users").document(uid)
             val snapshot = docRef.get().await()
             val displayName = (user?.displayName?.takeIf { it.isNotBlank() } ?: "BoiPoka Reader").take(80)
             val email = user?.email?.takeIf { it.isNotBlank() }?.take(160)
@@ -121,7 +137,8 @@ class CloudSyncRepository(
         var activePath = "users/unauthenticated"
         return try {
             val uid = requireUserId()
-            val userDoc = db.collection("users").document(uid)
+            val firestore = requireDb()
+            val userDoc = firestore.collection("users").document(uid)
             val refsToDelete = mutableListOf<DocumentReference>()
 
             val subCollections = listOf("books", "wordbook", "page_notes", "glossary")
@@ -138,7 +155,7 @@ class CloudSyncRepository(
 
             // Firestore limits WriteBatch to 500 operations; commit safely in chunks of 400.
             for (chunk in refsToDelete.chunked(400)) {
-                val batch = db.batch()
+                val batch = firestore.batch()
                 chunk.forEach { ref -> batch.delete(ref) }
                 batch.commit().await()
             }
@@ -146,7 +163,7 @@ class CloudSyncRepository(
             var authDeleted = false
             var needsRecentLogin = false
             if (deleteAuthAccount) {
-                val currentUser = auth.currentUser
+                val currentUser = requireAuth().currentUser
                 if (currentUser != null) {
                     try {
                         currentUser.delete().await()
@@ -183,11 +200,12 @@ class CloudSyncRepository(
         var activePath = "users"
         return try {
             val uid = requireUserId()
+            val firestore = requireDb()
             ensureUserProfile(preferredTone, dailyGoal).getOrThrow()
 
             // 1. Sync Books
             activePath = "users/$uid/books"
-            val remoteBookSnap = db.collection("users").document(uid).collection("books").get().await()
+            val remoteBookSnap = firestore.collection("users").document(uid).collection("books").get().await()
             val remoteBooks = remoteBookSnap.toObjects(
                 CloudBookRecord::class.java,
                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -245,7 +263,7 @@ class CloudSyncRepository(
 
             // 2. Sync Wordbook & Flashcards
             activePath = "users/$uid/wordbook"
-            val remoteWordSnap = db.collection("users").document(uid).collection("wordbook").get().await()
+            val remoteWordSnap = firestore.collection("users").document(uid).collection("wordbook").get().await()
             val remoteWords = remoteWordSnap.toObjects(
                 CloudWordEntry::class.java,
                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -276,7 +294,7 @@ class CloudSyncRepository(
 
             // 3. Sync Cached AI Page Translations & Summaries
             activePath = "users/$uid/page_notes"
-            val remoteNotesSnap = db.collection("users").document(uid).collection("page_notes").get().await()
+            val remoteNotesSnap = firestore.collection("users").document(uid).collection("page_notes").get().await()
             val remoteNotes = remoteNotesSnap.toObjects(
                 CloudPageNote::class.java,
                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -310,7 +328,7 @@ class CloudSyncRepository(
             var pulledGlossary = 0
             if (glossaryDao != null) {
                 activePath = "users/$uid/glossary"
-                val remoteGlossarySnap = db.collection("users").document(uid).collection("glossary").get().await()
+                val remoteGlossarySnap = firestore.collection("users").document(uid).collection("glossary").get().await()
                 val remoteGlossary = remoteGlossarySnap.toObjects(
                     CloudGlossaryEntry::class.java,
                     DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -365,7 +383,7 @@ class CloudSyncRepository(
         return try {
             val uid = requireUserId()
             path = "users/$uid/books/$safeId"
-            db.collection("users").document(uid).collection("books").document(safeId).delete().await()
+            requireDb().collection("users").document(uid).collection("books").document(safeId).delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -381,7 +399,7 @@ class CloudSyncRepository(
         return try {
             val uid = requireUserId()
             path = "users/$uid/wordbook/$safeId"
-            db.collection("users").document(uid).collection("wordbook").document(safeId).delete().await()
+            requireDb().collection("users").document(uid).collection("wordbook").document(safeId).delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -397,7 +415,7 @@ class CloudSyncRepository(
         return try {
             val uid = requireUserId()
             path = "users/$uid/glossary/$safeId"
-            db.collection("users").document(uid).collection("glossary").document(safeId).delete().await()
+            requireDb().collection("users").document(uid).collection("glossary").document(safeId).delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -413,7 +431,7 @@ class CloudSyncRepository(
         book: BookEntity,
         existsRemotely: Boolean
     ) {
-        val docRef = db.collection("users").document(uid).collection("books").document(safeId)
+        val docRef = requireDb().collection("users").document(uid).collection("books").document(safeId)
         val bookmarks = book.bookmarkedPageList().take(200)
         val mutableFields = mapOf(
             "title" to book.title.ifBlank { "Untitled Book" }.take(200),
@@ -444,7 +462,7 @@ class CloudSyncRepository(
         word: WordEntryEntity,
         existsRemotely: Boolean
     ) {
-        val docRef = db.collection("users").document(uid).collection("wordbook").document(safeId)
+        val docRef = requireDb().collection("users").document(uid).collection("wordbook").document(safeId)
         val mutableFields = mapOf(
             "bookId" to word.bookId.take(128),
             "bookTitle" to word.bookTitle.take(200),
@@ -486,7 +504,7 @@ class CloudSyncRepository(
         note: PageAiCacheEntity,
         existsRemotely: Boolean
     ) {
-        val docRef = db.collection("users").document(uid).collection("page_notes").document(safeId)
+        val docRef = requireDb().collection("users").document(uid).collection("page_notes").document(safeId)
         val keyPoints = BoiPokaAiRepository.parseKeyPoints(note.keyPointsJson).take(10)
         val mutableFields = mapOf(
             "bookId" to note.bookId.ifBlank { "book" }.take(128),
@@ -520,7 +538,7 @@ class CloudSyncRepository(
         entry: GlossaryEntity,
         existsRemotely: Boolean
     ) {
-        val docRef = db.collection("users").document(uid).collection("glossary").document(safeId)
+        val docRef = requireDb().collection("users").document(uid).collection("glossary").document(safeId)
         val mutableFields = mapOf(
             "documentId" to entry.documentId.ifBlank { "global" }.take(128),
             "sourceTerm" to entry.sourceTerm.ifBlank { "term" }.take(120),

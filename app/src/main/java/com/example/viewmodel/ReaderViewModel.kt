@@ -1513,7 +1513,7 @@ class ReaderViewModel(
     fun deleteGlossaryTerm(entry: GlossaryEntity) {
         viewModelScope.launch {
             glossaryDao.deleteGlossaryById(entry.id)
-            if (Firebase.auth.currentUser != null) {
+            if (com.example.data.cloud.safeCurrentFirebaseUser() != null) {
                 cloudSyncRepository.deleteCloudGlossary(entry.id)
             }
             _toastMessage.value = "Removed glossary term \"${entry.sourceTerm}\"."

@@ -63,7 +63,8 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.data.ai.configureAppCheck
 import com.example.data.cloud.attemptAutoSignIn
-import com.example.data.cloud.authStateFlow
+import com.example.data.cloud.safeAuthStateFlow
+import com.example.data.cloud.safeFirebaseAuthOrNull
 import com.example.ui.screens.FlashcardScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.ProfileSyncScreen
@@ -248,8 +249,9 @@ fun BoiPokaStudioApp(
 ) {
     val context = LocalContext.current
     val container = remember(context) { AppContainer.getInstance(context) }
-    val auth = remember { Firebase.auth }
-    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+    val auth = remember { safeFirebaseAuthOrNull() }
+    val currentUser by remember(auth) { safeAuthStateFlow(auth) }
+        .collectAsStateWithLifecycle(initialValue = auth?.currentUser)
 
     // Silent auto-sign-in attempt on cold launch for previously authorized Google accounts;
     // falls back seamlessly into Guest / Local-Only Mode if unauthenticated.

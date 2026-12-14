@@ -79,9 +79,16 @@ class AppContainer(context: Context) {
     val fullBookSummaryEngine: com.example.data.summary.FullBookSummaryEngine get() = fullBookSummaryEngineLazy.value
 
     val cloudSyncRepository: CloudSyncRepository by lazy {
-        val dbId = appContext.getString(R.string.firestore_database_id)
-        val firestore = FirebaseFirestore.getInstance(dbId)
-        CloudSyncRepository(firestore)
+        val firestore = try {
+            val dbId = appContext.getString(R.string.firestore_database_id)
+            FirebaseFirestore.getInstance(dbId)
+        } catch (_: Throwable) {
+            null
+        }
+        CloudSyncRepository(
+            db = firestore,
+            auth = com.example.data.cloud.safeFirebaseAuthOrNull()
+        )
     }
 
     /**

@@ -2382,6 +2382,43 @@ class BoiPokaV13RegressionTest {
             .performClick()
         assertEquals(com.example.data.ai.AiProviderMode.GOOGLE_GEMINI, refreshedMode)
     }
+
+    @Test
+    fun v14_1_firebaseAbsentReleaseLaunchSafetyTest() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        // Simulate an open-source GitHub Release APK built without google-services.json
+        com.google.firebase.FirebaseApp.clearInstancesForTest()
+
+        assertNull(com.example.data.cloud.safeFirebaseAuthOrNull())
+        assertNull(com.example.data.cloud.safeCurrentFirebaseUser())
+
+        val firstAuthState = runBlocking {
+            com.example.data.cloud.safeAuthStateFlow().first()
+        }
+        assertNull(firstAuthState)
+
+        // AppContainer and CloudSyncRepository must construct cleanly without crashing
+        val cloudRepo = com.example.data.cloud.CloudSyncRepository(ctx)
+        val deleteRes = runBlocking { cloudRepo.deleteCloudBook("book_1") }
+        assertTrue(deleteRes.isFailure)
+
+        val container = com.example.viewmodel.AppContainer(ctx)
+        assertNotNull(container.cloudSyncRepository)
+
+        // configureAppCheck and attemptAutoSignIn must not throw when Firebase is uninitialized
+        com.example.data.ai.configureAppCheck(ctx, null)
+        com.google.firebase.FirebaseApp.clearInstancesForTest()
+        var unauthenticatedCalled = false
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        com.example.data.cloud.attemptAutoSignIn(
+            context = ctx,
+            credentialManager = androidx.credentials.CredentialManager.create(ctx),
+            onAuthSuccess = { org.junit.Assert.fail("Should not succeed without Firebase") },
+            onUnauthenticated = { unauthenticatedCalled = true },
+            scope = scope
+        )
+        assertTrue(unauthenticatedCalled)
+    }
 }
 
 

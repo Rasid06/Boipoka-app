@@ -239,11 +239,11 @@ class LibraryViewModel(
         // Debounced automatic background cloud sync when user is signed in and has pending edits
         viewModelScope.launch {
             dashboardState.collect { state ->
-                if (state.pendingSyncCount > 0 && Firebase.auth.currentUser != null && _syncState.value !is SyncUiState.Syncing) {
+                if (state.pendingSyncCount > 0 && com.example.data.cloud.safeCurrentFirebaseUser() != null && _syncState.value !is SyncUiState.Syncing) {
                     autoSyncJob?.cancel()
                     autoSyncJob = viewModelScope.launch {
                         delay(6_000L)
-                        if (Firebase.auth.currentUser != null &&
+                        if (com.example.data.cloud.safeCurrentFirebaseUser() != null &&
                             dashboardState.value.pendingSyncCount > 0 &&
                             _syncState.value !is SyncUiState.Syncing
                         ) {
@@ -714,7 +714,7 @@ class LibraryViewModel(
             pageAiCacheDao.deleteCachesForBook(book.id)
             bookChatDao?.clearMessagesForBook(book.id)
             pdfManager.deleteLocalPdf(book.localFilePath, book.coverThumbnailPath)
-            if (Firebase.auth.currentUser != null) {
+            if (com.example.data.cloud.safeCurrentFirebaseUser() != null) {
                 cloudSyncRepository.deleteCloudBook(book.id)
             }
             refreshStorageStats()
@@ -748,7 +748,7 @@ class LibraryViewModel(
     }
 
     fun syncWithCloud(silent: Boolean = false) {
-        if (Firebase.auth.currentUser == null) {
+        if (com.example.data.cloud.safeCurrentFirebaseUser() == null) {
             if (!silent) {
                 _syncState.value = SyncUiState.Error("Sign in with Google to sync your local study library to the cloud.")
             }
@@ -791,7 +791,7 @@ class LibraryViewModel(
         onComplete: (com.example.data.cloud.CloudDeletionSummary) -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
-        if (Firebase.auth.currentUser == null) {
+        if (com.example.data.cloud.safeCurrentFirebaseUser() == null) {
             val msg = "No signed-in Google account found."
             _statusMessage.value = msg
             onError(msg)

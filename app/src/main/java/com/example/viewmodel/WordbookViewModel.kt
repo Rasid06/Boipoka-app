@@ -217,7 +217,7 @@ class WordbookViewModel(
     fun deleteWord(entry: WordEntryEntity) {
         viewModelScope.launch {
             wordDao.deleteWordById(entry.id)
-            if (Firebase.auth.currentUser != null) {
+            if (com.example.data.cloud.safeCurrentFirebaseUser() != null) {
                 cloudSyncRepository.deleteCloudWord(entry.id)
             }
             _statusMessage.value = "Deleted \"${entry.word}\"."

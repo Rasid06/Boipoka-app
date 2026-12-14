@@ -26,6 +26,8 @@ app/google-services.json
 app/src/main/res/values/firebase_applet_config.xml
 firebase-applet-config.json
 
-# Generated AAB artifacts
+# Generated APK / AAB artifacts
+.build-outputs/
+*.apk
 *.aab
 
