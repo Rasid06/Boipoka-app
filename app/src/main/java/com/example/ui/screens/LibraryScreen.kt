@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -56,6 +57,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -71,7 +73,10 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -113,6 +118,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -264,6 +270,13 @@ fun LibraryScreen(
         statusMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             viewModel.clearStatusMessage()
+        }
+    }
+
+    LaunchedEffect(ttsState.errorMessage) {
+        ttsState.errorMessage?.let { errMsg ->
+            snackbarHostState.showSnackbar(errMsg)
+            viewModel.clearTtsError()
         }
     }
 
@@ -457,23 +470,6 @@ fun LibraryScreen(
                     }
                 }
 
-                // 4B. Daily Reading Pulse + Word of the Day ("আজকের শব্দ") Editorial Card
-                if (searchQuery.isBlank()) {
-                    item {
-                        WordOfTheDayAndReadingPulseCard(
-                            wordOfTheDay = dashboard.wordOfTheDay,
-                            totalReadingSeconds = dashboard.totalReadingSeconds,
-                            activeReadingDays = dashboard.recentReadingSessions.count { it.readingSeconds >= 30 || it.pagesRead > 0 },
-                            totalPagesRead = dashboard.totalPagesRead,
-                            ttsState = ttsState,
-                            onSpeakWord = { text -> viewModel.speakHumanBangla(text, "wotd_home") },
-                            onStopAudio = viewModel::stopAudio,
-                            onOpenWordbook = onNavigateWordbook,
-                            onPinWidget = handlePinWidget
-                        )
-                    }
-                }
-
                 // 5. Bookshelf Section Header + V12 Shelves & Status Filter Bar
                 item {
                     Column(
@@ -579,6 +575,23 @@ fun LibraryScreen(
                             onToggleFavorite = { viewModel.toggleBookFavorite(book) },
                             onAssignShelfClick = { bookForShelf = book },
                             onDeleteClick = { bookToDelete = book }
+                        )
+                    }
+                }
+
+                // 7. Daily Reading Pulse + Word of the Day ("আজকের শব্দ") below Bookshelf so books stay above the fold
+                if (searchQuery.isBlank()) {
+                    item {
+                        WordOfTheDayAndReadingPulseCard(
+                            wordOfTheDay = dashboard.wordOfTheDay,
+                            totalReadingSeconds = dashboard.totalReadingSeconds,
+                            activeReadingDays = dashboard.recentReadingSessions.count { it.readingSeconds >= 30 || it.pagesRead > 0 },
+                            totalPagesRead = dashboard.totalPagesRead,
+                            ttsState = ttsState,
+                            onSpeakWord = { text -> viewModel.speakHumanBangla(text, "wotd_home") },
+                            onStopAudio = viewModel::stopAudio,
+                            onOpenWordbook = onNavigateWordbook,
+                            onPinWidget = handlePinWidget
                         )
                     }
                 }
@@ -1242,26 +1255,35 @@ internal fun FeatureActionDock(
     onWidgetPinClick: () -> Unit = {},
     onTextWebImportClick: () -> Unit = {}
 ) {
+    val summaryInteractionSource = remember { MutableInteractionSource() }
+    val summaryPressed by summaryInteractionSource.collectIsPressedAsState()
+    val summaryPressScale by animateFloatAsState(
+        targetValue = if (summaryPressed) 0.96f else 1f,
+        label = "full_book_summary_press_scale"
+    )
+
+    // Tight 2x2 primary tool grid + compact 4-item shortcut strip (~144dp total) so Continue Reading & Bookshelf sit above the fold
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        // Row 1 of 2x2 Grid: Import PDF/EPUB + Book Scanner
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Primary Action: Import PDF / EPUB / TXT
             Surface(
                 onClick = onImportClick,
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier
                     .weight(1f)
+                    .heightIn(min = 42.dp)
                     .testTag("import_pdf_fab")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -1280,7 +1302,7 @@ internal fun FeatureActionDock(
                         )
                     }
                     Text(
-                        text = if (importing) "Importing..." else "PDF / EPUB",
+                        text = if (importing) "Importing..." else "Import PDF / EPUB",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onPrimary,
@@ -1291,18 +1313,18 @@ internal fun FeatureActionDock(
                 }
             }
 
-            // Printed Book Camera Scanner Pill (OCR + Batch PDF Book)
             Surface(
                 onClick = onScannerClick,
                 shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.32f)),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
                 modifier = Modifier
                     .weight(1f)
+                    .heightIn(min = 42.dp)
                     .testTag("feature_scanner_button")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -1325,169 +1347,160 @@ internal fun FeatureActionDock(
             }
         }
 
-        // Full English -> Bangla PDF Converter (up to 500 pages) Banner Button
-        Surface(
-            onClick = onBanglaPdfConverterClick,
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("feature_bangla_pdf_converter_button")
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.PictureAsPdf,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(17.dp)
-                    )
-                    Text(
-                        text = "AI PDF কনভার্টার (EN → বাংলা + ২৪ ভাষা)",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Surface(
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
-                    shape = RoundedCornerShape(50)
-                ) {
-                    Text(
-                        text = "24 Langs",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                    )
-                }
-            }
-        }
-
-        // Full Book Summary Engine (24-Language Genre-Adaptive) Banner Button — directly below PDF Converter & above Text/Web + Voice row
-        val summaryInteractionSource = remember { MutableInteractionSource() }
-        val summaryPressed by summaryInteractionSource.collectIsPressedAsState()
-        val summaryPressScale by animateFloatAsState(
-            targetValue = if (summaryPressed) 0.98f else 1f,
-            label = "full_book_summary_press_scale"
-        )
-        Surface(
-            onClick = onFullBookSummaryClick,
-            interactionSource = summaryInteractionSource,
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
-            modifier = Modifier
-                .fillMaxWidth()
-                .graphicsLayer {
-                    scaleX = summaryPressScale
-                    scaleY = summaryPressScale
-                }
-                .testTag("feature_full_book_summary_button")
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AutoAwesome,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(17.dp)
-                    )
-                    Text(
-                        text = "ফুল বুক সামারি ইঞ্জিন",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Surface(
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
-                    shape = RoundedCornerShape(50)
-                ) {
-                    Text(
-                        text = "24 ভাষা",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                    )
-                }
-            }
-        }
-
+        // Row 2 of 2x2 Grid: AI PDF Converter + Full Book Summary Engine
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Paste Text / .TXT / Web Article Import Pill
-            DockFeatureChip(
+            Surface(
+                onClick = onBanglaPdfConverterClick,
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.58f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 50.dp)
+                    .testTag("feature_bangla_pdf_converter_button")
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PictureAsPdf,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "AI PDF কনভার্টার",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text(
+                            text = "24 Langs",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                onClick = onFullBookSummaryClick,
+                interactionSource = summaryInteractionSource,
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.58f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 50.dp)
+                    .graphicsLayer {
+                        scaleX = summaryPressScale
+                        scaleY = summaryPressScale
+                    }
+                    .testTag("feature_full_book_summary_button")
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "ফুল বুক সামারি ইঞ্জিন",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Text(
+                            text = "24 ভাষা",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Compact 4-Shortcut Action Strip: Text/Web, Voice, Cards, Words
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CompactToolTile(
                 icon = Icons.Default.FolderOpen,
-                label = "টেক্সট / ওয়েব",
-                accentTint = MaterialTheme.colorScheme.primary,
+                label = "Text/Web",
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                contentColor = MaterialTheme.colorScheme.primary,
+                borderColor = MaterialTheme.colorScheme.outlineVariant,
                 onClick = onTextWebImportClick,
                 testTag = "feature_text_web_import_button",
                 modifier = Modifier.weight(1f)
             )
-
-            // Human Bengali Voice Studio Pill
-            DockFeatureChip(
+            CompactToolTile(
                 icon = Icons.Default.GraphicEq,
-                label = if (voiceMode == "human_ai") "বাংলা কণ্ঠ • $voicePersonaName" else "বাংলা কণ্ঠ",
-                accentTint = MaterialTheme.colorScheme.tertiary,
+                label = if (voiceMode == "human_ai") voicePersonaName else "Voice",
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                contentColor = MaterialTheme.colorScheme.tertiary,
+                borderColor = MaterialTheme.colorScheme.outlineVariant,
                 onClick = onVoiceStudioClick,
                 testTag = "home_voice_studio_chip",
                 modifier = Modifier.weight(1f)
             )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Flashcards Due Pill
-            DockFeatureChip(
+            CompactToolTile(
                 icon = Icons.Default.Style,
-                label = if (dueCount > 0) "$dueCount Due Cards" else "Flashcards",
-                accentTint = MaterialTheme.colorScheme.primary,
+                label = if (dueCount > 0) "$dueCount Due" else "Cards",
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                contentColor = MaterialTheme.colorScheme.primary,
+                borderColor = MaterialTheme.colorScheme.outlineVariant,
                 onClick = onFlashcardsClick,
                 testTag = "stats_due_cards_tile",
                 modifier = Modifier.weight(1f)
             )
-
-            // Wordbook Pill
-            DockFeatureChip(
+            CompactToolTile(
                 icon = Icons.Default.Translate,
-                label = "$wordCount Words",
-                accentTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                label = if (wordCount > 0) "$wordCount Words" else "Words",
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                borderColor = MaterialTheme.colorScheme.outlineVariant,
                 onClick = onWordbookClick,
                 testTag = "home_wordbook_chip",
                 modifier = Modifier.weight(1f)
@@ -1686,36 +1699,59 @@ private fun WordOfTheDayAndReadingPulseCard(
 }
 
 @Composable
-private fun DockFeatureChip(
+private fun CompactToolTile(
     icon: ImageVector,
     label: String,
-    accentTint: Color,
+    containerColor: Color,
+    contentColor: Color,
+    borderColor: Color,
     onClick: () -> Unit,
     testTag: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    loading: Boolean = false,
+    interactionSource: MutableInteractionSource? = null
 ) {
+    val labelColor = if (containerColor == MaterialTheme.colorScheme.primary) {
+        MaterialTheme.colorScheme.onPrimary
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
     Surface(
         onClick = onClick,
+        interactionSource = interactionSource ?: remember { MutableInteractionSource() },
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = modifier.testTag(testTag)
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = modifier
+            .heightIn(min = 52.dp)
+            .testTag(testTag)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 7.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = accentTint,
-                modifier = Modifier.size(16.dp)
-            )
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(17.dp),
+                    strokeWidth = 2.dp,
+                    color = contentColor
+                )
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = contentColor,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurface,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = labelColor,
+                textAlign = TextAlign.Center,
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis
@@ -2096,7 +2132,7 @@ private fun BookListCard(
                 verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
@@ -2104,14 +2140,25 @@ private fun BookListCard(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (book.isFavorite) {
+                        Icon(
+                            imageVector = Icons.Default.Star,
+                            contentDescription = "Favorite book",
+                            tint = Color(0xFFF59E0B),
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(15.dp)
+                        )
+                    }
                     if (book.isEpub) {
                         Surface(
                             color = MaterialTheme.colorScheme.tertiaryContainer,
-                            shape = RoundedCornerShape(5.dp)
+                            shape = RoundedCornerShape(5.dp),
+                            modifier = Modifier.padding(top = 2.dp)
                         ) {
                             Text(
                                 text = "EPUB",
@@ -2195,47 +2242,77 @@ private fun BookListCard(
                 )
             }
 
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onToggleFavorite,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .testTag("book_fav_${book.id}")
-                    ) {
-                        Icon(
-                            imageVector = if (book.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
-                            contentDescription = "Toggle favorite",
-                            tint = if (book.isFavorite) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onAssignShelfClick,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .testTag("book_shelf_${book.id}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.FolderOpen,
-                            contentDescription = "Assign to shelf",
-                            tint = if (book.shelfName.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onDeleteClick,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .testTag("delete_book_${book.id}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteOutline,
-                            contentDescription = stringResource(R.string.cd_delete_item),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
+            var showBookMenu by remember(book.id) { mutableStateOf(false) }
+            Box {
+                IconButton(
+                    onClick = { showBookMenu = true },
+                    modifier = Modifier.testTag("book_more_menu_${book.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MoreVert,
+                        contentDescription = "Book actions",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                DropdownMenu(
+                    expanded = showBookMenu,
+                    onDismissRequest = { showBookMenu = false }
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(if (book.isFavorite) "প্রিয় থেকে সরান" else "প্রিয়তে যোগ করুন")
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (book.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
+                                contentDescription = null,
+                                tint = if (book.isFavorite) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        onClick = {
+                            showBookMenu = false
+                            onToggleFavorite()
+                        },
+                        modifier = Modifier.testTag("book_fav_${book.id}")
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(if (book.shelfName.isNotBlank()) "ফোল্ডার বদলান (${book.shelfName})" else "ফোল্ডারে রাখুন")
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = if (book.shelfName.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        onClick = {
+                            showBookMenu = false
+                            onAssignShelfClick()
+                        },
+                        modifier = Modifier.testTag("book_shelf_${book.id}")
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "বই মুছে ফেলুন",
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = stringResource(R.string.cd_delete_item),
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        },
+                        onClick = {
+                            showBookMenu = false
+                            onDeleteClick()
+                        },
+                        modifier = Modifier.testTag("delete_book_${book.id}")
+                    )
                 }
             }
         }

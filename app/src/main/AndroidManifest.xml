@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.CAMERA" />
 
     <uses-feature
@@ -80,6 +81,16 @@
         <receiver
             android:name=".data.local.ReadingReminderReceiver"
             android:exported="false" />
+
+        <!-- Reschedule daily reading reminder after device reboot or app update -->
+        <receiver
+            android:name=".data.local.ReadingReminderBootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!-- Home Screen Widget: Continue Reading + Word of the Day -->
         <receiver

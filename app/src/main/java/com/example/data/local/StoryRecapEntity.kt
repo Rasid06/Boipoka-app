@@ -1,11 +1,14 @@
 package com.example.data.local
 
+import android.util.Log
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.example.data.ai.CharacterProfile
 import com.example.data.ai.StoryRecapResult
 import org.json.JSONArray
 import org.json.JSONObject
+
+private const val STORY_RECAP_TAG = "StoryRecapEntity"
 
 /**
  * Offline Room cache for each book's Spoiler-Free Story & Character Recap.
@@ -28,7 +31,8 @@ data class StoryRecapEntity(
                 val item = arr.optString(i).trim()
                 if (item.isNotBlank()) events.add(item)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(STORY_RECAP_TAG, "Failed to parse cached keyEventsJson for book=$bookId: ${e.message}", e)
         }
 
         val characters = mutableListOf<CharacterProfile>()
@@ -46,7 +50,8 @@ data class StoryRecapEntity(
                     )
                 )
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(STORY_RECAP_TAG, "Failed to parse cached charactersJson for book=$bookId: ${e.message}", e)
         }
 
         return StoryRecapResult(

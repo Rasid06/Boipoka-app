@@ -154,6 +154,15 @@ class ReaderViewModel(
 
     val ttsState: StateFlow<TtsPlaybackState> = ttsManager.state
     val aiPerfMetrics: StateFlow<AiPerfMetrics> = aiRepository.perfMetrics
+    val providerFallbackStatus: StateFlow<String?> = aiRepository.providerFallbackStatus
+
+    fun dismissProviderFallbackStatus() {
+        aiRepository.clearProviderFallbackStatus()
+    }
+
+    fun clearTtsError() {
+        ttsManager.clearError()
+    }
 
     private val _currentPage = MutableStateFlow(0)
     val currentPage: StateFlow<Int> = _currentPage.asStateFlow()
@@ -873,6 +882,9 @@ class ReaderViewModel(
                             )
                             pageAiCacheDao.upsertCache(updated)
                             aiRepository.recordCacheHit()
+                            aiRepository.reportProviderFallbackStatus(
+                                "অনলাইন AI কোটা পূর্ণ বা অফলাইন — Google ML Kit অফলাইন অনুবাদক ব্যবহার করা হচ্ছে।"
+                            )
                             _translationState.value = AiTaskState.Idle
                             if (preferences.value.bnAutoPlay && mlKitFallback.translatedText.isNotBlank()) {
                                 ttsManager.speakForLanguage(mlKitFallback.translatedText, targetTag, "page_tr_${page}")
@@ -1267,6 +1279,9 @@ class ReaderViewModel(
                         )
                         _activeLookup.value = item
                         prependHistory(item)
+                        aiRepository.reportProviderFallbackStatus(
+                            "অনলাইন AI কোটা পূর্ণ বা অফলাইন — Google ML Kit অফলাইন অনুবাদক ব্যবহার করা হচ্ছে।"
+                        )
                         _lookupState.value = AiTaskState.Idle
                         if (preferences.value.bnAutoPlay && item.translatedText.isNotBlank()) {
                             ttsManager.speakForLanguage(item.translatedText, targetTag, "lk_${item.id}")

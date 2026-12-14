@@ -206,10 +206,10 @@ class PdfBookSession(
                 throw e
             } catch (t: Throwable) {
                 if (renderer == null) {
-                    try { r?.close() } catch (_: Exception) {}
+                    try { r?.close() } catch (e: Exception) { Log.w(TAG, "PdfRenderer close failed after open error: ${e.message}", e) }
                 }
                 if (pfd == null) {
-                    try { fd?.close() } catch (_: Exception) {}
+                    try { fd?.close() } catch (e: Exception) { Log.w(TAG, "ParcelFileDescriptor close failed after open error: ${e.message}", e) }
                 }
                 Log.e(TAG, "Failed to open PdfRenderer for ${file.name}", t)
                 false
@@ -270,7 +270,7 @@ class PdfBookSession(
                 Log.e(TAG, "Failed to render page $pageIndex", t)
                 null
             } finally {
-                try { page?.close() } catch (_: Exception) {}
+                try { page?.close() } catch (e: Exception) { Log.w(TAG, "PdfRenderer.Page close failed for page $pageIndex: ${e.message}", e) }
             }
         }
     }
@@ -410,7 +410,7 @@ class PdfBookSession(
                 Log.w(TAG, "Temp OCR render failed on page $pageIndex", t)
                 null
             } finally {
-                try { page?.close() } catch (_: Exception) {}
+                try { page?.close() } catch (e: Exception) { Log.w(TAG, "Temp OCR PdfRenderer.Page close failed for page $pageIndex: ${e.message}", e) }
             }
         }
     }
@@ -507,13 +507,13 @@ class PdfBookSession(
         // Close native handles safely on shared cleanup scope after any in-flight lock completes
         closeScope.launch {
             renderMutex.withLock {
-                try { renderer?.close() } catch (_: Exception) {}
-                try { pfd?.close() } catch (_: Exception) {}
+                try { renderer?.close() } catch (e: Exception) { Log.w(TAG, "PdfRenderer close failed during session close: ${e.message}", e) }
+                try { pfd?.close() } catch (e: Exception) { Log.w(TAG, "ParcelFileDescriptor close failed during session close: ${e.message}", e) }
                 renderer = null
                 pfd = null
             }
             textMutex.withLock {
-                try { pdDocument?.close() } catch (_: Exception) {}
+                try { pdDocument?.close() } catch (e: Exception) { Log.w(TAG, "PDDocument close failed during session close: ${e.message}", e) }
                 pdDocument = null
             }
         }

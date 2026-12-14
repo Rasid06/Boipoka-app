@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -800,7 +802,7 @@ fun ReaderComfortControlsSheet(
                 modifier = Modifier.testTag("comfort_night_dimmer_slider")
             )
             Text(
-                text = "রাতে ফোনের সর্বনিম্ন ব্রাইটনেসের চেয়েও নরম ওয়ার্ম আলোতে পড়ার জন্য স্লাইডার বাড়ান।",
+                text = "রাতে ফোনের সর্বনিম্ন ব্রাইটনেসের চেয়েও নরম এবং আরামে পড়ার জন্য স্লাইডার বাড়ান।",
                 style = BanglaCaptionStyle,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -883,6 +885,7 @@ private fun ComfortToggleRow(
 /**
  * Feature 4: Reading Insights & 7-Day Weekly Bar Chart Card (rendered in Profile & Sync).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ReadingInsightsCard(
     recentSessions: List<ReadingSessionEntity>,
@@ -1042,17 +1045,22 @@ fun ReadingInsightsCard(
                     }
 
                     if (onSelectDailyReadingGoal != null) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             listOf(10, 15, 30, 45, 60).forEach { mins ->
                                 FilterChip(
                                     selected = goalTarget == mins,
                                     onClick = { onSelectDailyReadingGoal(mins) },
-                                    label = { Text("${mins}m") },
+                                    label = {
+                                        Text(
+                                            text = "${mins}m",
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    },
                                     modifier = Modifier.testTag("daily_goal_chip_$mins")
                                 )
                             }
@@ -1064,7 +1072,7 @@ fun ReadingInsightsCard(
             // 3 compact KPI tiles
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 InsightMiniTile(
                     label = "আজ পড়া",
@@ -1079,7 +1087,7 @@ fun ReadingInsightsCard(
                 InsightMiniTile(
                     label = "স্ট্রিক",
                     value = "$studyStreakDays দিন",
-                    modifier = Modifier.weight(0.75f)
+                    modifier = Modifier.weight(0.78f)
                 )
             }
 
@@ -1191,20 +1199,21 @@ private fun InsightMiniTile(
         modifier = modifier
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = value,
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                 color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
         }

@@ -62,6 +62,10 @@ class WordbookViewModel(
 
     val ttsState: StateFlow<TtsPlaybackState> = ttsManager.state
 
+    fun clearTtsError() {
+        ttsManager.clearError()
+    }
+
     val allPageCaches: StateFlow<List<PageAiCacheEntity>> =
         (pageAiCacheDao?.observeAllCaches() ?: flowOf(emptyList()))
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())

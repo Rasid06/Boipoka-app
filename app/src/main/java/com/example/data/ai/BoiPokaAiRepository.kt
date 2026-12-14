@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.util.Base64
 import android.util.Log
 import com.example.data.language.LanguageRegistry
+import com.example.data.language.OnDeviceMlKitTranslator
 import com.example.data.local.GlossaryEntity
 import com.example.data.local.TranslationCacheDao
 import com.example.data.local.TranslationCacheEntity
@@ -14,6 +15,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.FinishReason
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.QuotaExceededException
@@ -54,11 +56,12 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "BoiPokaAiRepo"
-internal const val MODEL_STANDARD = "gemini-4-hydrogen"
-internal const val MODEL_LITE = "gemini-3.5-flash-lite"
-internal const val MODEL_TTS = "gemini-3.8-flash-tts"
-internal const val MODEL_TTS_LITE = "gemini-3.8-flash-lite-tts"
-internal const val MODEL_TTS_PREVIEW_FALLBACK = "gemini-3.1-flash-tts-preview"
+internal const val MODEL_STANDARD = AiModelConstants.MODEL_GEMINI_STANDARD
+internal const val MODEL_FLASH = AiModelConstants.MODEL_GEMINI_FLASH
+internal const val MODEL_LITE = AiModelConstants.MODEL_GEMINI_LITE
+internal const val MODEL_TTS = AiModelConstants.MODEL_GEMINI_TTS
+internal const val MODEL_TTS_LITE = AiModelConstants.MODEL_GEMINI_TTS_LITE
+internal const val MODEL_TTS_PREVIEW_FALLBACK = AiModelConstants.MODEL_GEMINI_TTS_PREVIEW_FALLBACK
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 private const val AI_TIMEOUT_MS = 60_000L
@@ -335,8 +338,28 @@ class BoiPokaAiRepository(
     private val _perfMetrics = MutableStateFlow(AiPerfMetrics())
     val perfMetrics: StateFlow<AiPerfMetrics> = _perfMetrics.asStateFlow()
 
-    // Timed cooldowns for text models (prevents permanent session-long lockout on transient RPM 429s)
+    // Visible status when quota/429 triggers Gemini -> OpenRouter -> Offline ML Kit fallback
+    private val _providerFallbackStatus = MutableStateFlow<String?>(null)
+    val providerFallbackStatus: StateFlow<String?> = _providerFallbackStatus.asStateFlow()
+
+    fun clearProviderFallbackStatus() {
+        _providerFallbackStatus.value = null
+    }
+
+    fun reportProviderFallbackStatus(message: String?) {
+        _providerFallbackStatus.value = message
+    }
+
+    @Volatile
+    private var offlineTranslator: OnDeviceMlKitTranslator? = null
+
+    fun attachOfflineTranslator(translator: OnDeviceMlKitTranslator) {
+        offlineTranslator = translator
+    }
+
+    // Timed cooldowns & 404 tracking for text models
     private val textModelCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    internal val unavailableTextModels = ConcurrentHashMap.newKeySet<String>()
     private val unavailableTtsModels = ConcurrentHashMap.newKeySet<String>()
     // Timed cooldowns for TTS models (prevents permanent session-long offline lock on transient RPM 429s)
     private val ttsModelCooldownUntilMs = ConcurrentHashMap<String, Long>()
@@ -757,19 +780,45 @@ class BoiPokaAiRepository(
     }
 
     internal fun isMaxTokensError(t: Throwable): Boolean {
-        val combinedMessage = listOfNotNull(
-            t.message,
-            t.localizedMessage,
-            t.cause?.message,
-            t.cause?.localizedMessage
-        ).joinToString(" ").lowercase()
-        if (t is ResponseStoppedException) {
-            return combinedMessage.contains("max_tokens") ||
-                combinedMessage.contains("max tokens") ||
-                combinedMessage.isBlank()
+        val chainMessages = generateSequence(t) { it.cause }
+            .flatMap { listOfNotNull(it.message, it.localizedMessage).asSequence() }
+            .joinToString(" ")
+            .lowercase()
+        val stopped = generateSequence(t) { it.cause }
+            .filterIsInstance<ResponseStoppedException>()
+            .firstOrNull()
+        if (stopped != null) {
+            val hitMaxTokensReason = runCatching {
+                stopped.response.candidates.any { it.finishReason == FinishReason.MAX_TOKENS }
+            }.getOrDefault(false)
+            if (hitMaxTokensReason) return true
+            return chainMessages.contains("max_tokens") ||
+                chainMessages.contains("max tokens") ||
+                chainMessages.isBlank()
         }
-        return combinedMessage.contains("reason: max_tokens") ||
-            combinedMessage.contains("max_tokens")
+        return chainMessages.contains("reason: max_tokens") ||
+            chainMessages.contains("max_tokens") ||
+            chainMessages.contains("max tokens")
+    }
+
+    internal fun extractPartialTextFromResponseStopped(
+        e: ResponseStoppedException,
+        streamedBuffer: String
+    ): String {
+        val fromStream = streamedBuffer.trim()
+        val fromResponse = runCatching { e.response.text.orEmpty().trim() }.getOrDefault("")
+        return if (fromResponse.length > fromStream.length) fromResponse else fromStream
+    }
+
+    internal fun isSalvageablePartialOutput(text: String, expectsJson: Boolean): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isBlank()) return false
+        if (!expectsJson) return trimmed.length >= 220
+        val clean = extractCleanJsonObject(trimmed)
+        return runCatching {
+            JSONObject(clean)
+            true
+        }.getOrDefault(false)
     }
 
     internal fun formatFriendlyError(e: Exception, defaultMsg: String): Exception {
@@ -819,11 +868,14 @@ class BoiPokaAiRepository(
         5. Always honor any Mandatory Document Glossary terms verbatim.
     """.trimIndent()
 
-    private fun isFirebaseInitialized(): Boolean = try {
-        FirebaseApp.getInstance()
-        true
-    } catch (_: Throwable) {
-        false
+    private fun isFirebaseInitialized(): Boolean {
+        if (!isBuiltInAiAvailable()) return false
+        return try {
+            FirebaseApp.getInstance()
+            true
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun isFirebaseAppCheckOrInitError(e: Throwable): Boolean {
@@ -927,6 +979,70 @@ class BoiPokaAiRepository(
     }
 
     /**
+     * Quota fallback tier 2: when Built-in Gemini or Google Gemini BYOK hits HTTP 429 / quota limit,
+     * transparently try OpenRouter's free model if the user has configured an OpenRouter key.
+     */
+    internal suspend fun tryOpenRouterQuotaFallbackOrNull(
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float,
+        maxOutputTokens: Int,
+        expectJson: Boolean = false,
+        imageBitmap: Bitmap? = null
+    ): String? {
+        val store = byokStore ?: return null
+        val cfg = store.currentConfig()
+        val openRouterKey = store.getDecryptedOpenRouterKey().trim()
+        if (openRouterKey.isBlank()) return null
+        val modelId = cfg.openRouterModelId.ifBlank { AiModelConstants.DEFAULT_OPENROUTER_BYOK_MODEL }
+        val imageB64 = imageBitmap?.let { encodeBitmapToJpegBase64(it) }
+        return runCatching {
+            val text = ByokRestClient.generateWithOpenRouter(
+                apiKey = openRouterKey,
+                modelId = modelId,
+                systemInstruction = systemInstruction,
+                prompt = prompt,
+                temperature = temperature,
+                maxOutputTokens = maxOutputTokens.coerceAtMost(8192),
+                expectJson = expectJson,
+                imageJpegBase64 = imageB64
+            )
+            _providerFallbackStatus.value = "Gemini কোটা পূর্ণ — স্বয়ংক্রিয়ভাবে OpenRouter ফ্রি মডেলে ($modelId) সুইচ করা হয়েছে।"
+            text
+        }.onFailure { err ->
+            Log.w(TAG, "OpenRouter quota fallback failed: ${err.message}")
+        }.getOrNull()
+    }
+
+    /**
+     * Quota fallback tier 3: when Gemini and OpenRouter are both quota-limited, attempt offline
+     * ML Kit translation for supported language pairs and report a clear Bangla status.
+     */
+    suspend fun tryOfflineMlKitTranslationFallback(
+        sourceText: String,
+        sourceLanguage: String,
+        targetLanguage: String
+    ): String? {
+        val translator = offlineTranslator ?: return null
+        if (sourceText.isBlank()) return null
+        return runCatching {
+            val translated = translator.translateIfDownloaded(
+                text = sourceText,
+                sourceLanguage = sourceLanguage,
+                targetLanguage = targetLanguage
+            )?.translatedText
+            if (!translated.isNullOrBlank()) {
+                _providerFallbackStatus.value = "অনলাইন AI কোটা পূর্ণ — অফলাইন ML Kit অনুবাদক ব্যবহার করা হচ্ছে।"
+                translated
+            } else {
+                null
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Offline ML Kit quota fallback failed: ${err.message}")
+        }.getOrNull()
+    }
+
+    /**
      * Universal AI provider router for all translation, lookup, summary, scanner, chat, recap, and quiz features.
      * - When BYOK (Google Gemini or OpenRouter) is active, routes directly to BYOK without touching Firebase App Check.
      * - When Built-in Firebase AI is active and hits uninitialized Firebase or invalid App Check on a sideloaded APK,
@@ -985,6 +1101,17 @@ class BoiPokaAiRepository(
                 e
             }
 
+            if (cfg.mode == AiProviderMode.GOOGLE_GEMINI && isQuotaError(byokError)) {
+                tryOpenRouterQuotaFallbackOrNull(
+                    systemInstruction = systemInstruction,
+                    prompt = prompt,
+                    temperature = temperature,
+                    maxOutputTokens = maxOutputTokens,
+                    expectJson = expectJson,
+                    imageBitmap = imageBitmap
+                )?.let { return it }
+            }
+
             val isPermanentByokError = (byokError is ByokApiException && byokError.httpStatusCode in listOf(401, 402, 403, 404)) ||
                 !isRetryableRateLimitOrTransient(byokError)
             if (isPermanentByokError && cfg.autoFallbackToBuiltIn && isFirebaseInitialized()) {
@@ -1016,10 +1143,22 @@ class BoiPokaAiRepository(
         }
 
         return try {
-            builtInBlock()
+            val result = builtInBlock()
+            _providerFallbackStatus.value = null
+            result
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (isQuotaError(e)) {
+                tryOpenRouterQuotaFallbackOrNull(
+                    systemInstruction = systemInstruction,
+                    prompt = prompt,
+                    temperature = temperature,
+                    maxOutputTokens = maxOutputTokens,
+                    expectJson = expectJson,
+                    imageBitmap = imageBitmap
+                )?.let { return it }
+            }
             if (isFirebaseAppCheckOrInitError(e)) {
                 val savedFallback = trySavedByokFallbackOrNull(
                     systemInstruction = systemInstruction,
@@ -1047,18 +1186,34 @@ class BoiPokaAiRepository(
         fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
         block: suspend (GenerativeModel) -> T
     ): T {
-        if (!isFirebaseInitialized()) {
-            throw IllegalStateException(unconfiguredFirebaseAiMessage())
-        }
-        val order = if (preferLite) {
+        val candidates = if (preferLite) {
             listOf(MODEL_LITE to liteModel, MODEL_STANDARD to standardModel)
         } else {
             listOf(MODEL_STANDARD to standardModel, MODEL_LITE to liteModel)
         }
+        return executeWithModelChain(
+            candidates = candidates,
+            primaryTimeoutMs = primaryTimeoutMs,
+            fallbackTimeoutMs = fallbackTimeoutMs,
+            block = block
+        )
+    }
 
-        // Try non-cooldown models first, then fall back to the remaining model if needed
+    internal suspend fun <T> executeWithModelChain(
+        candidates: List<Pair<String, GenerativeModel>>,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        if (!isFirebaseInitialized()) {
+            throw IllegalStateException(unconfiguredFirebaseAiMessage())
+        }
+
+        // Skip models previously flagged 404/unavailable when alternatives exist, and deprioritize cooldown models
         val nowMs = System.currentTimeMillis()
-        val prioritized = order.sortedBy { (name, _) -> if (isTextModelOnCooldown(name, nowMs)) 1 else 0 }
+        val activePool = candidates.filter { (name, _) -> name !in unavailableTextModels }
+            .ifEmpty { candidates }
+        val prioritized = activePool.sortedBy { (name, _) -> if (isTextModelOnCooldown(name, nowMs)) 1 else 0 }
         var lastError: Exception? = null
 
         for ((index, pair) in prioritized.withIndex()) {
@@ -1086,6 +1241,14 @@ class BoiPokaAiRepository(
                 throw e
             } catch (e: Exception) {
                 lastError = e
+                if (isModelUnavailableError(e)) {
+                    unavailableTextModels.add(modelName)
+                    if (index < prioritized.lastIndex) {
+                        Log.w(TAG, "Model $modelName returned 404/unavailable; automatically falling back to next candidate", e)
+                        continue
+                    }
+                    throw e
+                }
                 if (isQuotaError(e)) {
                     recordTextModelQuotaCooldown(
                         modelName = modelName,
@@ -1483,6 +1646,14 @@ class BoiPokaAiRepository(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ByokApiException) {
+                if (cfg.mode == AiProviderMode.GOOGLE_GEMINI && isQuotaError(e)) {
+                    tryOpenRouterQuotaFallbackOrNull(
+                        systemInstruction = systemInstruction,
+                        prompt = prompt,
+                        temperature = temperature,
+                        maxOutputTokens = maxOutputTokens
+                    )?.let { return it }
+                }
                 val isPermanentByokError = e.httpStatusCode in listOf(401, 402, 403, 404)
                 if (isPermanentByokError && cfg.autoFallbackToBuiltIn && isFirebaseInitialized()) {
                     Log.w(TAG, "Summary BYOK ${cfg.mode.id} HTTP ${e.httpStatusCode}; falling back to Built-in AI")
@@ -1491,6 +1662,14 @@ class BoiPokaAiRepository(
                     throw e
                 }
             } catch (e: Exception) {
+                if (cfg.mode == AiProviderMode.GOOGLE_GEMINI && isQuotaError(e)) {
+                    tryOpenRouterQuotaFallbackOrNull(
+                        systemInstruction = systemInstruction,
+                        prompt = prompt,
+                        temperature = temperature,
+                        maxOutputTokens = maxOutputTokens
+                    )?.let { return it }
+                }
                 if (!isRetryableRateLimitOrTransient(e) && cfg.autoFallbackToBuiltIn && isFirebaseInitialized()) {
                     Log.w(TAG, "Summary BYOK ${cfg.mode.id} non-retryable error; falling back to Built-in AI", e)
                     runBuiltInSummaryModelCall(systemInstruction, prompt, preferDeepStandardModel, temperature, maxOutputTokens)
@@ -1507,10 +1686,20 @@ class BoiPokaAiRepository(
             )
         } else {
             try {
-                runBuiltInSummaryModelCall(systemInstruction, prompt, preferDeepStandardModel, temperature, maxOutputTokens)
+                val res = runBuiltInSummaryModelCall(systemInstruction, prompt, preferDeepStandardModel, temperature, maxOutputTokens)
+                _providerFallbackStatus.value = null
+                res
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (isQuotaError(e)) {
+                    tryOpenRouterQuotaFallbackOrNull(
+                        systemInstruction = systemInstruction,
+                        prompt = prompt,
+                        temperature = temperature,
+                        maxOutputTokens = maxOutputTokens
+                    )?.let { return it }
+                }
                 if (isFirebaseAppCheckOrInitError(e)) {
                     trySavedByokFallbackOrNull(
                         systemInstruction = systemInstruction,
@@ -1534,6 +1723,13 @@ class BoiPokaAiRepository(
         return output
     }
 
+    internal fun computeMaxTokensEscalationPlan(initialBudget: Int): List<Int> {
+        val step0 = initialBudget.coerceIn(1024, 16384)
+        val step1 = (step0 * 2).coerceIn(8192, 16384)
+        val step2 = 16384
+        return listOf(step0, step1, step2)
+    }
+
     private suspend fun runBuiltInSummaryModelCall(
         systemInstruction: String,
         prompt: String,
@@ -1549,7 +1745,6 @@ class BoiPokaAiRepository(
                 maxOutputTokens = maxOutputTokens
             )
         }
-        val initialBudget = maxOutputTokens.coerceIn(1024, 16384)
         val expectsJson = systemInstruction.contains("JSON", ignoreCase = true)
         val sysContent = systemInstruction.trim().takeIf { it.isNotBlank() }?.let { sys ->
             content { text(sys) }
@@ -1557,10 +1752,20 @@ class BoiPokaAiRepository(
 
         suspend fun invokeWithBudget(
             budget: Int,
+            forceLiteMinimal: Boolean,
             acceptPartialOnMaxTokens: Boolean
         ): String {
             val stdModel = Firebase.ai.generativeModel(
                 modelName = MODEL_STANDARD,
+                generationConfig = generationConfig {
+                    this.temperature = temperature
+                    this.maxOutputTokens = budget
+                    thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                },
+                systemInstruction = sysContent
+            )
+            val flashModel = Firebase.ai.generativeModel(
+                modelName = MODEL_FLASH,
                 generationConfig = generationConfig {
                     this.temperature = temperature
                     this.maxOutputTokens = budget
@@ -1577,10 +1782,14 @@ class BoiPokaAiRepository(
                 },
                 systemInstruction = sysContent
             )
-            return executeWithModelFallback(
-                preferLite = !preferDeepStandardModel,
-                standardModel = stdModel,
-                liteModel = liteModel,
+            val candidates = if (!preferDeepStandardModel || forceLiteMinimal) {
+                // Non-deep calls (e.g. Pass 1 beat sheets) prioritize MINIMAL-thinking Lite first
+                listOf(MODEL_LITE to liteModel, MODEL_FLASH to flashModel, MODEL_STANDARD to stdModel)
+            } else {
+                listOf(MODEL_STANDARD to stdModel, MODEL_FLASH to flashModel, MODEL_LITE to liteModel)
+            }
+            return executeWithModelChain(
+                candidates = candidates,
                 primaryTimeoutMs = 45_000L,
                 fallbackTimeoutMs = 55_000L
             ) { model ->
@@ -1590,16 +1799,16 @@ class BoiPokaAiRepository(
                         buffer.append(chunk.text.orEmpty())
                     }
                     val streamed = buffer.toString()
-                    if (streamed.isNotBlank()) return@executeWithModelFallback streamed
+                    if (streamed.isNotBlank()) return@executeWithModelChain streamed
                     // Fallback to unary call if stream yielded no text chunks
                     model.generateContent(prompt).text.orEmpty()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: ResponseStoppedException) {
-                    val partial = buffer.toString().trim()
-                    if (acceptPartialOnMaxTokens && isMaxTokensError(e) && partial.length >= 400) {
-                        Log.w(TAG, "Stream hit MAX_TOKENS at budget=$budget after ${partial.length} chars; returning accumulated output")
-                        return@executeWithModelFallback partial
+                    val partial = extractPartialTextFromResponseStopped(e, buffer.toString())
+                    if (acceptPartialOnMaxTokens && isMaxTokensError(e) && isSalvageablePartialOutput(partial, expectsJson)) {
+                        Log.w(TAG, "Stream hit MAX_TOKENS at budget=$budget after ${partial.length} chars; salvaging usable partial output")
+                        return@executeWithModelChain partial
                     }
                     throw e
                 } catch (e: UnknownException) {
@@ -1607,25 +1816,48 @@ class BoiPokaAiRepository(
                     // cleanly retry once using unary generateContent() on the same model before failing over.
                     Log.w(TAG, "Stream hit UnknownException (cause=${e.cause?.javaClass?.simpleName}: ${e.cause?.message}); retrying unary generateContent()")
                     currentCoroutineContext().ensureActive()
-                    model.generateContent(prompt).text.orEmpty()
+                    try {
+                        model.generateContent(prompt).text.orEmpty()
+                    } catch (stopped: ResponseStoppedException) {
+                        val partial = extractPartialTextFromResponseStopped(stopped, buffer.toString())
+                        if (acceptPartialOnMaxTokens && isMaxTokensError(stopped) && isSalvageablePartialOutput(partial, expectsJson)) {
+                            Log.w(TAG, "Unary retry hit MAX_TOKENS at budget=$budget; salvaging ${partial.length} chars")
+                            return@executeWithModelChain partial
+                        }
+                        throw stopped
+                    }
                 }
             }
         }
 
-        return try {
-            invokeWithBudget(budget = initialBudget, acceptPartialOnMaxTokens = false)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isMaxTokensError(e)) throw e
-            val escalatedBudget = if (initialBudget < 8192) 8192 else 16384
-            Log.w(TAG, "Summary model hit MAX_TOKENS at budget=$initialBudget; retrying with escalated budget=$escalatedBudget")
-            currentCoroutineContext().ensureActive()
-            invokeWithBudget(
-                budget = escalatedBudget,
-                acceptPartialOnMaxTokens = !expectsJson
-            )
+        // Up to 2 automatic escalations of maxOutputTokens (cap 16384); final attempt forces MINIMAL-thinking Lite and salvages usable partial text
+        val escalationBudgets = computeMaxTokensEscalationPlan(maxOutputTokens)
+        var lastError: Exception? = null
+        for ((escalationIdx, budget) in escalationBudgets.withIndex()) {
+            val isLastAttempt = escalationIdx == escalationBudgets.lastIndex
+            val forceLite = !preferDeepStandardModel || escalationIdx >= 2
+            try {
+                return invokeWithBudget(
+                    budget = budget,
+                    forceLiteMinimal = forceLite,
+                    acceptPartialOnMaxTokens = isLastAttempt
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (!isMaxTokensError(e) || isLastAttempt) {
+                    throw e
+                }
+                val nextBudget = escalationBudgets[escalationIdx + 1]
+                Log.w(
+                    TAG,
+                    "Built-in summary hit MAX_TOKENS on step ${escalationIdx + 1}/3 (budget=$budget); escalating to budget=$nextBudget"
+                )
+                currentCoroutineContext().ensureActive()
+            }
         }
+        throw lastError ?: IllegalStateException("Built-in summary generation failed.")
     }
 
     private val bookGradePdfModelStandard: GenerativeModel by lazy {

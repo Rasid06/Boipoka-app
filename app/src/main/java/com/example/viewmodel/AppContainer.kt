@@ -41,7 +41,9 @@ class AppContainer(context: Context) {
             cacheDir = appContext.filesDir,
             translationCacheDao = translationCacheDao,
             byokStore = byokProviderStore
-        )
+        ).also { repo ->
+            repo.attachOfflineTranslator(onDeviceTranslator)
+        }
     }
 
     private val ttsManagerLazy = lazy { BanglaTtsManager(appContext, aiRepository) }

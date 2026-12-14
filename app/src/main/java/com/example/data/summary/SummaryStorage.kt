@@ -128,6 +128,7 @@ class SummaryStorage(context: Context) {
 
     private val rootDir = File(context.applicationContext.filesDir, "full_book_summary_store")
     private val blueprintsDir = File(rootDir, "fullBookBlueprints").apply { mkdirs() }
+    private val beatSheetsDir = File(rootDir, "fullBookBeatSheets").apply { mkdirs() }
     private val summariesDir = File(rootDir, "fullBookSummaries").apply { mkdirs() }
 
     companion object {
@@ -198,6 +199,72 @@ class SummaryStorage(context: Context) {
         runCatching { blueprintFile(bookId).delete() }
         legacyBlueprintFiles(bookId).forEach { legacy ->
             runCatching { legacy.delete() }
+        }
+        deleteBeatSheetBatches(bookId)
+    }
+
+    private fun beatSheetBookDir(bookId: String): File =
+        File(beatSheetsDir, "bs_v${CURRENT_SCHEMA_VERSION}_${hashKey(bookId.trim())}")
+
+    /**
+     * Atomically persists a single completed Pass 1 beat sheet batch to disk so
+     * Resume or process restart skips already-completed batches with zero wasted API calls.
+     */
+    suspend fun saveBeatSheetBatch(
+        bookId: String,
+        totalPages: Int,
+        batchIndex: Int,
+        content: String
+    ) = withContext(Dispatchers.IO) {
+        val dir = beatSheetBookDir(bookId).apply { mkdirs() }
+        val payload = JSONObject().apply {
+            put("schemaVersion", CURRENT_SCHEMA_VERSION)
+            put("bookId", bookId.trim())
+            put("totalPages", totalPages)
+            put("batchIndex", batchIndex)
+            put("content", content)
+            put("updatedAtMillis", System.currentTimeMillis())
+        }.toString()
+        writeAtomic(File(dir, "batch_${batchIndex}.json"), payload)
+    }
+
+    /**
+     * Loads all previously completed Pass 1 beat sheet batches for [bookId] matching [totalPages].
+     */
+    suspend fun loadBeatSheetBatches(
+        bookId: String,
+        totalPages: Int
+    ): Map<Int, String> = withContext(Dispatchers.IO) {
+        val dir = beatSheetBookDir(bookId)
+        if (!dir.exists() || !dir.isDirectory) return@withContext emptyMap()
+        val out = linkedMapOf<Int, String>()
+        dir.listFiles()
+            ?.filter { it.isFile && it.name.startsWith("batch_") && it.name.endsWith(".json") }
+            ?.forEach { file ->
+                runCatching {
+                    val obj = JSONObject(file.readText(Charsets.UTF_8))
+                    val schema = obj.optInt("schemaVersion", 0)
+                    val pages = obj.optInt("totalPages", -1)
+                    val idx = obj.optInt("batchIndex", -1)
+                    val content = obj.optString("content", "")
+                    if (schema >= CURRENT_SCHEMA_VERSION && pages == totalPages && idx >= 0 && content.isNotBlank()) {
+                        out[idx] = content
+                    }
+                }.onFailure {
+                    Log.w(STORAGE_TAG, "Skipping corrupt beat sheet file ${file.name}: ${it.message}")
+                }
+            }
+        out
+    }
+
+    suspend fun deleteBeatSheetBatches(bookId: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = beatSheetBookDir(bookId)
+            if (dir.exists()) {
+                dir.deleteRecursively()
+            }
+        }.onFailure {
+            Log.w(STORAGE_TAG, "Failed to delete beat sheets for $bookId: ${it.message}")
         }
     }
 

@@ -17,12 +17,15 @@ import com.example.R
 object BanglaPdfConversionBridge {
     @Volatile
     var onCancelRequested: (() -> Unit)? = null
+
+    @Volatile
+    var onTimeoutRequested: (() -> Unit)? = null
 }
 
 /**
  * Google Play-compliant Foreground `dataSync` Service keeping long-running (up to 500-page)
  * English-to-Bangla PDF conversions alive when the user locks the screen or switches apps,
- * with a live progress bar notification and one-tap Stop action.
+ * with a live progress bar notification, one-tap Stop action, and API 35+/36 `onTimeout()` handling.
  */
 class BanglaPdfConversionService : Service() {
 
@@ -55,10 +58,77 @@ class BanglaPdfConversionService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            android.util.Log.w(TAG, "Failed to enter foreground dataSync state: ${t.message}", t)
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    /**
+     * Android 15+ (API 35+, targetSdk 36) mandatory `dataSync` foreground service timeout handler.
+     * Saves the conversion checkpoint, stops the foreground service promptly, and posts a
+     * non-ongoing notification prompting the user to reopen and resume conversion.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleServiceTimeout(startId, fgsType)
+    }
+
+    override fun onTimeout(startId: Int) {
+        handleServiceTimeout(startId, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+    }
+
+    internal fun handleServiceTimeout(startId: Int, fgsType: Int = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) {
+        android.util.Log.w(TAG, "dataSync foreground service timed out (startId=$startId, fgsType=$fgsType); saving checkpoint and stopping.")
+        try {
+            val timeoutHandler = BanglaPdfConversionBridge.onTimeoutRequested
+            if (timeoutHandler != null) {
+                timeoutHandler.invoke()
+            } else {
+                BanglaPdfConversionBridge.onCancelRequested?.invoke()
+            }
+        } catch (t: Throwable) {
+            android.util.Log.w(TAG, "Error invoking timeout checkpoint callback: ${t.message}", t)
+        }
+        postTimeoutResumeNotification()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (t: Throwable) {
+            android.util.Log.w(TAG, "stopForeground failed during onTimeout: ${t.message}", t)
+        }
+        stopSelf(startId)
+    }
+
+    private fun postTimeoutResumeNotification() {
+        try {
+            ensureChannel()
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val contentPi = PendingIntent.getActivity(
+                this,
+                512,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val resumeNotification = NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_boipoka_notify)
+                .setContentTitle("AI PDF রূপান্তর বিরতিতে আছে")
+                .setContentText("ব্যাকগ্রাউন্ড সময়সীমা শেষ হয়েছে। অগ্রগতি সংরক্ষিত আছে — অ্যাপ খুলে আবার চালু (Resume) করুন।")
+                .setStyle(
+                    NotificationCompat.BigTextStyle().bigText(
+                        "অ্যান্ড্রয়েড ব্যাকগ্রাউন্ড সময়সীমা শেষ হওয়ায় PDF রূপান্তর নিরাপদে থামানো হয়েছে। সম্পন্ন হওয়া সব পাতা সংরক্ষিত আছে — BoiPoka Studio খুলে এক ট্যাপেই আবার চালু (Resume) করুন।"
+                    )
+                )
+                .setContentIntent(contentPi)
+                .setAutoCancel(true)
+                .setOngoing(false)
+                .build()
+            nm.notify(NOTIFICATION_ID_TIMEOUT, resumeNotification)
+        } catch (t: Throwable) {
+            android.util.Log.w(TAG, "Failed to post timeout resume notification: ${t.message}", t)
+        }
     }
 
     private fun ensureChannel() {
@@ -114,8 +184,10 @@ class BanglaPdfConversionService : Service() {
     }
 
     companion object {
+        private const val TAG = "BanglaPdfConvService"
         const val CHANNEL_ID = "boipoka_bangla_pdf_converter"
         const val NOTIFICATION_ID = 4301
+        const val NOTIFICATION_ID_TIMEOUT = 4305
         const val ACTION_CANCEL = "com.example.action.CANCEL_BANGLA_PDF_CONVERT"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_DETAIL = "extra_detail"
@@ -144,12 +216,16 @@ class BanglaPdfConversionService : Service() {
                 } else {
                     context.startService(intent)
                 }
+            }.onFailure { t ->
+                android.util.Log.w(TAG, "Failed to start/update BanglaPdfConversionService: ${t.message}", t)
             }
         }
 
         fun stop(context: Context) {
             runCatching {
                 context.stopService(Intent(context, BanglaPdfConversionService::class.java))
+            }.onFailure { t ->
+                android.util.Log.w(TAG, "Failed to stop BanglaPdfConversionService: ${t.message}", t)
             }
         }
     }

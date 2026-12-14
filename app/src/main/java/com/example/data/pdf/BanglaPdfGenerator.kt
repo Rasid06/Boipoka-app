@@ -742,7 +742,11 @@ object BanglaPdfGenerator {
             Log.w(TAG, "Native Android PdfDocument batch render fallback triggered: ${t.message}")
             0
         } finally {
-            try { doc?.close() } catch (_: Throwable) {}
+            try {
+                doc?.close()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to close PdfDocument cleanly: ${t.message}", t)
+            }
         }
     }
 

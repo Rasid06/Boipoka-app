@@ -568,6 +568,10 @@ class LibraryViewModel(
         ttsManager.stop()
     }
 
+    fun clearTtsError() {
+        ttsManager.clearError()
+    }
+
     fun importPdf(uri: Uri, onImported: (String) -> Unit = {}) {
         viewModelScope.launch {
             _importingPdf.value = true

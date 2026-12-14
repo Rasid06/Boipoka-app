@@ -183,11 +183,17 @@ class BanglaPdfConversionEngine(
     private var activeJob: Job? = null
     @Volatile
     private var lastConfig: BanglaPdfConversionConfig? = null
+    @Volatile
+    private var pausedByServiceTimeout: Boolean = false
 
     init {
         runCatching { PDFBoxResourceLoader.init(appContext) }
+            .onFailure { t -> Log.w(TAG, "PDFBoxResourceLoader.init failed: ${t.message}", t) }
         BanglaPdfConversionBridge.onCancelRequested = {
             pauseOrCancelConversion()
+        }
+        BanglaPdfConversionBridge.onTimeoutRequested = {
+            pauseForServiceTimeout()
         }
     }
 
@@ -266,6 +272,7 @@ class BanglaPdfConversionEngine(
         val totalJobPages = (config.endPageOneBased - config.startPageOneBased + 1).coerceAtLeast(1)
         val targetPdfLabel = targetLanguagePdfBadge(targetCanon)
 
+        pausedByServiceTimeout = false
         activeJob?.cancel()
         val nowMs = System.currentTimeMillis()
         activeJob = scope.launch {
@@ -297,16 +304,18 @@ class BanglaPdfConversionEngine(
             try {
                 runConversionPipeline(config, totalJobPages)
             } catch (_: CancellationException) {
-                val cur = _state.value
-                _state.update {
-                    it.copy(
-                        phase = BanglaConversionPhase.PAUSED,
-                        isRateLimitRetrying = false,
-                        retryCountdownSeconds = 0,
-                        statusDetail = "বিরতি দেওয়া হয়েছে (${cur.completedPages}/${cur.totalPagesInJob} পাতা সেভ আছে — যেকোনো সময় রিজিউম করা যাবে)"
-                    )
+                if (!pausedByServiceTimeout) {
+                    val cur = _state.value
+                    _state.update {
+                        it.copy(
+                            phase = BanglaConversionPhase.PAUSED,
+                            isRateLimitRetrying = false,
+                            retryCountdownSeconds = 0,
+                            statusDetail = "বিরতি দেওয়া হয়েছে (${cur.completedPages}/${cur.totalPagesInJob} পাতা সেভ আছে — যেকোনো সময় রিজিউম করা যাবে)"
+                        )
+                    }
+                    BanglaPdfConversionService.stop(appContext)
                 }
-                BanglaPdfConversionService.stop(appContext)
             } catch (t: Throwable) {
                 Log.e(TAG, "PDF conversion ($sourceCanon->$targetCanon) failed", t)
                 _state.update {
@@ -329,9 +338,30 @@ class BanglaPdfConversionEngine(
     }
 
     fun pauseOrCancelConversion() {
+        pausedByServiceTimeout = false
         activeJob?.cancel()
         activeJob = null
         BanglaPdfConversionService.stop(appContext)
+    }
+
+    /**
+     * Invoked from [BanglaPdfConversionService.onTimeout] when Android's `dataSync` FGS
+     * runtime limit is reached. All translated pages are already persisted in `pageAiCacheDao`;
+     * cancels the running coroutine cleanly and leaves state resumable.
+     */
+    fun pauseForServiceTimeout() {
+        pausedByServiceTimeout = true
+        activeJob?.cancel()
+        activeJob = null
+        _state.update { current ->
+            current.copy(
+                phase = BanglaConversionPhase.PAUSED,
+                isRateLimitRetrying = false,
+                retryCountdownSeconds = 0,
+                statusDetail = "ব্যাকগ্রাউন্ড সময়সীমা শেষ — সম্পন্ন হওয়া ${current.completedPages} পাতা সংরক্ষিত আছে। Resume চাপলেই বাকি অংশ শুরু হবে।",
+                errorMessage = null
+            )
+        }
     }
 
     fun resetStateIfIdle() {

@@ -45,17 +45,9 @@ object ByokRestClient {
     private const val MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
     internal const val MAX_AUDIO_RESPONSE_BYTES = 4 * 1024 * 1024
 
-    internal val GEMINI_404_FALLBACK_MODELS = listOf(
-        "gemini-3.8-flash",
-        "gemini-4-hydrogen",
-        "gemini-3.5-flash-lite"
-    )
+    internal val GEMINI_404_FALLBACK_MODELS = AiModelConstants.GEMINI_BYOK_404_FALLBACK_MODELS
 
-    internal val GEMINI_BYOK_TTS_MODELS = listOf(
-        MODEL_TTS,
-        MODEL_TTS_LITE,
-        MODEL_TTS_PREVIEW_FALLBACK
-    )
+    internal val GEMINI_BYOK_TTS_MODELS = AiModelConstants.GEMINI_TTS_FALLBACK_CHAIN
 
     suspend fun generateWithGoogleGemini(
         apiKey: String,
@@ -696,8 +688,8 @@ object ByokRestClient {
                     formatModelDisplayName(safeId)
                 }
                 val badge = when {
-                    lower == "gemini-4-hydrogen" -> "Book-Grade"
-                    lower == "gemini-3.8-flash" -> "Free Tier"
+                    lower == AiModelConstants.MODEL_GEMINI_STANDARD -> "Book-Grade"
+                    lower == AiModelConstants.MODEL_GEMINI_FLASH -> "Free Tier"
                     lower.contains("lite") -> "Ultra Fast"
                     lower.startsWith("gemini-4") -> "Gen 4"
                     lower.startsWith("gemini-3.8") || lower.startsWith("gemini-3.5") -> "Live"
@@ -716,9 +708,9 @@ object ByokRestClient {
     private fun geminiModelSortRank(modelId: String): Int {
         val lower = modelId.lowercase()
         return when {
-            lower == "gemini-4-hydrogen" -> 0
-            lower == "gemini-3.8-flash" -> 1
-            lower == "gemini-3.5-flash-lite" -> 2
+            lower == AiModelConstants.MODEL_GEMINI_STANDARD -> 0
+            lower == AiModelConstants.MODEL_GEMINI_FLASH -> 1
+            lower == AiModelConstants.MODEL_GEMINI_LITE -> 2
             lower.startsWith("gemini-4") -> 3
             lower.startsWith("gemini-3.8") -> 4
             lower.startsWith("gemini-3.5") -> 5

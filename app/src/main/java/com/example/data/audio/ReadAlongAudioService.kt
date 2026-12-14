@@ -16,11 +16,14 @@ import android.os.IBinder
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import com.example.MainActivity
 import com.example.R
+
+private const val TAG = "ReadAlongAudioService"
 
 /**
  * Bridge connecting the foreground media notification, Bluetooth MediaSession hardware keys,
@@ -73,6 +76,8 @@ class ReadAlongAudioService : Service() {
         runCatching {
             mediaSession?.isActive = false
             mediaSession?.release()
+        }.onFailure { t ->
+            Log.w(TAG, "Failed to release MediaSession during onDestroy: ${t.message}", t)
         }
         mediaSession = null
         super.onDestroy()
@@ -109,6 +114,8 @@ class ReadAlongAudioService : Service() {
             })
             session.isActive = true
             mediaSession = session
+        }.onFailure { t ->
+            Log.w(TAG, "Failed to initialize MediaSessionCompat: ${t.message}", t)
         }
     }
 
@@ -123,12 +130,15 @@ class ReadAlongAudioService : Service() {
                 ContextCompat.RECEIVER_NOT_EXPORTED
             )
             noisyReceiverRegistered = true
+        }.onFailure { t ->
+            Log.w(TAG, "Failed to register AUDIO_BECOMING_NOISY receiver: ${t.message}", t)
         }
     }
 
     private fun unregisterBecomingNoisyReceiver() {
         if (!noisyReceiverRegistered) return
         runCatching { unregisterReceiver(becomingNoisyReceiver) }
+            .onFailure { t -> Log.w(TAG, "Failed to unregister AUDIO_BECOMING_NOISY receiver: ${t.message}", t) }
         noisyReceiverRegistered = false
     }
 
@@ -157,6 +167,8 @@ class ReadAlongAudioService : Service() {
                 .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, "BoiPoka Studio Audiobook")
                 .build()
             session.setMetadata(metadata)
+        }.onFailure { t ->
+            Log.w(TAG, "Failed to update MediaSession playback state/metadata: ${t.message}", t)
         }
     }
 
@@ -212,7 +224,8 @@ class ReadAlongAudioService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to enter foreground mediaPlayback state: ${t.message}", t)
             stopSelf()
         }
         return START_NOT_STICKY
@@ -331,12 +344,16 @@ class ReadAlongAudioService : Service() {
                 } else {
                     context.startService(intent)
                 }
+            }.onFailure { t ->
+                Log.w(TAG, "Failed to start/update ReadAlongAudioService: ${t.message}", t)
             }
         }
 
         fun stop(context: Context) {
             runCatching {
                 context.stopService(Intent(context, ReadAlongAudioService::class.java))
+            }.onFailure { t ->
+                Log.w(TAG, "Failed to stop ReadAlongAudioService: ${t.message}", t)
             }
         }
     }

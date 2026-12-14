@@ -387,16 +387,17 @@ internal fun AdvancedDeveloperSectionContent(
             .fillMaxWidth()
             .testTag("developer_diagnostics_panel")
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            SettingsMetricRow("Application ID", BuildConfig.APPLICATION_ID)
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SettingsMetricRow("Application ID", BuildConfig.APPLICATION_ID, stackValue = true)
             SettingsMetricRow("Version", "${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})")
             SettingsMetricRow("Build Type", if (BuildConfig.DEBUG) "DEBUG" else "RELEASE")
             SettingsMetricRow("Android SDK", "API ${Build.VERSION.SDK_INT} (minSdk 24)")
-            SettingsMetricRow("AI Primary / Lite", "$MODEL_STANDARD / $MODEL_LITE")
-            SettingsMetricRow("AI TTS Model", MODEL_TTS)
+            SettingsMetricRow("AI Primary / Lite", "$MODEL_STANDARD / $MODEL_LITE", stackValue = true)
+            SettingsMetricRow("AI TTS Model", MODEL_TTS, stackValue = true)
             SettingsMetricRow(
                 "App Check Provider",
-                if (BuildConfig.DEBUG) "DebugAppCheckProviderFactory" else "RecaptchaAppCheckProviderFactory"
+                if (BuildConfig.DEBUG) "DebugAppCheckProviderFactory" else "RecaptchaAppCheckProviderFactory",
+                stackValue = true
             )
         }
     }

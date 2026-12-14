@@ -348,8 +348,8 @@ class ByokProviderStore(context: Context) {
         private const val KEY_OPENROUTER_MASKED = "openrouter_key_masked"
         private const val KEY_OPENROUTER_MODEL = "openrouter_model_id"
 
-        const val DEFAULT_GEMINI_BYOK_MODEL = "gemini-3.8-flash"
-        const val DEFAULT_OPENROUTER_BYOK_MODEL = "openrouter/free"
+        const val DEFAULT_GEMINI_BYOK_MODEL = AiModelConstants.DEFAULT_GEMINI_BYOK_MODEL
+        const val DEFAULT_OPENROUTER_BYOK_MODEL = AiModelConstants.DEFAULT_OPENROUTER_BYOK_MODEL
 
         const val GEMINI_KEY_GUIDE_URL = "https://aistudio.google.com/apikey"
         const val OPENROUTER_KEY_GUIDE_URL = "https://openrouter.ai/keys"
@@ -357,15 +357,15 @@ class ByokProviderStore(context: Context) {
         private val SAFE_MODEL_ID_REGEX = Regex("^[a-zA-Z0-9._:/-]{2,120}$")
 
         val GEMINI_MODEL_PRESETS = listOf(
-            ByokModelPreset("gemini-4-hydrogen", "Gemini 4 Hydrogen", "Book-Grade"),
-            ByokModelPreset("gemini-3.8-flash", "Gemini 3.8 Flash", "Free Tier"),
-            ByokModelPreset("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", "Ultra Fast")
+            ByokModelPreset(AiModelConstants.MODEL_GEMINI_STANDARD, "Gemini 4 Hydrogen", "Book-Grade"),
+            ByokModelPreset(AiModelConstants.MODEL_GEMINI_FLASH, "Gemini 3.8 Flash", "Free Tier"),
+            ByokModelPreset(AiModelConstants.MODEL_GEMINI_LITE, "Gemini 3.5 Flash-Lite", "Ultra Fast")
         )
 
         val OPENROUTER_FREE_MODEL_PRESETS = listOf(
-            ByokModelPreset("openrouter/free", "Auto Free Router", "Always Works"),
-            ByokModelPreset("deepseek/deepseek-chat-v3-0324:free", "DeepSeek V3", "Free"),
-            ByokModelPreset("meta-llama/llama-3.3-70b-instruct:free", "Llama 3.3 70B", "Free")
+            ByokModelPreset(AiModelConstants.DEFAULT_OPENROUTER_BYOK_MODEL, "Auto Free Router", "Always Works"),
+            ByokModelPreset(AiModelConstants.MODEL_OPENROUTER_DEEPSEEK_FREE, "DeepSeek V3", "Free"),
+            ByokModelPreset(AiModelConstants.MODEL_OPENROUTER_LLAMA_FREE, "Llama 3.3 70B", "Free")
         )
 
         /**
@@ -386,7 +386,7 @@ class ByokProviderStore(context: Context) {
                 AiProviderMode.GOOGLE_GEMINI -> {
                     val bare = lower.removePrefix("models/")
                     when {
-                        bare.startsWith("gemini-2.5-flash-lite") -> "gemini-3.5-flash-lite"
+                        bare.startsWith("gemini-2.5-flash-lite") -> AiModelConstants.MODEL_GEMINI_LITE
                         bare.startsWith("gemini-2.0") ||
                             bare.startsWith("gemini-2.5") ||
                             bare.startsWith("gemini-1.5") ||

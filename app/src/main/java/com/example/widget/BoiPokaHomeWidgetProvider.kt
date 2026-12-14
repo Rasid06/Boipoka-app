@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import android.widget.RemoteViews
 import com.example.MainActivity
 import com.example.R
@@ -37,8 +38,8 @@ class BoiPokaHomeWidgetProvider : AppWidgetProvider() {
                     val views = buildRemoteViews(context, snapshot)
                     appWidgetManager.updateAppWidget(widgetId, views)
                 }
-            } catch (_: Exception) {
-                // Keep previous widget views safely on transient errors
+            } catch (e: Exception) {
+                Log.w(WIDGET_TAG, "Widget update failed; keeping previous views: ${e.message}", e)
             } finally {
                 pendingResult.finish()
             }
@@ -54,6 +55,7 @@ class BoiPokaHomeWidgetProvider : AppWidgetProvider() {
     )
 
     companion object {
+        private const val WIDGET_TAG = "BoiPokaHomeWidget"
         private val FALLBACK_WORDS = listOf(
             "Ephemeral" to "ক্ষণস্থায়ী, অল্পকাল স্থায়ী",
             "Serendipity" to "অপ্রত্যাশিত সৌভাগ্যজনক আবিষ্কার",
@@ -134,7 +136,9 @@ class BoiPokaHomeWidgetProvider : AppWidgetProvider() {
                     }
                     context.sendBroadcast(intent)
                 }
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                Log.w(WIDGET_TAG, "Widget refresh broadcast failed: ${e.message}", e)
+            }
         }
 
         /**
@@ -149,7 +153,8 @@ class BoiPokaHomeWidgetProvider : AppWidgetProvider() {
                 if (!manager.isRequestPinAppWidgetSupported) return false
                 val provider = ComponentName(context, BoiPokaHomeWidgetProvider::class.java)
                 manager.requestPinAppWidget(provider, null, null)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w(WIDGET_TAG, "Pin widget request failed: ${e.message}", e)
                 false
             }
         }

@@ -66,6 +66,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import android.net.Uri
@@ -102,6 +103,7 @@ fun FlashcardScreen(
     val session by viewModel.session.collectAsStateWithLifecycle()
     val studyPrefs by viewModel.studyPreferences.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
+    val ttsState by viewModel.ttsState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -120,6 +122,13 @@ fun FlashcardScreen(
         statusMessage?.let {
             snackbarHostState.showSnackbar(it)
             viewModel.clearStatusMessage()
+        }
+    }
+
+    LaunchedEffect(ttsState.errorMessage) {
+        ttsState.errorMessage?.let { errMsg ->
+            snackbarHostState.showSnackbar(errMsg)
+            viewModel.clearTtsError()
         }
     }
 
@@ -441,19 +450,31 @@ private fun FlashcardLobbyView(
                         OutlinedButton(
                             onClick = onExportAnki,
                             enabled = allWords.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("export_anki_tsv_button")
                         ) {
-                            Text("Export Anki (.tsv)", maxLines = 1)
+                            Text(
+                                text = "Export (.tsv)",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         OutlinedButton(
                             onClick = onImportAnki,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("import_anki_csv_button")
                         ) {
-                            Text("Import TSV/CSV", maxLines = 1)
+                            Text(
+                                text = "Import TSV",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }

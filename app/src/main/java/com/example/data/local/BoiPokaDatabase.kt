@@ -19,7 +19,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         BookChatMessageEntity::class
     ],
     version = 10,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class BoiPokaDatabase : RoomDatabase() {
     abstract fun bookDao(): BookDao
@@ -35,14 +35,33 @@ abstract class BoiPokaDatabase : RoomDatabase() {
         @Volatile
         private var instance: BoiPokaDatabase? = null
 
-        val MIGRATION_2_3 = object : Migration(2, 3) {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
-                    "ALTER TABLE books ADD COLUMN coverThumbnailPath TEXT NOT NULL DEFAULT ''"
+                    """
+                    CREATE TABLE IF NOT EXISTS `glossary_entries` (
+                        `id` TEXT NOT NULL,
+                        `documentId` TEXT NOT NULL,
+                        `sourceTerm` TEXT NOT NULL,
+                        `targetTerm` TEXT NOT NULL,
+                        `sourceLanguage` TEXT NOT NULL,
+                        `targetLanguage` TEXT NOT NULL,
+                        `notes` TEXT NOT NULL,
+                        `approved` INTEGER NOT NULL,
+                        `locked` INTEGER NOT NULL,
+                        `updatedAtMillis` INTEGER NOT NULL,
+                        `pendingSync` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
                 )
-                db.execSQL(
-                    "ALTER TABLE page_ai_cache ADD COLUMN glossaryHash TEXT NOT NULL DEFAULT 'default'"
-                )
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfMissing(db, "books", "coverThumbnailPath", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "page_ai_cache", "glossaryHash", "TEXT NOT NULL DEFAULT 'default'")
             }
         }
 
@@ -184,25 +203,48 @@ abstract class BoiPokaDatabase : RoomDatabase() {
             }
         }
 
+        private fun addColumnIfMissing(
+            db: SupportSQLiteDatabase,
+            table: String,
+            column: String,
+            definition: String
+        ) {
+            var exists = false
+            db.query("PRAGMA table_info(`$table`)").use { cursor ->
+                val nameIdx = cursor.getColumnIndex("name")
+                while (cursor.moveToNext()) {
+                    if (nameIdx >= 0 && cursor.getString(nameIdx).equals(column, ignoreCase = true)) {
+                        exists = true
+                        break
+                    }
+                }
+            }
+            if (!exists) {
+                db.execSQL("ALTER TABLE `$table` ADD COLUMN `$column` $definition")
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6,
+            MIGRATION_6_7,
+            MIGRATION_7_8,
+            MIGRATION_8_9,
+            MIGRATION_9_10
+        )
+
         fun getInstance(context: Context): BoiPokaDatabase {
             return instance ?: synchronized(this) {
-                @Suppress("DEPRECATION")
                 instance ?: Room.databaseBuilder(
                     context.applicationContext,
                     BoiPokaDatabase::class.java,
                     "boipoka_studio_v9.db"
                 )
-                    .addMigrations(
-                        MIGRATION_2_3,
-                        MIGRATION_3_4,
-                        MIGRATION_4_5,
-                        MIGRATION_5_6,
-                        MIGRATION_6_7,
-                        MIGRATION_7_8,
-                        MIGRATION_8_9,
-                        MIGRATION_9_10
-                    )
-                    .fallbackToDestructiveMigration()
+                    .addMigrations(*ALL_MIGRATIONS)
+                    .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                     .build()
                     .also { instance = it }
             }

@@ -96,6 +96,7 @@ fun WordbookScreen(
     val aiLoading by viewModel.aiDefineLoading.collectAsStateWithLifecycle()
     val aiError by viewModel.aiDefineError.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
+    val ttsState by viewModel.ttsState.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showAddDialog by remember { mutableStateOf(false) }
@@ -105,6 +106,13 @@ fun WordbookScreen(
         statusMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             viewModel.clearMessages()
+        }
+    }
+
+    LaunchedEffect(ttsState.errorMessage) {
+        ttsState.errorMessage?.let { errMsg ->
+            snackbarHostState.showSnackbar(errMsg)
+            viewModel.clearTtsError()
         }
     }
 
@@ -134,7 +142,7 @@ fun WordbookScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .widthIn(max = 760.dp),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 112.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 item {

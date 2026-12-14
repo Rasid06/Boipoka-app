@@ -9,12 +9,19 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.Locale
+
+private const val REMINDER_TAG = "ReadingReminder"
 
 /**
  * Schedules a gentle daily reading habit reminder using AlarmManager.setInexactRepeating
@@ -22,8 +29,8 @@ import java.util.Locale
  */
 object ReadingReminderScheduler {
     const val CHANNEL_ID = "boipoka_daily_reminder"
-    const val NOTIFICATION_ID = 4301
-    private const val REQUEST_CODE = 4301
+    const val NOTIFICATION_ID = 4401
+    private const val REQUEST_CODE = 4401
 
     fun scheduleDailyReminder(context: Context, hourOfDay: Int, minute: Int) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
@@ -37,17 +44,45 @@ object ReadingReminderScheduler {
                 add(Calendar.DAY_OF_YEAR, 1)
             }
         }
-        alarmManager.setInexactRepeating(
-            AlarmManager.RTC_WAKEUP,
-            triggerCal.timeInMillis,
-            AlarmManager.INTERVAL_DAY,
-            pi
-        )
+        try {
+            alarmManager.setInexactRepeating(
+                AlarmManager.RTC_WAKEUP,
+                triggerCal.timeInMillis,
+                AlarmManager.INTERVAL_DAY,
+                pi
+            )
+        } catch (t: Throwable) {
+            Log.w(REMINDER_TAG, "Failed to schedule daily reading reminder alarm: ${t.message}", t)
+        }
     }
 
     fun cancelDailyReminder(context: Context) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        alarmManager.cancel(buildPendingIntent(context))
+        try {
+            alarmManager.cancel(buildPendingIntent(context))
+        } catch (t: Throwable) {
+            Log.w(REMINDER_TAG, "Failed to cancel daily reading reminder alarm: ${t.message}", t)
+        }
+    }
+
+    /**
+     * Reads saved reminder preferences from DataStore and reschedules the repeating alarm
+     * if daily reading reminders are enabled (used after device reboot or app update).
+     */
+    suspend fun rescheduleIfEnabled(context: Context): Boolean {
+        val prefs = try {
+            UserPreferencesRepository(context.applicationContext).preferences.first()
+        } catch (t: Throwable) {
+            Log.w(REMINDER_TAG, "Failed to read reminder prefs during reschedule: ${t.message}", t)
+            return false
+        }
+        return if (prefs.dailyReminderEnabled) {
+            scheduleDailyReminder(context.applicationContext, prefs.dailyReminderHour, prefs.dailyReminderMinute)
+            true
+        } else {
+            cancelDailyReminder(context.applicationContext)
+            false
+        }
     }
 
     fun formatTime12Hour(hourOfDay: Int, minute: Int): String {
@@ -62,7 +97,7 @@ object ReadingReminderScheduler {
         return String.format(Locale.US, "%d:%02d %s", h12, m, amPm)
     }
 
-    private fun buildPendingIntent(context: Context): PendingIntent {
+    internal fun buildPendingIntent(context: Context): PendingIntent {
         val intent = Intent(context, ReadingReminderReceiver::class.java)
         return PendingIntent.getBroadcast(
             context,
@@ -70,6 +105,25 @@ object ReadingReminderScheduler {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+    }
+}
+
+class ReadingReminderBootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) {
+            return
+        }
+        val pendingResult = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                ReadingReminderScheduler.rescheduleIfEnabled(context.applicationContext)
+            } catch (t: Throwable) {
+                Log.w(REMINDER_TAG, "Failed to reschedule daily reminder on $action: ${t.message}", t)
+            } finally {
+                pendingResult.finish()
+            }
+        }
     }
 }
 
@@ -117,6 +171,8 @@ class ReadingReminderReceiver : BroadcastReceiver() {
 
         runCatching {
             nm.notify(ReadingReminderScheduler.NOTIFICATION_ID, notification)
+        }.onFailure { err ->
+            Log.w(REMINDER_TAG, "Failed to post daily reading reminder notification: ${err.message}", err)
         }
     }
 }

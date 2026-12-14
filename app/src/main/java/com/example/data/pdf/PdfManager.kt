@@ -96,12 +96,12 @@ class PdfManager(private val context: Context) {
                 page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                 bitmap = bmp
             }
-        } catch (_: Throwable) {
-            // Fall through to PDFBox Page-1 renderer below
+        } catch (t: Throwable) {
+            Log.w(TAG, "PdfRenderer cover render failed for $bookId; falling back to PDFBox: ${t.message}", t)
         } finally {
-            try { page?.close() } catch (_: Exception) {}
-            try { renderer?.close() } catch (_: Exception) {}
-            try { pfd?.close() } catch (_: Exception) {}
+            try { page?.close() } catch (e: Exception) { Log.w(TAG, "Cover PdfRenderer.Page close failed: ${e.message}", e) }
+            try { renderer?.close() } catch (e: Exception) { Log.w(TAG, "Cover PdfRenderer close failed: ${e.message}", e) }
+            try { pfd?.close() } catch (e: Exception) { Log.w(TAG, "Cover PFD close failed: ${e.message}", e) }
         }
 
         if (bitmap == null) {
@@ -143,7 +143,7 @@ class PdfManager(private val context: Context) {
             runCatching { coverFile.delete() }
             ""
         } finally {
-            try { finalBitmap.recycle() } catch (_: Exception) {}
+            try { finalBitmap.recycle() } catch (e: Exception) { Log.w(TAG, "Cover bitmap recycle failed: ${e.message}", e) }
         }
     }
 
@@ -541,9 +541,9 @@ class PdfManager(private val context: Context) {
             Log.e(TAG, "Failed to render PDF page $pageIndex", e)
             null
         } finally {
-            try { page?.close() } catch (_: Exception) {}
-            try { renderer?.close() } catch (_: Exception) {}
-            try { pfd?.close() } catch (_: Exception) {}
+            try { page?.close() } catch (e: Exception) { Log.w(TAG, "Render PdfRenderer.Page close failed: ${e.message}", e) }
+            try { renderer?.close() } catch (e: Exception) { Log.w(TAG, "Render PdfRenderer close failed: ${e.message}", e) }
+            try { pfd?.close() } catch (e: Exception) { Log.w(TAG, "Render PFD close failed: ${e.message}", e) }
         }
     }
 
@@ -995,8 +995,8 @@ class PdfManager(private val context: Context) {
             Log.e(TAG, "Error inspecting PDF", e)
             0
         } finally {
-            try { renderer?.close() } catch (_: Exception) {}
-            try { pfd?.close() } catch (_: Exception) {}
+            try { renderer?.close() } catch (e: Exception) { Log.w(TAG, "countPages PdfRenderer close failed: ${e.message}", e) }
+            try { pfd?.close() } catch (e: Exception) { Log.w(TAG, "countPages PFD close failed: ${e.message}", e) }
         }
     }
 

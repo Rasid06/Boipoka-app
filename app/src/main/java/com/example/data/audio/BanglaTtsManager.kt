@@ -80,7 +80,8 @@ data class TtsPlaybackState(
     val activeSentenceIndex: Int = -1,
     val totalSentences: Int = 0,
     val activeSentenceText: String = "",
-    val statusNotice: String? = null
+    val statusNotice: String? = null,
+    val errorMessage: String? = null
 )
 
 /**
@@ -159,22 +160,32 @@ class BanglaTtsManager(
                 } else {
                     try {
                         activeMediaPlayer?.takeIf { it.isPlaying }?.pause()
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to pause MediaPlayer on transient audio focus loss: ${e.message}", e)
+                    }
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 try {
                     val duckVol = (_state.value.volume * 0.25f).coerceIn(0.05f, 1.0f)
                     activeMediaPlayer?.setVolume(duckVol, duckVol)
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to duck MediaPlayer volume: ${e.message}", e)
+                }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 try {
                     val vol = _state.value.volume.coerceIn(0.1f, 1.0f)
                     activeMediaPlayer?.setVolume(vol, vol)
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to restore MediaPlayer volume on audio focus gain: ${e.message}", e)
+                }
             }
         }
+    }
+
+    fun clearError() {
+        _state.update { it.copy(errorMessage = null) }
     }
 
     init {
@@ -203,6 +214,8 @@ class BanglaTtsManager(
                         engine.voices?.count { v ->
                             !v.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
                         } ?: 0
+                    }.onFailure { e ->
+                        Log.w(TAG, "Failed to enumerate installed device TTS voices: ${e.message}", e)
                     }.getOrDefault(0)
 
                     engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -243,6 +256,7 @@ class BanglaTtsManager(
 
                         @Deprecated("Deprecated in Android API")
                         override fun onError(utteranceId: String?) {
+                            Log.w(TAG, "Android TTS utterance error (utteranceId=$utteranceId)")
                             val awaiter = activeUtteranceAwaiter
                             if (awaiter != null && utteranceId?.startsWith("ra_") == true) {
                                 activeUtteranceAwaiter = null
@@ -256,12 +270,14 @@ class BanglaTtsManager(
                                     speaking = false,
                                     paused = false,
                                     activeTag = "",
-                                    statusNotice = "Audio playback encountered an error."
+                                    statusNotice = "অডিও প্লেব্যাক চালু করা যায়নি।",
+                                    errorMessage = "অডিও প্লেব্যাক সমস্যা হয়েছে। আবার চেষ্টা করুন বা ডিভাইস ভয়েস নির্বাচন করুন।"
                                 )
                             }
                         }
 
                         override fun onError(utteranceId: String?, errorCode: Int) {
+                            Log.w(TAG, "Android TTS utterance error (utteranceId=$utteranceId, errorCode=$errorCode)")
                             val awaiter = activeUtteranceAwaiter
                             if (awaiter != null && utteranceId?.startsWith("ra_") == true) {
                                 activeUtteranceAwaiter = null
@@ -275,7 +291,8 @@ class BanglaTtsManager(
                                     speaking = false,
                                     paused = false,
                                     activeTag = "",
-                                    statusNotice = "Audio playback stopped (code $errorCode)."
+                                    statusNotice = "অডিও প্লেব্যাক থেমে গেছে (কোড $errorCode)।",
+                                    errorMessage = "অডিও প্লেব্যাক সমস্যা হয়েছে (কোড $errorCode)। আবার চেষ্টা করুন বা অন্য ভয়েস নির্বাচন করুন।"
                                 )
                             }
                         }
@@ -291,6 +308,7 @@ class BanglaTtsManager(
                 }
             } else {
                 Log.w(TAG, "Offline Android TTS unavailable (status=$status); Gemini AI voices remain active.")
+                tts = null
             }
         }
     }
@@ -338,7 +356,9 @@ class BanglaTtsManager(
                 @Suppress("DEPRECATION")
                 am.abandonAudioFocus(audioFocusChangeListener)
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to abandon audio focus: ${e.message}", e)
+        }
     }
 
     fun configureVoice(voiceMode: String, voicePersona: String) {
@@ -399,6 +419,8 @@ class BanglaTtsManager(
     fun getDiskAudioCacheBytes(): Long {
         return runCatching {
             audioCacheDir.listFiles()?.sumOf { it.length() } ?: 0L
+        }.onFailure { e ->
+            Log.w(TAG, "Failed to measure TTS disk cache size: ${e.message}", e)
         }.getOrDefault(0L)
     }
 
@@ -410,6 +432,8 @@ class BanglaTtsManager(
                 val len = file.length()
                 if (file.delete()) freed += len
             }
+        }.onFailure { e ->
+            Log.w(TAG, "Failed to clear TTS disk audio cache: ${e.message}", e)
         }
         return freed
     }
@@ -425,7 +449,9 @@ class BanglaTtsManager(
                         .setPitch(pitch.coerceIn(0.75f, 1.35f))
                 }
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to apply MediaPlayer speed/pitch/volume params: ${e.message}", e)
+        }
     }
 
     fun speakBangla(text: String, tag: String) {
@@ -461,6 +487,7 @@ class BanglaTtsManager(
         }
 
         stop()
+        clearError()
         requestAudioFocus()
 
         val effectiveLang = if (canon in setOf("auto", "mixed", "und")) "en" else canon
@@ -487,7 +514,8 @@ class BanglaTtsManager(
                         languageCode = effectiveLang,
                         preferLiteModel = preferLite
                     ),
-                    statusNotice = null
+                    statusNotice = null,
+                    errorMessage = null
                 )
             }
 
@@ -663,6 +691,8 @@ class BanglaTtsManager(
                 val restored = File(audioCacheDir, "$cacheKey.$ext")
                 restored.writeBytes(cachedBytes)
                 restored
+            }.onFailure { e ->
+                Log.w(TAG, "Failed to restore cached TTS audio to disk ($cacheKey): ${e.message}", e)
             }.getOrNull()
         }
         return null
@@ -737,7 +767,9 @@ class BanglaTtsManager(
                     mp.playbackParams = PlaybackParams()
                         .setSpeed(speed.coerceIn(0.7f, 1.6f))
                         .setPitch(pitch.coerceIn(0.75f, 1.35f))
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    Log.w(TAG, "PlaybackParams unsupported on this device; playing at default speed: ${e.message}", e)
+                }
                 mp.start()
             }
             player.setOnCompletionListener { mp ->
@@ -746,6 +778,11 @@ class BanglaTtsManager(
             }
             player.setOnErrorListener { mp, what, extra ->
                 Log.w(TAG, "MediaPlayer error what=$what extra=$extra")
+                _state.update {
+                    it.copy(
+                        errorMessage = "অডিও প্লে করা যায়নি (কোড $what)। অফলাইন ভয়েসে চেষ্টা করা হচ্ছে।"
+                    )
+                }
                 releaseMediaPlayer(mp)
                 if (cont.isActive) cont.resume(false)
                 true
@@ -755,7 +792,12 @@ class BanglaTtsManager(
             }
             player.prepareAsync()
         } catch (e: Exception) {
-            Log.w(TAG, "MediaPlayer setup failed: ${e.message}")
+            Log.w(TAG, "MediaPlayer setup failed: ${e.message}", e)
+            _state.update {
+                it.copy(
+                    errorMessage = "অডিও ফাইল প্রস্তুত করা যায়নি। অফলাইন ভয়েসে চেষ্টা করা হচ্ছে।"
+                )
+            }
             releaseMediaPlayer(player)
             if (cont.isActive) cont.resume(false)
         }
@@ -766,11 +808,15 @@ class BanglaTtsManager(
         if (activeMediaPlayer === mp) activeMediaPlayer = null
         try {
             if (mp.isPlaying) mp.stop()
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "MediaPlayer.stop() failed during release: ${e.message}", e)
+        }
         try {
             mp.reset()
             mp.release()
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "MediaPlayer reset/release failed: ${e.message}", e)
+        }
     }
 
     private fun speakViaDeviceTts(
@@ -788,7 +834,8 @@ class BanglaTtsManager(
                     loading = false,
                     speaking = false,
                     activeTag = "",
-                    statusNotice = "Audio engine unavailable offline."
+                    statusNotice = "অফলাইন অডিও ইঞ্জিন পাওয়া যায়নি।",
+                    errorMessage = "এই ডিভাইসে অফলাইন Text-to-Speech ইঞ্জিন পাওয়া যায়নি।"
                 )
             }
             return
@@ -800,7 +847,9 @@ class BanglaTtsManager(
         selectBestDeviceVoice(engine, languageCode)?.let { bestVoice ->
             try {
                 engine.voice = bestVoice
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to assign preferred device TTS voice ${bestVoice.name}: ${e.message}", e)
+            }
         }
 
         val notice = when {
@@ -840,10 +889,28 @@ class BanglaTtsManager(
             )
         }
 
+        var failed = false
         chunks.forEachIndexed { index, chunk ->
             val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             val utteranceId = "${tag}_chunk_${index + 1}"
-            engine.speak(chunk, queueMode, ttsBundle, utteranceId)
+            val result = engine.speak(chunk, queueMode, ttsBundle, utteranceId)
+            if (result != TextToSpeech.SUCCESS) {
+                Log.w(TAG, "Android TTS engine.speak returned error ($result) for utteranceId=$utteranceId")
+                failed = true
+                return@forEachIndexed
+            }
+        }
+        if (failed) {
+            abandonAudioFocus()
+            _state.update {
+                it.copy(
+                    loading = false,
+                    speaking = false,
+                    activeTag = "",
+                    statusNotice = "অফলাইন ভয়েস চালু করা যায়নি।",
+                    errorMessage = "অফলাইন অডিও প্লেব্যাক চালু করা যায়নি। ডিভাইসের Text-to-Speech সেটিংস চেক করুন।"
+                )
+            }
         }
     }
 
@@ -868,7 +935,8 @@ class BanglaTtsManager(
                     }
                     score
                 }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to select best offline device TTS voice ($languageCode): ${e.message}", e)
             null
         }
     }
@@ -1020,6 +1088,7 @@ class BanglaTtsManager(
         releaseMediaPlayer(activeMediaPlayer)
         tts?.stop()
 
+        clearError()
         if (readAlongSentences.isEmpty()) {
             finishPlayback()
             return
@@ -1274,7 +1343,9 @@ class BanglaTtsManager(
         selectBestDeviceVoice(engine, languageCode)?.let { bestVoice ->
             try {
                 engine.voice = bestVoice
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to assign read-along device TTS voice ${bestVoice.name}: ${e.message}", e)
+            }
         }
         val userPitch = _state.value.speechPitch
         val naturalPitch = if (languageCode == "bn") (userPitch * 0.97f).coerceIn(0.75f, 1.35f) else userPitch
@@ -1308,11 +1379,16 @@ class BanglaTtsManager(
                 activeUtteranceAwaiter = null
                 try {
                     engine.stop()
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    Log.w(TAG, "Device TTS stop failed on read-along cancellation: ${e.message}", e)
+                }
             }
             val result = engine.speak(sentence, TextToSpeech.QUEUE_FLUSH, ttsBundle, utteranceId)
             if (result != TextToSpeech.SUCCESS) {
                 activeUtteranceAwaiter = null
+                _state.update {
+                    it.copy(errorMessage = "অফলাইন ভয়েস চালু করা যায়নি।")
+                }
                 if (cont.isActive) cont.resume(false)
             }
         }
@@ -1375,7 +1451,9 @@ class BanglaTtsManager(
                     file.delete()
                 }
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to trim disk TTS audio cache: ${e.message}", e)
+        }
     }
 
     /**

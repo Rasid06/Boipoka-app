@@ -66,12 +66,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.ai.AiProviderMode
+import com.example.data.ai.BuiltInAiAvailability
 import com.example.data.ai.ByokConfig
 import com.example.data.ai.ByokModelPreset
 import com.example.data.ai.ByokProviderStore
 import com.example.data.ai.ByokRestClient
 import com.example.data.ai.ByokTestResult
+import com.example.data.ai.builtInAiAvailabilityFlow
 import com.example.ui.theme.BanglaCaptionStyle
+import com.example.ui.theme.MasteryAmber
 import com.example.ui.theme.MasteryEmerald
 import kotlinx.coroutines.launch
 
@@ -95,9 +98,12 @@ fun ByokProviderConfigPanel(
     fetchingModels: Boolean = false,
     modelsStatusMessage: String? = null,
     onRefreshLiveModels: ((mode: AiProviderMode, candidateKey: String) -> Unit)? = null,
+    builtInAiAvailabilityOverride: BuiltInAiAvailability? = null,
     modifier: Modifier = Modifier
 ) {
     val uriHandler = LocalUriHandler.current
+    val observedAvailability by builtInAiAvailabilityFlow.collectAsStateWithLifecycle()
+    val builtInAvailability = builtInAiAvailabilityOverride ?: observedAvailability
 
     var geminiKeyDraft by remember { mutableStateOf("") }
     var openRouterKeyDraft by remember { mutableStateOf("") }
@@ -126,72 +132,125 @@ fun ByokProviderConfigPanel(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Header + Active Badge
-            Row(
+            // Header + Active Badge (stacked so subtitle always spans full card width)
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (config.isCustomProviderActive) {
-                                MasteryEmerald.copy(alpha = 0.16f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (config.isCustomProviderActive) {
+                                    MasteryEmerald.copy(alpha = 0.16f)
+                                } else {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (config.isCustomProviderActive) Icons.Default.Key else Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = if (config.isCustomProviderActive) MasteryEmerald else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "AI প্রোভাইডার ও ফ্রি API Key (BYOK)",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 2
+                        )
+                        Surface(
+                            color = if (config.isCustomProviderActive) {
+                                MasteryEmerald.copy(alpha = 0.15f)
                             } else {
                                 MaterialTheme.colorScheme.primaryContainer
-                            }
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (config.isCustomProviderActive) Icons.Default.Key else Icons.Default.AutoAwesome,
-                        contentDescription = null,
-                        tint = if (config.isCustomProviderActive) MasteryEmerald else MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(19.dp)
-                    )
+                            },
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text(
+                                text = config.activeBadgeLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (config.isCustomProviderActive) MasteryEmerald else MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .padding(horizontal = 10.dp, vertical = 3.dp)
+                                    .testTag("byok_active_badge")
+                            )
+                        }
+                    }
                 }
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = "AI প্রোভাইডার ও ফ্রি API Key (BYOK)",
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
-                    )
-                    Text(
-                        text = "ঐচ্ছিক • নিজের ফ্রি কী দিলে আলাদা কোটা পাবেন",
-                        style = BanglaCaptionStyle,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    text = "ঐচ্ছিক • নিজের ফ্রি কী দিলে আলাদা কোটা পাবেন",
+                    style = BanglaCaptionStyle,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            if (!builtInAvailability.available) {
                 Surface(
-                    color = if (config.isCustomProviderActive) {
-                        MasteryEmerald.copy(alpha = 0.15f)
-                    } else {
-                        MaterialTheme.colorScheme.primaryContainer
-                    },
-                    shape = RoundedCornerShape(999.dp)
+                    color = MasteryAmber.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MasteryAmber.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("builtin_ai_unavailable_banner")
                 ) {
-                    Text(
-                        text = config.activeBadgeLabel,
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = if (config.isCustomProviderActive) MasteryEmerald else MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                            .testTag("byok_active_badge")
-                    )
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Built-in AI এই বিল্ডে সক্রিয় নয়",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = builtInAvailability.reasonBangla.ifBlank {
+                                "এই বিল্ডে Built-in AI কনফিগারেশন নেই। নিচে আপনার নিজের ফ্রি Google Gemini API Key যোগ করলে সব AI ফিচার সাথে সাথেই চালু হবে।"
+                            },
+                            style = BanglaCaptionStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(
+                                onClick = { onSelectMode(AiProviderMode.GOOGLE_GEMINI) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("builtin_unavailable_use_gemini_button")
+                            ) {
+                                Text("নিজের ফ্রি Gemini Key দিন", maxLines = 1)
+                            }
+                        }
+                    }
                 }
             }
 
-            // 3-Mode Provider Selector
+            // 3-Mode Provider Selector (hides Built-in AI when Firebase/App Check is unavailable)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                AiProviderMode.entries.forEach { mode ->
+                val visibleModes = if (builtInAvailability.available) {
+                    AiProviderMode.entries
+                } else {
+                    AiProviderMode.entries.filter { it != AiProviderMode.BUILT_IN }
+                }
+                visibleModes.forEach { mode ->
                     val selected = config.mode == mode
                     val hasSavedKeyForMode = when (mode) {
                         AiProviderMode.GOOGLE_GEMINI -> config.hasGeminiKey
                         AiProviderMode.OPENROUTER -> config.hasOpenRouterKey
-                        AiProviderMode.BUILT_IN -> true
+                        AiProviderMode.BUILT_IN -> builtInAvailability.available
                     }
                     Surface(
                         onClick = { onSelectMode(mode) },

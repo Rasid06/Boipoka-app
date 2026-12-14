@@ -116,6 +116,49 @@ data class ParsedXmlSection(
 )
 
 /**
+ * Adaptive free-tier-friendly concurrency controller for Pass 1 beat-sheet extraction.
+ * - Starts conservatively at concurrency 1 for both BYOK/free keys and Built-in AI.
+ * - Scales up by +1 (up to [maxConcurrency] = 3) only after [successesToScaleUp] consecutive
+ *   rate-limit-free successes.
+ * - Immediately drops back to 1 on any 429 / rate-limit error.
+ * - Enforces a safe cooldown (>= 1500 ms) whenever concurrency is 1.
+ */
+internal class Pass1AdaptiveConcurrency(
+    val minConcurrency: Int = 1,
+    val maxConcurrency: Int = 3,
+    val successesToScaleUp: Int = 3
+) {
+    @Volatile
+    var currentConcurrency: Int = minConcurrency
+        private set
+
+    private var consecutiveSuccesses: Int = 0
+
+    @Synchronized
+    fun recordSuccess() {
+        consecutiveSuccesses++
+        if (consecutiveSuccesses >= successesToScaleUp && currentConcurrency < maxConcurrency) {
+            currentConcurrency++
+            consecutiveSuccesses = 0
+        }
+    }
+
+    @Synchronized
+    fun recordRateLimitOrFailure() {
+        currentConcurrency = minConcurrency
+        consecutiveSuccesses = 0
+    }
+
+    fun recommendedCooldownMs(): Long =
+        if (currentConcurrency <= 1) SAFE_SERIAL_COOLDOWN_MS else PARALLEL_COOLDOWN_MS
+
+    companion object {
+        const val SAFE_SERIAL_COOLDOWN_MS = 1_500L
+        const val PARALLEL_COOLDOWN_MS = 450L
+    }
+}
+
+/**
  * 2-Pass "Read First, Write Later" Genre-Adaptive Full Book Summary Engine.
  *
  * - Pass 1 builds a language-neutral [BookBlueprint] JSON (genre DNA, emotional palette,

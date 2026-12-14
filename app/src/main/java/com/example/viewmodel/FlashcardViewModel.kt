@@ -80,6 +80,10 @@ class FlashcardViewModel(
         _statusMessage.value = null
     }
 
+    fun clearTtsError() {
+        ttsManager.clearError()
+    }
+
     fun selectDeckMode(mode: StudyDeckMode) {
         _session.update { it.copy(deckMode = mode) }
     }

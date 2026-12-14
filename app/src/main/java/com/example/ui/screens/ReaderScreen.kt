@@ -6,11 +6,14 @@ import android.content.ContextWrapper
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -26,6 +29,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -182,6 +186,7 @@ fun ReaderScreen(
     var showExportStudioDialog by remember { mutableStateOf(false) }
     var showBanglaConverterSheet by remember { mutableStateOf(false) }
     var showTopChrome by remember { mutableStateOf(true) }
+    var showMoreMenu by remember { mutableStateOf(false) }
     var showBottomToolsPopover by remember { mutableStateOf(false) }
     var tapTranslateEnabled by remember { mutableStateOf(true) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
@@ -321,10 +326,26 @@ fun ReaderScreen(
         }
     }
 
+    val providerFallbackStatus by viewModel.providerFallbackStatus.collectAsStateWithLifecycle()
+
     LaunchedEffect(toastMessage) {
         toastMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             viewModel.clearToast()
+        }
+    }
+
+    LaunchedEffect(providerFallbackStatus) {
+        providerFallbackStatus?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.dismissProviderFallbackStatus()
+        }
+    }
+
+    LaunchedEffect(ttsState.errorMessage) {
+        ttsState.errorMessage?.let { errMsg ->
+            snackbarHostState.showSnackbar(errMsg)
+            viewModel.clearTtsError()
         }
     }
 
@@ -333,9 +354,10 @@ fun ReaderScreen(
         if (!readAlongState.active) showHandsFreeAudiobook = false
     }
 
-    // Handle Back button cleanly: dismiss floating lookup first, then bottom tools popover, then split view, then exit Zen Mode
-    BackHandler(enabled = showFloatingLookup || showBottomToolsPopover || splitBilingualMode || !showTopChrome) {
+    // Handle Back button cleanly: dismiss floating menu/lookup first, then bottom tools popover, then split view, then exit Zen Mode
+    BackHandler(enabled = showMoreMenu || showFloatingLookup || showBottomToolsPopover || splitBilingualMode || !showTopChrome) {
         when {
+            showMoreMenu -> showMoreMenu = false
             showFloatingLookup -> viewModel.dismissFloatingLookup()
             showBottomToolsPopover -> showBottomToolsPopover = false
             splitBilingualMode -> splitBilingualMode = false
@@ -529,177 +551,18 @@ fun ReaderScreen(
                                         )
                                     }
 
-                                    // 4. Clean overflow menu (Split view, Font/Comfort, Highlights/Notes, Audiobook, Zoom)
-                                    var showMoreMenu by remember { mutableStateOf(false) }
-                                    Box {
-                                        IconButton(
-                                            onClick = { showMoreMenu = true },
-                                            modifier = Modifier
-                                                .size(40.dp)
-                                                .testTag("reader_more_menu_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.MoreVert,
-                                                contentDescription = "More reader options",
-                                                modifier = Modifier.size(21.dp)
-                                            )
-                                        }
-                                        DropdownMenu(
-                                            expanded = showMoreMenu,
-                                            onDismissRequest = { showMoreMenu = false },
-                                            modifier = Modifier.testTag("reader_more_dropdown")
-                                        ) {
-                                            if (!isDesktopSplit) {
-                                                DropdownMenuItem(
-                                                    text = {
-                                                        Text(
-                                                            if (splitBilingualMode) "Close Split Bilingual View"
-                                                            else "Split Bilingual View"
-                                                        )
-                                                    },
-                                                    leadingIcon = {
-                                                        Icon(
-                                                            Icons.Default.Splitscreen,
-                                                            contentDescription = null,
-                                                            tint = if (splitBilingualMode) MaterialTheme.colorScheme.primary
-                                                            else MaterialTheme.colorScheme.onSurfaceVariant
-                                                        )
-                                                    },
-                                                    onClick = {
-                                                        showMoreMenu = false
-                                                        splitBilingualMode = !splitBilingualMode
-                                                        if (splitBilingualMode && pageCache?.banglaTranslation.isNullOrBlank()) {
-                                                            viewModel.translateCurrentPage(false)
-                                                        }
-                                                    },
-                                                    modifier = Modifier.testTag("reader_split_view_button")
-                                                )
-                                            }
-                                            DropdownMenuItem(
-                                                text = { Text("Font, Theme & Comfort") },
-                                                leadingIcon = {
-                                                    Icon(
-                                                        Icons.Default.Tune,
-                                                        contentDescription = null,
-                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                },
-                                                onClick = {
-                                                    showMoreMenu = false
-                                                    showComfortSheet = true
-                                                },
-                                                modifier = Modifier.testTag("reader_theme_button")
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("Highlights & Notes") },
-                                                leadingIcon = {
-                                                    Icon(
-                                                        Icons.Default.EditNote,
-                                                        contentDescription = null,
-                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                },
-                                                onClick = {
-                                                    showMoreMenu = false
-                                                    showNotebookSheet = true
-                                                },
-                                                modifier = Modifier.testTag("reader_notebook_button")
-                                            )
-                                            DropdownMenuItem(
-                                                text = {
-                                                    Text(
-                                                        if (readAlongState.active) "Pause / Resume Audiobook"
-                                                        else "Read-Along Audiobook"
-                                                    )
-                                                },
-                                                leadingIcon = {
-                                                    Icon(
-                                                        Icons.Default.Headphones,
-                                                        contentDescription = null,
-                                                        tint = if (readAlongState.active) MaterialTheme.colorScheme.primary
-                                                        else MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                },
-                                                onClick = {
-                                                    showMoreMenu = false
-                                                    viewModel.dismissFloatingLookup()
-                                                    if (readAlongState.active) {
-                                                        viewModel.toggleReadAlongPauseResume()
-                                                    } else {
-                                                        viewModel.startPageReadAlong()
-                                                    }
-                                                },
-                                                modifier = Modifier.testTag("reader_menu_audiobook_button")
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("AI PDF Converter (২৪ ভাষা / বাংলা)") },
-                                                leadingIcon = {
-                                                    Icon(
-                                                        Icons.Default.PictureAsPdf,
-                                                        contentDescription = null,
-                                                        tint = MaterialTheme.colorScheme.primary
-                                                    )
-                                                },
-                                                onClick = {
-                                                    showMoreMenu = false
-                                                    showBanglaConverterSheet = true
-                                                },
-                                                modifier = Modifier.testTag("reader_menu_bangla_pdf_converter_button")
-                                            )
-                                            if (epubSession == null) {
-                                                HorizontalDivider(
-                                                    modifier = Modifier.padding(vertical = 4.dp),
-                                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                                                )
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                                ) {
-                                                    IconButton(
-                                                        onClick = { zoomScale = (zoomScale - 0.25f).coerceAtLeast(1f) },
-                                                        modifier = Modifier
-                                                            .size(36.dp)
-                                                            .testTag("pdf_zoom_out_button")
-                                                    ) {
-                                                        Icon(
-                                                            Icons.Default.ZoomOut,
-                                                            contentDescription = "Zoom out",
-                                                            modifier = Modifier.size(18.dp)
-                                                        )
-                                                    }
-                                                    Text(
-                                                        text = "${(zoomScale * 100).toInt()}%",
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        maxLines = 1,
-                                                        softWrap = false
-                                                    )
-                                                    IconButton(
-                                                        onClick = { zoomScale = (zoomScale + 0.25f).coerceAtMost(3.0f) },
-                                                        modifier = Modifier
-                                                            .size(36.dp)
-                                                            .testTag("pdf_zoom_in_button")
-                                                    ) {
-                                                        Icon(
-                                                            Icons.Default.ZoomIn,
-                                                            contentDescription = "Zoom in",
-                                                            modifier = Modifier.size(18.dp)
-                                                        )
-                                                    }
-                                                    TextButton(
-                                                        onClick = {
-                                                            zoomScale = 1f
-                                                            showMoreMenu = false
-                                                        },
-                                                        modifier = Modifier.testTag("pdf_fit_button")
-                                                    ) {
-                                                        Text("Fit", maxLines = 1, softWrap = false)
-                                                    }
-                                                }
-                                            }
-                                        }
+                                    // 4. Clean overflow menu trigger (renders as a true overlay in root BoxWithConstraints — zero page reflow!)
+                                    IconButton(
+                                        onClick = { showMoreMenu = !showMoreMenu },
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .testTag("reader_more_menu_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.MoreVert,
+                                            contentDescription = "More reader options",
+                                            modifier = Modifier.size(21.dp)
+                                        )
                                     }
                                 },
                                 colors = TopAppBarDefaults.topAppBarColors(
@@ -1013,6 +876,218 @@ fun ReaderScreen(
                     onExportAudio = { viewModel.exportActivePageAudiobookWav(context) },
                     exportingAudio = exportingAudiobookWav
                 )
+            }
+
+            // True Floating Reader More Menu Overlay (inside root BoxWithConstraints so page text NEVER reflows!)
+            AnimatedVisibility(
+                visible = showMoreMenu,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // Dim scrim to dismiss menu without interacting with underlying page
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.38f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { showMoreMenu = false }
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+                        shadowElevation = 10.dp,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 58.dp, end = 12.dp)
+                            .widthIn(min = 240.dp, max = 290.dp)
+                            .testTag("reader_more_dropdown")
+                    ) {
+                        Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                            if (!isDesktopSplit) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (splitBilingualMode) "Close Split Bilingual View"
+                                            else "Split Bilingual View",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.Splitscreen,
+                                            contentDescription = null,
+                                            tint = if (splitBilingualMode) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        splitBilingualMode = !splitBilingualMode
+                                        if (splitBilingualMode && pageCache?.banglaTranslation.isNullOrBlank()) {
+                                            viewModel.translateCurrentPage(false)
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("reader_split_view_button")
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "Font, Theme & Comfort",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.Tune,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                },
+                                onClick = {
+                                    showMoreMenu = false
+                                    showComfortSheet = true
+                                },
+                                modifier = Modifier.testTag("reader_theme_button")
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "Highlights & Notes",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.EditNote,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                },
+                                onClick = {
+                                    showMoreMenu = false
+                                    showNotebookSheet = true
+                                },
+                                modifier = Modifier.testTag("reader_notebook_button")
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (readAlongState.active) "Pause / Resume Audiobook"
+                                        else "Read-Along Audiobook",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.Headphones,
+                                        contentDescription = null,
+                                        tint = if (readAlongState.active) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                },
+                                onClick = {
+                                    showMoreMenu = false
+                                    viewModel.dismissFloatingLookup()
+                                    if (readAlongState.active) {
+                                        viewModel.toggleReadAlongPauseResume()
+                                    } else {
+                                        viewModel.startPageReadAlong()
+                                    }
+                                },
+                                modifier = Modifier.testTag("reader_menu_audiobook_button")
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "AI PDF Converter (২৪ ভাষা / বাংলা)",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.PictureAsPdf,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                },
+                                onClick = {
+                                    showMoreMenu = false
+                                    showBanglaConverterSheet = true
+                                },
+                                modifier = Modifier.testTag("reader_menu_bangla_pdf_converter_button")
+                            )
+                            if (epubSession == null) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        IconButton(
+                                            onClick = { zoomScale = (zoomScale - 0.25f).coerceAtLeast(1f) },
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .testTag("pdf_zoom_out_button")
+                                        ) {
+                                            Icon(
+                                                Icons.Default.ZoomOut,
+                                                contentDescription = "Zoom out",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = "${(zoomScale * 100).toInt()}%",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                        IconButton(
+                                            onClick = { zoomScale = (zoomScale + 0.25f).coerceAtMost(3.0f) },
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .testTag("pdf_zoom_in_button")
+                                        ) {
+                                            Icon(
+                                                Icons.Default.ZoomIn,
+                                                contentDescription = "Zoom in",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            zoomScale = 1f
+                                            showMoreMenu = false
+                                        },
+                                        modifier = Modifier.testTag("pdf_fit_button")
+                                    ) {
+                                        Text("Fit", maxLines = 1, softWrap = false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Feature 5C: Non-touch-blocking Warm Night Dimmer / Eye-Shield Overlay

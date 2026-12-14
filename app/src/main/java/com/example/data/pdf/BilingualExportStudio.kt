@@ -403,10 +403,15 @@ object BilingualExportStudio {
                 document.writeTo(out)
             }
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            android.util.Log.w("BilingualExportStudio", "Android PdfDocument export failed; falling back to PDFBox: ${t.message}", t)
             false
         } finally {
-            try { doc?.close() } catch (_: Throwable) {}
+            try {
+                doc?.close()
+            } catch (t: Throwable) {
+                android.util.Log.w("BilingualExportStudio", "Failed to close PdfDocument cleanly: ${t.message}", t)
+            }
         }
     }
 
