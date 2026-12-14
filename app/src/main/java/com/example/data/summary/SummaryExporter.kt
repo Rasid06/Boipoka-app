@@ -10,6 +10,7 @@ import com.example.data.pdf.ArticleAndTextImporter
 import com.example.data.pdf.BanglaPdfGenerator
 import com.example.data.pdf.BanglaPdfLayoutMode
 import com.example.data.pdf.ConvertedPageContent
+import com.example.data.pdf.SummaryPdfMetadata
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -131,7 +132,12 @@ object SummaryExporter {
                     endPageOneBased = summaryState.sections.size,
                     engineSummaryLabel = "BoiPoka Full Book Summary Engine",
                     sourceLanguage = "auto",
-                    targetLanguage = summaryState.resolvedTargetLanguage
+                    targetLanguage = summaryState.resolvedTargetLanguage,
+                    summaryMetadata = SummaryPdfMetadata(
+                        totalChapters = summaryState.sections.size,
+                        originalBookPages = summaryState.totalBookPages.coerceAtLeast(1),
+                        editionLabel = summaryState.depthPreset.labelEn
+                    )
                 )
                 return@withContext Result.success(pdfRes.outputFile)
             }

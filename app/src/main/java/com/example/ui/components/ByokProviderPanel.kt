@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -66,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.ai.AiProviderMode
 import com.example.data.ai.ByokConfig
+import com.example.data.ai.ByokModelPreset
 import com.example.data.ai.ByokProviderStore
 import com.example.data.ai.ByokRestClient
 import com.example.data.ai.ByokTestResult
@@ -88,6 +90,11 @@ fun ByokProviderConfigPanel(
     onSelectOpenRouterModel: (String) -> Unit,
     onToggleAutoFallback: (Boolean) -> Unit,
     onTestConnection: (mode: AiProviderMode, candidateKey: String, modelId: String) -> Unit,
+    liveGeminiModels: List<ByokModelPreset> = emptyList(),
+    liveOpenRouterModels: List<ByokModelPreset> = emptyList(),
+    fetchingModels: Boolean = false,
+    modelsStatusMessage: String? = null,
+    onRefreshLiveModels: ((mode: AiProviderMode, candidateKey: String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val uriHandler = LocalUriHandler.current
@@ -262,7 +269,10 @@ fun ByokProviderConfigPanel(
                 val hasKey = if (isGemini) config.hasGeminiKey else config.hasOpenRouterKey
                 val maskedKey = if (isGemini) config.maskedGeminiKey else config.maskedOpenRouterKey
                 val keyDraft = if (isGemini) geminiKeyDraft else openRouterKeyDraft
-                val presets = if (isGemini) {
+                val livePresets = if (isGemini) liveGeminiModels else liveOpenRouterModels
+                val presets = if (livePresets.isNotEmpty()) {
+                    livePresets
+                } else if (isGemini) {
                     ByokProviderStore.GEMINI_MODEL_PRESETS
                 } else {
                     ByokProviderStore.OPENROUTER_FREE_MODEL_PRESETS
@@ -376,12 +386,85 @@ fun ByokProviderConfigPanel(
                         .testTag("byok_api_key_input")
                 )
 
-                // Curated Model Presets + Custom Model ID
+                // Curated / Live Model Presets + Custom Model ID
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = if (isGemini) "Gemini মডেল বাছাই করুন" else "OpenRouter ফ্রি মডেল প্রিসেট",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = if (isGemini) "মডেল বাছাই করুন" else "ফ্রি মডেল বাছাই করুন",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (onRefreshLiveModels != null) {
+                            Spacer(Modifier.width(8.dp))
+                            Surface(
+                                onClick = { onRefreshLiveModels(config.mode, keyDraft) },
+                                enabled = !fetchingModels,
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("byok_refresh_live_models_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    if (fetchingModels) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(13.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                        Text(
+                                            text = "লোড হচ্ছে...",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.Refresh,
+                                            contentDescription = "Refresh live supported models",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = "লাইভ মডেল রিফ্রেশ",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!modelsStatusMessage.isNullOrBlank()) {
+                        Text(
+                            text = modelsStatusMessage,
+                            style = BanglaCaptionStyle,
+                            color = if (modelsStatusMessage.startsWith("✓")) {
+                                MasteryEmerald
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            },
+                            modifier = Modifier.testTag("byok_live_models_status")
+                        )
+                    }
+
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -579,6 +662,10 @@ fun ByokQuickSetupDialog(
     val scope = rememberCoroutineScope()
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<ByokTestResult?>(null) }
+    var liveGeminiModels by remember { mutableStateOf<List<ByokModelPreset>>(emptyList()) }
+    var liveOpenRouterModels by remember { mutableStateOf<List<ByokModelPreset>>(emptyList()) }
+    var fetchingModels by remember { mutableStateOf(false) }
+    var modelsStatusMessage by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -602,6 +689,7 @@ fun ByokQuickSetupDialog(
                     onSelectMode = {
                         store.setProviderMode(it)
                         testResult = null
+                        modelsStatusMessage = null
                     },
                     onSaveGeminiKey = { key ->
                         store.saveGeminiApiKey(key)
@@ -642,6 +730,41 @@ fun ByokQuickSetupDialog(
                                 testResult = ByokRestClient.testConnection(mode, key, modelId)
                             } finally {
                                 testing = false
+                            }
+                        }
+                    },
+                    liveGeminiModels = liveGeminiModels,
+                    liveOpenRouterModels = liveOpenRouterModels,
+                    fetchingModels = fetchingModels,
+                    modelsStatusMessage = modelsStatusMessage,
+                    onRefreshLiveModels = { mode, draft ->
+                        if (fetchingModels) return@ByokProviderConfigPanel
+                        val key = draft.trim().ifEmpty {
+                            when (mode) {
+                                AiProviderMode.GOOGLE_GEMINI -> store.getDecryptedGeminiKey()
+                                AiProviderMode.OPENROUTER -> store.getDecryptedOpenRouterKey()
+                                AiProviderMode.BUILT_IN -> ""
+                            }
+                        }
+                        scope.launch {
+                            fetchingModels = true
+                            modelsStatusMessage = null
+                            try {
+                                val fetched = ByokRestClient.fetchAvailableModels(mode, key)
+                                if (fetched.isNotEmpty()) {
+                                    if (mode == AiProviderMode.GOOGLE_GEMINI) {
+                                        liveGeminiModels = fetched
+                                    } else if (mode == AiProviderMode.OPENROUTER) {
+                                        liveOpenRouterModels = fetched
+                                    }
+                                    modelsStatusMessage = "✓ ${fetched.size}টি সাপোর্টেড লাইভ মডেল পাওয়া গেছে"
+                                } else {
+                                    modelsStatusMessage = "কোনো লাইভ মডেল পাওয়া যায়নি—ডিফল্ট প্রিসেট দেখানো হচ্ছে।"
+                                }
+                            } catch (e: Exception) {
+                                modelsStatusMessage = "✗ ${e.message ?: "লাইভ মডেল লোড করা যায়নি।"}"
+                            } finally {
+                                fetchingModels = false
                             }
                         }
                     }

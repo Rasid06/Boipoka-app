@@ -107,7 +107,10 @@ class PdfManager(private val context: Context) {
         if (bitmap == null) {
             bitmap = try {
                 com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(context)
-                com.tom_roush.pdfbox.pdmodel.PDDocument.load(pdfFile).use { doc ->
+                com.tom_roush.pdfbox.pdmodel.PDDocument.load(
+                    pdfFile,
+                    com.tom_roush.pdfbox.io.MemoryUsageSetting.setupTempFileOnly()
+                ).use { doc ->
                     if (doc.numberOfPages <= 0) null
                     else {
                         val pdPage = doc.getPage(0)
@@ -387,23 +390,26 @@ class PdfManager(private val context: Context) {
         val tempFile = File(booksDir, "scan_${System.currentTimeMillis()}.tmp")
         val document = PdfDocument()
         try {
-            val targetPageW = 1240
-            pages.forEachIndexed { idx, bmp ->
-                val bmpW = bmp.width.coerceAtLeast(1)
-                val bmpH = bmp.height.coerceAtLeast(1)
-                val targetPageH = ((targetPageW.toFloat() / bmpW.toFloat()) * bmpH).toInt().coerceIn(800, 2200)
-                val pageInfo = PdfDocument.PageInfo.Builder(targetPageW, targetPageH, idx + 1).create()
-                val page = document.startPage(pageInfo)
-                val canvas = page.canvas
-                canvas.drawColor(Color.WHITE)
-                val dstRect = android.graphics.Rect(0, 0, targetPageW, targetPageH)
-                canvas.drawBitmap(bmp, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG))
-                document.finishPage(page)
+            try {
+                val targetPageW = 1240
+                pages.forEachIndexed { idx, bmp ->
+                    val bmpW = bmp.width.coerceAtLeast(1)
+                    val bmpH = bmp.height.coerceAtLeast(1)
+                    val targetPageH = ((targetPageW.toFloat() / bmpW.toFloat()) * bmpH).toInt().coerceIn(800, 2200)
+                    val pageInfo = PdfDocument.PageInfo.Builder(targetPageW, targetPageH, idx + 1).create()
+                    val page = document.startPage(pageInfo)
+                    val canvas = page.canvas
+                    canvas.drawColor(Color.WHITE)
+                    val dstRect = android.graphics.Rect(0, 0, targetPageW, targetPageH)
+                    canvas.drawBitmap(bmp, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG))
+                    document.finishPage(page)
+                }
+                FileOutputStream(tempFile).use { out ->
+                    document.writeTo(out)
+                }
+            } finally {
+                runCatching { document.close() }
             }
-            FileOutputStream(tempFile).use { out ->
-                document.writeTo(out)
-            }
-            document.close()
 
             val digest = MessageDigest.getInstance("SHA-256")
             FileInputStream(tempFile).use { fis ->
@@ -900,65 +906,68 @@ class PdfManager(private val context: Context) {
         )
 
         val document = PdfDocument()
-        val pageWidth = 595
-        val pageHeight = 842
+        try {
+            val pageWidth = 595
+            val pageHeight = 842
 
-        val eyebrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(13, 92, 99)
-            textSize = 11f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            letterSpacing = 0.14f
-        }
-        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(26, 30, 36)
-            textSize = 23f
-            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
-        }
-        val rulePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(200, 75, 49)
-            strokeWidth = 2.2f
-        }
-        val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(34, 38, 44)
-            textSize = 14.5f
-            typeface = Typeface.create(Typeface.SERIF, Typeface.NORMAL)
-        }
-        val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(120, 118, 112)
-            textSize = 10.5f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-        }
+            val eyebrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(13, 92, 99)
+                textSize = 11f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                letterSpacing = 0.14f
+            }
+            val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(26, 30, 36)
+                textSize = 23f
+                typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            }
+            val rulePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(200, 75, 49)
+                strokeWidth = 2.2f
+            }
+            val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(34, 38, 44)
+                textSize = 14.5f
+                typeface = Typeface.create(Typeface.SERIF, Typeface.NORMAL)
+            }
+            val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(120, 118, 112)
+                textSize = 10.5f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+            }
 
-        pages.forEachIndexed { index, (eyebrow, title, body) ->
-            val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, index + 1).create()
-            val page = document.startPage(pageInfo)
-            val canvas = page.canvas
+            pages.forEachIndexed { index, (eyebrow, title, body) ->
+                val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, index + 1).create()
+                val page = document.startPage(pageInfo)
+                val canvas = page.canvas
 
-            canvas.drawColor(Color.rgb(252, 249, 243))
-            canvas.drawText("BOIPOKA STUDIO v13  •  $eyebrow", 56f, 66f, eyebrowPaint)
-            canvas.drawText(title, 56f, 114f, titlePaint)
-            canvas.drawLine(56f, 132f, 190f, 132f, rulePaint)
+                canvas.drawColor(Color.rgb(252, 249, 243))
+                canvas.drawText("BOIPOKA STUDIO v13  •  $eyebrow", 56f, 66f, eyebrowPaint)
+                canvas.drawText(title, 56f, 114f, titlePaint)
+                canvas.drawLine(56f, 132f, 190f, 132f, rulePaint)
 
-            val contentWidth = pageWidth - 112
-            val staticLayout = StaticLayout.Builder
-                .obtain(body, 0, body.length, bodyPaint, contentWidth)
-                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                .setLineSpacing(8f, 1.28f)
-                .build()
+                val contentWidth = pageWidth - 112
+                val staticLayout = StaticLayout.Builder
+                    .obtain(body, 0, body.length, bodyPaint, contentWidth)
+                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setLineSpacing(8f, 1.28f)
+                    .build()
 
-            canvas.save()
-            canvas.translate(56f, 166f)
-            staticLayout.draw(canvas)
-            canvas.restore()
+                canvas.save()
+                canvas.translate(56f, 166f)
+                staticLayout.draw(canvas)
+                canvas.restore()
 
-            canvas.drawText("Page ${index + 1} of ${pages.size}", pageWidth / 2f - 28f, pageHeight - 44f, footerPaint)
-            document.finishPage(page)
+                canvas.drawText("Page ${index + 1} of ${pages.size}", pageWidth / 2f - 28f, pageHeight - 44f, footerPaint)
+                document.finishPage(page)
+            }
+
+            FileOutputStream(targetFile).use { out ->
+                document.writeTo(out)
+            }
+        } finally {
+            runCatching { document.close() }
         }
-
-        FileOutputStream(targetFile).use { out ->
-            document.writeTo(out)
-        }
-        document.close()
     }
 
     private fun hasValidPdfMagicHeader(file: File): Boolean {

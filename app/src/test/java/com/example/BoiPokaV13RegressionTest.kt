@@ -1,16 +1,24 @@
 package com.example
 
 import android.content.Context
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.dp
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.ai.BoiPokaAiRepository
@@ -69,10 +77,10 @@ class BoiPokaV13RegressionTest {
     val composeTestRule = createComposeRule()
 
     @Test
-    fun `V14 app metadata matches required package, versionName 14_0_0 and versionCode 14`() {
+    fun `V14 app metadata matches required package, versionName 14_1_0 and versionCode 15`() {
         assertEquals("com.aistudio.boipoka.vxkrmq", BuildConfig.APPLICATION_ID)
-        assertEquals("14.0.0", BuildConfig.VERSION_NAME)
-        assertEquals(14, BuildConfig.VERSION_CODE)
+        assertEquals("14.1.0", BuildConfig.VERSION_NAME)
+        assertEquals(15, BuildConfig.VERSION_CODE)
     }
 
     @Test
@@ -1163,8 +1171,8 @@ class BoiPokaV13RegressionTest {
         assertEquals("AIza••••••9xQp", com.example.data.ai.ByokProviderStore.maskApiKey("AIzaSyDummyTestKey12349xQp"))
         assertEquals("••••••", com.example.data.ai.ByokProviderStore.maskApiKey("short"))
         assertEquals(
-            "gemini-2.5-flash",
-            com.example.data.ai.ByokProviderStore.sanitizeModelId("../../etc/passwd", "gemini-2.5-flash")
+            "gemini-3.8-flash",
+            com.example.data.ai.ByokProviderStore.sanitizeModelId("../../etc/passwd", com.example.data.ai.ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL)
         )
         assertEquals(
             "deepseek/deepseek-chat-v3-0324:free",
@@ -1577,7 +1585,10 @@ class BoiPokaV13RegressionTest {
         assertEquals(5, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(10, com.example.data.summary.SummaryDepthPreset.QUICK))
         assertEquals(85, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(2000, com.example.data.summary.SummaryDepthPreset.DEEP))
         assertEquals(12, com.example.data.summary.SummaryLanguageConfig.calculateChunkSizePages(150))
-        assertEquals(20, com.example.data.summary.SummaryLanguageConfig.calculateChunkSizePages(151))
+        assertEquals(12, com.example.data.summary.SummaryLanguageConfig.calculateChunkSizePages(253))
+        assertEquals(12, com.example.data.summary.SummaryLanguageConfig.calculateChunkSizePages(300))
+        assertEquals(14, com.example.data.summary.SummaryLanguageConfig.calculateChunkSizePages(500))
+        assertEquals(16, com.example.data.summary.SummaryLanguageConfig.calculateChunkSizePages(700))
 
         // Script-aware density profiles
         val latin = com.example.data.summary.SummaryLanguageConfig.scriptProfileFor("en")
@@ -1808,6 +1819,568 @@ class BoiPokaV13RegressionTest {
             null
         )
         assertFalse(repo.isTransientAiFailure(appCheckFailure))
+    }
+
+    @Test
+    fun v14_perfOptimization_downsampledBitmapsAndTrimCachesStayBounded() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val bigBmp = android.graphics.Bitmap.createBitmap(1600, 2400, android.graphics.Bitmap.Config.ARGB_8888)
+        val tmpCover = java.io.File(ctx.cacheDir, "perf_test_cover.jpg")
+        try {
+            val baos = java.io.ByteArrayOutputStream()
+            bigBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, baos)
+            val jpegBytes = baos.toByteArray()
+            tmpCover.writeBytes(jpegBytes)
+
+            val coverDecoded = com.example.ui.screens.decodeDownsampledCoverBitmap(
+                filePath = tmpCover.absolutePath,
+                maxDimensionPx = 420
+            )
+            assertNotNull(coverDecoded)
+            // 2400px image downsampled for 420px cover must be <= 840px (inSampleSize >= 4)
+            assertTrue(coverDecoded!!.height <= 840)
+
+            val epubDecoded = com.example.ui.screens.decodeDownsampledEpubImage(
+                bytes = jpegBytes,
+                maxDimensionPx = 1080
+            )
+            assertNotNull(epubDecoded)
+            assertTrue(epubDecoded!!.height <= 1400)
+
+            com.example.ui.screens.trimCoverBitmapCache()
+            com.example.ui.screens.trimEpubInlineImageCache()
+            com.example.data.pdf.ScannedPdfOcrHelper.release()
+
+            assertEquals(3, com.example.data.language.OnDeviceMlKitTranslator.MAX_ACTIVE_TRANSLATORS)
+            val translator = com.example.data.language.OnDeviceMlKitTranslator()
+            translator.trimIdleTranslators(keepMostRecent = 0)
+            assertEquals(0, translator.activeCachedTranslatorCount())
+        } finally {
+            bigBmp.recycle()
+            tmpCover.delete()
+        }
+    }
+
+    @Test
+    fun v14_perfOptimization_roomDatabaseV10IndicesAndMigration9To10WorkCleanly() = kotlinx.coroutines.runBlocking {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(ctx, BoiPokaDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            // Verify MIGRATION_9_10 is idempotent on an already-indexed v10 SQLite database
+            BoiPokaDatabase.MIGRATION_9_10.migrate(db.openHelper.writableDatabase)
+
+            val cache = PageAiCacheEntity(
+                id = PageAiCacheEntity.buildId("b_perf", 0, "literary", "bn"),
+                bookId = "b_perf",
+                pageNumber = 0,
+                banglaTranslation = "দ্রুত ইনডেক্সড অনুবাদ"
+            )
+            db.pageAiCacheDao().upsertCache(cache)
+            val fetched = db.pageAiCacheDao().getPageCache("b_perf", 0, "bn", "literary")
+            assertEquals("দ্রুত ইনডেক্সড অনুবাদ", fetched?.banglaTranslation)
+
+            val word = WordEntryEntity(
+                id = "w_perf_1",
+                bookId = "b_perf",
+                word = "velocity",
+                banglaMeaning = "গতিবেগ",
+                pageNumber = 0,
+                highlightColor = "emerald",
+                nextReviewAtMillis = 1000L
+            )
+            db.wordDao().upsertWord(word)
+            val fetchedWord = db.wordDao().getWordById("w_perf_1")
+            assertEquals("velocity", fetchedWord?.word)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun v14_uiFixes_summaryPausedProgressBannerActionsAndBottomBarInsets() {
+        val pausedPass1State = com.example.data.summary.FullBookSummaryUiState(
+            phase = com.example.data.summary.SummaryGenerationPhase.PAUSED,
+            bookTitle = "A Thousand Splendid Suns",
+            totalBookPages = 253,
+            extractProgressPages = 25,
+            totalSections = 13,
+            completedSectionsCount = 0,
+            genre = null,
+            statusBanner = "সামারি পজ করা হয়েছে (0/13 অধ্যায় সংরক্ষিত)।"
+        )
+        // Must NOT falsely jump to 32% when paused at 0/13 chapters during Pass 1
+        assertTrue(pausedPass1State.progressFraction in 0.05f..0.22f)
+
+        var resumed = false
+        var dismissed = false
+        var opened = false
+        composeTestRule.setContent {
+            BoiPokaTheme(themeMode = "amoled", accentColorPreset = "emerald") {
+                androidx.compose.foundation.layout.Column {
+                    com.example.ui.components.ActiveFullBookSummaryBanner(
+                        state = pausedPass1State,
+                        onClick = { opened = true },
+                        onPause = {},
+                        onResume = { resumed = true },
+                        onDismiss = { dismissed = true }
+                    )
+                }
+            }
+        }
+
+        composeTestRule.onNodeWithTag("active_full_book_summary_banner").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("active_summary_banner_resume").assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithTag("active_summary_banner_dismiss").assertIsDisplayed().performClick()
+        assertTrue(resumed)
+        assertTrue(dismissed)
+        assertFalse(opened)
+    }
+
+    @Test
+    fun v14_uiPolish_fullBookSummaryReaderHeaderSpinnerDedupeAndButtonState() {
+        val liveBanner = "ধাপ ১/৩: বইয়ের বিট-শিট বিশ্লেষণ (5/11 • পৃষ্ঠা 101–125)..."
+        val stateHolder = mutableStateOf(
+            com.example.data.summary.FullBookSummaryUiState(
+                phase = com.example.data.summary.SummaryGenerationPhase.ANALYZING_BLUEPRINT,
+                bookTitle = "A Thousand Splendid Suns",
+                totalBookPages = 253,
+                totalSections = 13,
+                completedSectionsCount = 0,
+                sections = emptyList(),
+                statusBanner = liveBanner
+            )
+        )
+
+        composeTestRule.setContent {
+            BoiPokaTheme(themeMode = "amoled", accentColorPreset = "emerald") {
+                com.example.ui.components.FullBookSummaryReaderView(
+                    state = stateHolder.value,
+                    ttsState = com.example.data.audio.TtsPlaybackState(),
+                    voicePersonaName = "সোহিনী",
+                    savingToBookshelf = false,
+                    exportingFormat = null,
+                    topInset = 24.dp,
+                    bottomInset = 24.dp,
+                    onBackToSetup = {},
+                    onCloseModal = {},
+                    onPause = {},
+                    onResume = {},
+                    onSwitchLanguage = {},
+                    onListenAll = {},
+                    onStopAudio = {},
+                    onSaveToBookshelf = {},
+                    onExportFormat = {},
+                    onOpenByokSettings = {}
+                )
+            }
+        }
+
+        // 1. Redundant close (×) button removed; back button & title visible
+        composeTestRule.onNodeWithTag("summary_reader_close_button").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("summary_reader_back_button").assertIsDisplayed()
+        composeTestRule.onNodeWithText("A Thousand Splendid Suns").assertIsDisplayed()
+
+        // 2. Live status appears ONCE (top bar only), center card has distinct heading + spinner
+        assertEquals(1, composeTestRule.onAllNodesWithText(liveBanner).fetchSemanticsNodes().size)
+        composeTestRule.onNodeWithTag("summary_center_loading_spinner").assertIsDisplayed()
+        composeTestRule.onNodeWithText("পুরো বই বিশ্লেষণ ও সাজানো হচ্ছে").assertIsDisplayed()
+
+        // 3. Bottom action buttons are disabled while 0 chapters are ready
+        composeTestRule.onNodeWithTag("summary_listen_tts_button").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("summary_save_bookshelf_button").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("summary_export_button").assertIsNotEnabled()
+
+        // 4. Once Chapter 1 completes, all 3 bottom buttons become enabled automatically
+        stateHolder.value = stateHolder.value.copy(
+            phase = com.example.data.summary.SummaryGenerationPhase.WRITING_SECTIONS,
+            completedSectionsCount = 1,
+            sections = listOf(
+                com.example.data.summary.SummarySectionOutput(
+                    sectionId = 1,
+                    title = "প্রথম অধ্যায়: হারামি",
+                    startPage = 1,
+                    endPage = 24,
+                    story = "হেরাতের প্রান্তে মরিয়মের শৈশব ছিল শান্ত কিন্তু বেদনাদায়ক।",
+                    memory = "মরিয়ম ও জালিলের সম্পর্ক স্থাপিত হয়েছে।"
+                )
+            )
+        )
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("summary_listen_tts_button").assertIsEnabled()
+        composeTestRule.onNodeWithTag("summary_save_bookshelf_button").assertIsEnabled()
+        composeTestRule.onNodeWithTag("summary_export_button").assertIsEnabled()
+    }
+
+    @Test
+    fun v14_v2FullCoverageEngine_zeroTruncationGlossaryPdfLabelsAndCacheVersioning() = runBlocking {
+        // 1. Zero trailing-page truncation: 20 heavy pages (~70,000 chars total) must ALL appear with [Page X] markers
+        val heavyPages = (1..20).map { p ->
+            "Page $p prose body " + "literary narrative sentence ".repeat(120) + "UNIQUE_END_MARKER_PAGE_$p"
+        }
+        val combined = com.example.data.summary.FullBookSummaryEngine.buildSectionPagesText(
+            pagesText = heavyPages,
+            startPageOneBased = 1,
+            endPageOneBased = 20
+        )
+        assertTrue(combined.contains("[Page 1]"))
+        assertTrue(combined.contains("[Page 10]"))
+        assertTrue(combined.contains("[Page 20]"))
+        assertTrue(combined.contains("UNIQUE_END_MARKER_PAGE_20"))
+        assertTrue(combined.length > 55_000)
+
+        // 2. Oversized Pass 1 sections for a 253-page book are subdivided cleanly to <= 14p each through page 253 + locked glossary
+        val rawBlueprintJson = """
+            {
+              "sourceLanguage": "en",
+              "bookDNA": {
+                "primaryGenre": "literary_drama",
+                "emotionalPalette": ["devotion", "heartbreak", "endurance", "hope"],
+                "narrativeVoice": "intimate third-person",
+                "pacingStyle": "multi-decade emotional arc"
+              },
+              "glossary": {
+                "Mariam": "মরিয়ম",
+                "Jalil": "জলিল",
+                "Rasheed": "রশিদ",
+                "Laila": "লায়লা",
+                "Tariq": "তারিক",
+                "Farsi": "ফারসি"
+              },
+              "majorTwists": [],
+              "sections": [
+                { "sectionId": 1, "startPage": 1, "endPage": 42, "importanceWeight": 5, "tone": "poignant", "mustKeepMoments": ["Nana's tragedy", "Wedding night"] },
+                { "sectionId": 2, "startPage": 43, "endPage": 180, "importanceWeight": 4, "tone": "dramatic", "mustKeepMoments": ["Laila & Tariq afternoon", "Rocket strike"] },
+                { "sectionId": 3, "startPage": 181, "endPage": 253, "importanceWeight": 5, "tone": "climactic", "mustKeepMoments": ["Mariam's sacrifice", "Jalil's letter in Kabul"] }
+              ]
+            }
+        """.trimIndent()
+
+        val bp = com.example.data.summary.FullBookSummaryEngine.parseAndNormalizeBlueprint(
+            rawJson = rawBlueprintJson,
+            bookId = "bk_atss_253",
+            bookTitle = "A Thousand Splendid Suns",
+            totalPages = 253,
+            fallbackSourceLang = "en",
+            fallbackChunkSize = 12,
+            glossaryLanguage = "bn"
+        )
+        assertEquals(1, bp.sections.first().startPage)
+        assertEquals(253, bp.sections.last().endPage)
+        assertTrue(bp.sections.all { (it.endPage - it.startPage + 1) <= 14 })
+        for (i in 1 until bp.sections.size) {
+            assertEquals(bp.sections[i - 1].endPage + 1, bp.sections[i].startPage)
+        }
+        val bnGlossary = bp.glossaryFor("bn")
+        assertEquals("মরিয়ম", bnGlossary["Mariam"])
+        assertEquals("ফারসি", bnGlossary["Farsi"])
+
+        // 3. Pass 2 system & section prompts enforce equal 1/3 coverage, intimacy depth, final chapter mandate & locked glossary
+        val bnProfile = com.example.data.summary.SummaryLanguageConfig.scriptProfileFor("bn")
+        val sysPrompt = com.example.data.summary.FullBookSummaryEngine.buildPass2SystemPrompt(
+            genre = bp.bookDna.primaryGenre,
+            targetLanguage = "bn",
+            profile = bnProfile
+        )
+        assertTrue(sysPrompt.contains("1/3"))
+        assertTrue(sysPrompt.contains("FAITHFUL ROMANCE, INTIMACY & EMOTIONAL DEPTH"))
+        assertTrue(sysPrompt.contains("ফারসি"))
+
+        val finalSectionPrompt = com.example.data.summary.FullBookSummaryEngine.buildPass2SectionPrompt(
+            bookTitle = bp.bookTitle,
+            author = "Khaled Hosseini",
+            blueprint = bp,
+            section = bp.sections.last(),
+            sectionNumber = bp.sections.size,
+            totalSections = bp.sections.size,
+            targetUnits = 550,
+            profile = bnProfile,
+            targetLanguage = "bn",
+            rollingMemory = "Laila returns to Kabul.",
+            activeClues = emptyList(),
+            lockedGlossary = bnGlossary,
+            sectionRawText = "[Page 253]\nKabul epilogue."
+        )
+        assertTrue(finalSectionPrompt.contains("Mariam -> মরিয়ম"))
+        assertTrue(finalSectionPrompt.contains("Farsi -> ফারসি"))
+        assertTrue(finalSectionPrompt.contains("FINAL CHAPTER MANDATE"))
+        assertTrue(finalSectionPrompt.contains("[Page 253]"))
+
+        // 4. Summary PDF labels use অধ্যায় X / মোট পাতা / মূল বই (NEVER অনুদিত পাতা or মূল পাতা)
+        val coverMeta = com.example.data.pdf.BanglaPdfGenerator.formatSummaryCoverMeta(
+            author = "Khaled Hosseini",
+            summaryMetadata = com.example.data.pdf.SummaryPdfMetadata(
+                totalChapters = 22,
+                originalBookPages = 253,
+                editionLabel = "Novel Edition"
+            ),
+            totalRenderedPdfPages = 31,
+            targetLanguage = "bn",
+            engineSummaryLabel = "BoiPoka Full Book Summary Engine",
+            dateLabel = "14 Dec 2026"
+        )
+        assertTrue(coverMeta.contains("অধ্যায়: মোট 22 অধ্যায়"))
+        assertTrue(coverMeta.contains("মোট পাতা: 31 পাতা"))
+        assertTrue(coverMeta.contains("মূল বই: 253 পৃষ্ঠা"))
+        assertFalse(coverMeta.contains("অনূদিত পাতা"))
+
+        assertEquals("অধ্যায় 3", com.example.data.pdf.BanglaPdfGenerator.formatSummaryPageMarker(3, isContinuation = false, isBanglaTarget = true))
+        assertEquals("অধ্যায় 3 (চলমান)", com.example.data.pdf.BanglaPdfGenerator.formatSummaryPageMarker(3, isContinuation = true, isBanglaTarget = true))
+        assertEquals("অধ্যায় 3  •  পাতা 7", com.example.data.pdf.BanglaPdfGenerator.formatSummaryPageFooter(3, 7, isBanglaTarget = true))
+
+        // 5. v2 Cache Versioning invalidates legacy v1 cached blueprints & summaries automatically
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val storage = com.example.data.summary.SummaryStorage(ctx)
+        assertEquals(2, com.example.data.summary.SummaryStorage.CURRENT_SCHEMA_VERSION)
+        assertTrue(com.example.data.summary.SummaryStorage.buildSummaryKey("bk_atss_253", "bn", com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION).endsWith("::v2"))
+
+        // Plant a legacy v1 blueprint file directly on disk and confirm loadBlueprint / hasBlueprint reject & clean it
+        val legacyDir = java.io.File(ctx.filesDir, "full_book_summary_store/fullBookBlueprints").apply { mkdirs() }
+        val v1KeyHash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("bk_legacy_v1".toByteArray(Charsets.UTF_8))
+            .take(16).joinToString("") { "%02x".format(it) }
+        val legacyBpFile = java.io.File(legacyDir, "bp_$v1KeyHash.json")
+        legacyBpFile.writeText("""{"bookId":"bk_legacy_v1","totalPages":253,"sections":[]}""", Charsets.UTF_8)
+        assertFalse(storage.hasBlueprint("bk_legacy_v1"))
+        assertNull(storage.loadBlueprint("bk_legacy_v1"))
+        assertFalse(legacyBpFile.exists())
+
+        // Plant a legacy v1 summary JSON inside fullBookSummaries and confirm listAllSummaries ignores & deletes it
+        val sumDir = java.io.File(ctx.filesDir, "full_book_summary_store/fullBookSummaries").apply { mkdirs() }
+        val legacySumFile = java.io.File(sumDir, "sum_legacy_v1_test.json")
+        legacySumFile.writeText("""{"schemaVersion":1,"summaryKey":"bk_legacy_v1::bn::novel","bookId":"bk_legacy_v1","bookTitle":"Old Truncated","totalPages":253,"sections":[]}""", Charsets.UTF_8)
+        assertTrue(storage.listAllSummaries().none { it.bookId == "bk_legacy_v1" })
+        assertFalse(legacySumFile.exists())
+
+        // Verify v2 blueprint with locked glossary round-trips cleanly
+        storage.saveBlueprint(bp)
+        val reloaded = storage.loadBlueprint("bk_atss_253")
+        assertNotNull(reloaded)
+        assertEquals(2, reloaded!!.schemaVersion)
+        assertEquals("মরিয়ম", reloaded.glossaryFor("bn")["Mariam"])
+        assertEquals("ফারসি", reloaded.glossaryFor("bn")["Farsi"])
+    }
+
+    @Test
+    fun v14_1_fullBookSummaryEngine_pass1TenPageBatchesAndMaxTokensDetection() {
+        assertEquals(10, com.example.data.summary.FullBookSummaryEngine.PASS1_BEAT_BATCH_PAGES)
+        assertTrue(com.example.data.summary.FullBookSummaryEngine.PASS1_BEAT_MAX_OUTPUT_TOKENS >= 4096)
+
+        val repo = BoiPokaAiRepository()
+        assertTrue(repo.isMaxTokensError(IllegalStateException("Content generation stopped. Reason: MAX_TOKENS")))
+        assertTrue(repo.isMaxTokensError(RuntimeException("Finish reason: max_tokens")))
+        assertFalse(repo.isMaxTokensError(IllegalStateException("HTTP 429 Too Many Requests")))
+        assertFalse(repo.isMaxTokensError(IllegalStateException("Connection timed out")))
+    }
+
+    @Test
+    fun v14_2_byokActivePresetsLiveDiscovery404FallbackAndByokNeuralTts() {
+        // 1. Active Gemini & OpenRouter presets + transparent migration of retired model IDs
+        assertEquals("gemini-3.8-flash", com.example.data.ai.ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL)
+        assertEquals(
+            listOf("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"),
+            com.example.data.ai.ByokProviderStore.GEMINI_MODEL_PRESETS.map { it.id }
+        )
+        assertEquals("openrouter/free", com.example.data.ai.ByokProviderStore.OPENROUTER_FREE_MODEL_PRESETS.first().id)
+        assertEquals("Always Works", com.example.data.ai.ByokProviderStore.OPENROUTER_FREE_MODEL_PRESETS.first().badge)
+        assertTrue(
+            com.example.data.ai.ByokProviderStore.OPENROUTER_FREE_MODEL_PRESETS.none {
+                it.id.equals("google/gemini-2.0-flash-exp:free", ignoreCase = true)
+            }
+        )
+
+        // Direct migration mapping checks
+        assertEquals(
+            "gemini-3.5-flash-lite",
+            com.example.data.ai.ByokProviderStore.migrateRetiredModelId("gemini-2.5-flash-lite", com.example.data.ai.AiProviderMode.GOOGLE_GEMINI)
+        )
+        assertEquals(
+            "gemini-3.8-flash",
+            com.example.data.ai.ByokProviderStore.migrateRetiredModelId("gemini-2.5-flash", com.example.data.ai.AiProviderMode.GOOGLE_GEMINI)
+        )
+        assertEquals(
+            "gemini-3.8-flash",
+            com.example.data.ai.ByokProviderStore.migrateRetiredModelId("gemini-2.0-flash", com.example.data.ai.AiProviderMode.GOOGLE_GEMINI)
+        )
+        assertEquals(
+            "gemini-3.8-flash",
+            com.example.data.ai.ByokProviderStore.migrateRetiredModelId("gemini-1.5-pro", com.example.data.ai.AiProviderMode.GOOGLE_GEMINI)
+        )
+        assertEquals(
+            "gemini-3.8-flash",
+            com.example.data.ai.ByokProviderStore.migrateRetiredModelId("gemini-4-argon", com.example.data.ai.AiProviderMode.GOOGLE_GEMINI)
+        )
+        assertEquals(
+            "openrouter/free",
+            com.example.data.ai.ByokProviderStore.migrateRetiredModelId("google/gemini-2.0-flash-exp:free", com.example.data.ai.AiProviderMode.OPENROUTER)
+        )
+
+        // SharedPreferences automatic migration on ByokProviderStore load
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val rawPrefs = ctx.getSharedPreferences("boipoka_byok_vault_v1", android.content.Context.MODE_PRIVATE)
+        rawPrefs.edit()
+            .putString("gemini_model_id", "gemini-2.5-flash-lite")
+            .putString("openrouter_model_id", "google/gemini-2.0-flash-exp:free")
+            .commit()
+        val store = com.example.data.ai.ByokProviderStore(ctx)
+        assertEquals("gemini-3.5-flash-lite", store.currentConfig().geminiModelId)
+        assertEquals("openrouter/free", store.currentConfig().openRouterModelId)
+        assertEquals("gemini-3.5-flash-lite", rawPrefs.getString("gemini_model_id", null))
+        assertEquals("openrouter/free", rawPrefs.getString("openrouter_model_id", null))
+
+        // 2. Live model list JSON parsing (Google Gemini & OpenRouter)
+        val geminiModelsJson = """
+            {
+              "models": [
+                {"name": "models/text-embedding-004", "displayName": "Text Embedding", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemini-embedding-001", "displayName": "Gemini Embedding", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/imagen-3.0-generate-002", "displayName": "Imagen 3", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/aqa", "displayName": "AQA", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.8-flash-tts", "displayName": "Gemini 3.8 TTS", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.5-flash-lite", "displayName": "Gemini 3.5 Flash-Lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.8-flash", "displayName": "Gemini 3.8 Flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-4-hydrogen", "displayName": "Gemini 4 Hydrogen", "supportedGenerationMethods": ["generateContent"]}
+              ]
+            }
+        """.trimIndent()
+        val parsedGeminiModels = com.example.data.ai.ByokRestClient.parseGeminiModelsList(geminiModelsJson)
+        assertEquals(
+            listOf("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"),
+            parsedGeminiModels.map { it.id }
+        )
+
+        val openRouterModelsJson = """
+            {
+              "data": [
+                {"id": "openai/gpt-4o", "name": "OpenAI: GPT-4o", "pricing": {"prompt": "0.000005", "completion": "0.000015"}},
+                {"id": "meta-llama/llama-3.3-70b-instruct:free", "name": "Meta: Llama 3.3 70B (free)", "pricing": {"prompt": "0", "completion": "0"}},
+                {"id": "deepseek/deepseek-r1:free", "name": "DeepSeek: R1 (free)", "pricing": {"prompt": "0", "completion": "0"}}
+              ]
+            }
+        """.trimIndent()
+        val parsedOrModels = com.example.data.ai.ByokRestClient.parseOpenRouterFreeModelsList(openRouterModelsJson)
+        assertEquals("openrouter/free", parsedOrModels.first().id)
+        assertTrue(parsedOrModels.any { it.id == "deepseek/deepseek-r1:free" })
+        assertTrue(parsedOrModels.any { it.id == "meta-llama/llama-3.3-70b-instruct:free" })
+        assertTrue(parsedOrModels.none { it.id == "openai/gpt-4o" })
+
+        // 3. Gemini 404 model auto-fallback & HTTP 400 thinkingConfig retry
+        val calledUrls = mutableListOf<String>()
+        val fallbackReply = com.example.data.ai.ByokRestClient.generateWithGoogleGeminiInternal(
+            apiKey = "AIzaTestKeyForUnitTest1234",
+            modelId = "gemini-3.9-custom-retired",
+            systemInstruction = "Translate concisely.",
+            prompt = "Hello",
+            disableThinking = true,
+            postExecutor = { url, headers, _, _ ->
+                assertEquals("AIzaTestKeyForUnitTest1234", headers["x-goog-api-key"])
+                calledUrls.add(url.toString())
+                when {
+                    url.toString().contains("gemini-3.9-custom-retired") ->
+                        404 to """{"error":{"message":"Model not found"}}"""
+                    url.toString().contains("gemini-3.8-flash") ->
+                        200 to """{"candidates":[{"content":{"parts":[{"text":"নমস্কার"}]}}]}"""
+                    else -> 500 to "{}"
+                }
+            }
+        )
+        assertEquals("নমস্কার", fallbackReply)
+        assertEquals(2, calledUrls.size)
+        assertTrue(calledUrls[0].contains("gemini-3.9-custom-retired"))
+        assertTrue(calledUrls[1].contains("gemini-3.8-flash"))
+
+        // 4. BYOK Google Gemini Neural Audio TTS base64 parsing & 4 MB response cap
+        val samplePcm = byteArrayOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08)
+        val sampleB64 = android.util.Base64.encodeToString(samplePcm, android.util.Base64.NO_WRAP)
+        val audioResponseJson = """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "parts": [
+                      {
+                        "inlineData": {
+                          "mimeType": "audio/L16;codec=pcm;rate=24000",
+                          "data": "$sampleB64"
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedAudio = com.example.data.ai.ByokRestClient.parseGeminiAudioResponse(audioResponseJson)
+        assertNotNull(parsedAudio)
+        assertTrue(samplePcm.contentEquals(parsedAudio!!.first))
+        assertEquals("audio/L16;codec=pcm;rate=24000", parsedAudio.second)
+
+        var capturedAudioMaxBytes = 0
+        var capturedPayload = ""
+        val synthesized = com.example.data.ai.ByokRestClient.synthesizeSpeechWithGoogleGeminiInternal(
+            apiKey = "AIzaTestKeyForUnitTest1234",
+            text = "সোনার বাংলা",
+            voiceName = "Sulafat",
+            languageCode = "bn-BD",
+            styleDirective = "Warm storyteller",
+            preferLiteModel = false,
+            postExecutor = { url, _, body, maxBytes ->
+                capturedAudioMaxBytes = maxBytes
+                capturedPayload = body
+                assertTrue(url.toString().contains("gemini-3.8-flash-tts"))
+                200 to audioResponseJson
+            }
+        )
+        assertEquals(4 * 1024 * 1024, capturedAudioMaxBytes)
+        assertTrue(capturedPayload.contains("AUDIO"))
+        assertTrue(capturedPayload.contains("Sulafat"))
+        assertTrue(synthesized.usedByok)
+        assertTrue(samplePcm.contentEquals(synthesized.bytes))
+
+        // 5. BanglaTtsManager voice badge shows Gemini BYOK • সোহিনী when BYOK is used
+        val ttsManager = com.example.data.audio.BanglaTtsManager(ctx)
+        assertEquals(
+            "Gemini BYOK • সোহিনী",
+            ttsManager.resolveAiEngineBadgeLabel(
+                personaBanglaName = "সোহিনী",
+                languageCode = "bn",
+                preferLiteModel = false,
+                usedByok = true
+            )
+        )
+        ttsManager.shutdown()
+
+        // 6. Refresh Live Models button renders & triggers callback in ByokProviderConfigPanel
+        var refreshedMode: com.example.data.ai.AiProviderMode? = null
+        composeTestRule.setContent {
+            BoiPokaTheme(themeMode = "amoled", accentColorPreset = "emerald") {
+                androidx.compose.foundation.layout.Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                ) {
+                    com.example.ui.components.ByokProviderConfigPanel(
+                        config = com.example.data.ai.ByokConfig(mode = com.example.data.ai.AiProviderMode.GOOGLE_GEMINI),
+                        testing = false,
+                        testResult = null,
+                        onSelectMode = {},
+                        onSaveGeminiKey = {},
+                        onClearGeminiKey = {},
+                        onSelectGeminiModel = {},
+                        onSaveOpenRouterKey = {},
+                        onClearOpenRouterKey = {},
+                        onSelectOpenRouterModel = {},
+                        onToggleAutoFallback = {},
+                        onTestConnection = { _, _, _ -> },
+                        onRefreshLiveModels = { mode, _ -> refreshedMode = mode }
+                    )
+                }
+            }
+        }
+        composeTestRule.onNodeWithTag("byok_refresh_live_models_button")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        assertEquals(com.example.data.ai.AiProviderMode.GOOGLE_GEMINI, refreshedMode)
     }
 }
 

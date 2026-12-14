@@ -290,6 +290,10 @@ fun ContinuousPdfCanvas(
                 Modifier
             }
 
+            val highlightsByPage = remember(savedWordsForBook) {
+                savedWordsForBook.filter { it.hasHighlight }.groupBy { it.pageNumber }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -316,9 +320,7 @@ fun ContinuousPdfCanvas(
                             paperMode = paperMode,
                             tapTranslateEnabled = tapTranslateEnabled,
                             activeSelection = activeSelection?.takeIf { it.pageIndex == pageIndex },
-                            savedHighlightsForPage = remember(savedWordsForBook, pageIndex) {
-                                savedWordsForBook.filter { it.pageNumber == pageIndex && it.hasHighlight }
-                            },
+                            savedHighlightsForPage = highlightsByPage[pageIndex].orEmpty(),
                             activeReadAlongSentenceIndex = if (activeReadAlongPageIndex == pageIndex) activeReadAlongSentenceIndex else null,
                             onSelectionCommitted = onSelectionCommitted,
                             onEmptyAreaTapped = onEmptyAreaTapped,

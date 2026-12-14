@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -206,6 +207,21 @@ class MainActivity : ComponentActivity() {
         return super.onKeyUp(keyCode, event)
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE -> {
+                AppContainer.trimMemoryIfCreated(aggressive = true)
+            }
+            level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                AppContainer.trimMemoryIfCreated(aggressive = false)
+            }
+        }
+    }
+
     companion object {
         @Suppress("DEPRECATION")
         fun extractExternalPdfUri(intent: Intent?): Uri? {
@@ -400,11 +416,11 @@ fun BoiPokaStudioApp(
                         if (showPrimaryChrome && !useNavigationRail) {
                             Column {
                                 HorizontalDivider(
-                                    thickness = 0.8.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                                    thickness = 1.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f)
                                 )
                                 NavigationBar(
-                                    containerColor = MaterialTheme.colorScheme.surface,
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                                     tonalElevation = 0.dp
                                 ) {
                                     topLevelTabs.forEach { tab ->

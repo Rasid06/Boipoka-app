@@ -15,7 +15,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 
 private const val TAG = "OnDeviceMlKitTranslator"
@@ -50,7 +49,17 @@ class OnDeviceMlKitTranslator {
     private val _state = MutableStateFlow(OfflineModelPackState())
     val state: StateFlow<OfflineModelPackState> = _state.asStateFlow()
 
-    private val translatorCache = ConcurrentHashMap<String, Translator>()
+    private val translatorLock = Any()
+    // Bounded LRU pool (max 3 active native ML Kit Translator instances) to cap native RAM (~30-50 MB each)
+    private val translatorCache = object : LinkedHashMap<String, Translator>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Translator>?): Boolean {
+            if (size > MAX_ACTIVE_TRANSLATORS && eldest != null) {
+                runCatching { eldest.value.close() }
+                return true
+            }
+            return false
+        }
+    }
 
     private fun safeModelManager(): RemoteModelManager? {
         return try {
@@ -253,17 +262,20 @@ class OnDeviceMlKitTranslator {
 
     private fun getOrCreateTranslator(srcMl: String, tgtMl: String): Translator? {
         val key = "$srcMl|$tgtMl"
-        return try {
-            translatorCache.getOrPut(key) {
+        return synchronized(translatorLock) {
+            translatorCache[key]?.let { return@synchronized it }
+            try {
                 val options = TranslatorOptions.Builder()
                     .setSourceLanguage(srcMl)
                     .setTargetLanguage(tgtMl)
                     .build()
-                Translation.getClient(options)
+                val created = Translation.getClient(options)
+                translatorCache[key] = created
+                created
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to create ML Kit translator $srcMl->$tgtMl: ${t.message}")
+                null
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed to create ML Kit translator $srcMl->$tgtMl: ${t.message}")
-            null
         }
     }
 
@@ -285,12 +297,32 @@ class OnDeviceMlKitTranslator {
         }
     }
 
+    /**
+     * Releases all cached native ML Kit Translator instances except the most recently used one,
+     * reducing native RAM under memory pressure while keeping instant lookup for the active language pair.
+     */
+    fun trimIdleTranslators(keepMostRecent: Int = 1) {
+        synchronized(translatorLock) {
+            val targetKeep = keepMostRecent.coerceAtLeast(0)
+            while (translatorCache.size > targetKeep) {
+                val eldestKey = translatorCache.keys.firstOrNull() ?: break
+                val evicted = translatorCache.remove(eldestKey)
+                runCatching { evicted?.close() }
+            }
+        }
+    }
+
+    internal fun activeCachedTranslatorCount(): Int = synchronized(translatorLock) { translatorCache.size }
+
     fun closeAll() {
-        translatorCache.values.forEach { runCatching { it.close() } }
-        translatorCache.clear()
+        synchronized(translatorLock) {
+            translatorCache.values.forEach { runCatching { it.close() } }
+            translatorCache.clear()
+        }
     }
 
     companion object {
+        const val MAX_ACTIVE_TRANSLATORS = 3
         val POPULAR_OFFLINE_PACKS: List<Pair<String, String>> = listOf(
             "bn" to "বাংলা (EN ↔ BN)",
             "hi" to "हिन्दी (Hindi)",

@@ -63,6 +63,12 @@ data class ConvertedPageContent(
     val engineBadge: String = ""
 )
 
+data class SummaryPdfMetadata(
+    val totalChapters: Int,
+    val originalBookPages: Int,
+    val editionLabel: String = ""
+)
+
 data class GeneratedBanglaPdfResult(
     val outputFile: File,
     val totalRenderedPages: Int,
@@ -90,6 +96,67 @@ object BanglaPdfGenerator {
     private const val FOOTER_Y = 816f
     private const val CONTENT_BOTTOM_Y = 786f
 
+    internal fun formatSummaryCoverMeta(
+        author: String,
+        summaryMetadata: SummaryPdfMetadata,
+        totalRenderedPdfPages: Int,
+        targetLanguage: String,
+        engineSummaryLabel: String,
+        dateLabel: String
+    ): String {
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        val isBanglaTarget = targetCanon == "bn"
+        val targetNativeDisplay = LanguageRegistry.displayName(targetCanon, includeNative = true)
+        return buildString {
+            if (isBanglaTarget) {
+                if (author.isNotBlank()) appendLine("মূল লেখক / উৎস: $author")
+                appendLine("অধ্যায়: মোট ${summaryMetadata.totalChapters} অধ্যায়")
+                appendLine("মোট পাতা: $totalRenderedPdfPages পাতা")
+                appendLine("মূল বই: ${summaryMetadata.originalBookPages} পৃষ্ঠা")
+                appendLine("ইঞ্জিন: $engineSummaryLabel")
+                appendLine("তৈরির তারিখ: $dateLabel")
+            } else {
+                if (author.isNotBlank()) appendLine("Author / Source: $author")
+                appendLine("Chapters: ${summaryMetadata.totalChapters} chapters")
+                appendLine("Total Pages: $totalRenderedPdfPages pages")
+                appendLine("Original Book: ${summaryMetadata.originalBookPages} pages")
+                appendLine("Language: $targetNativeDisplay")
+                appendLine("Engine: $engineSummaryLabel")
+                appendLine("Generated: $dateLabel")
+            }
+        }.trim()
+    }
+
+    internal fun formatSummaryPageMarker(
+        chapterNumber: Int,
+        isContinuation: Boolean,
+        isBanglaTarget: Boolean
+    ): String = when {
+        isBanglaTarget && !isContinuation -> "অধ্যায় $chapterNumber"
+        isBanglaTarget -> "অধ্যায় $chapterNumber (চলমান)"
+        !isContinuation -> "Chapter $chapterNumber"
+        else -> "Chapter $chapterNumber (cont.)"
+    }
+
+    internal fun formatSummaryPageFooter(
+        chapterNumber: Int,
+        pdfPageNumber: Int,
+        isBanglaTarget: Boolean
+    ): String = if (isBanglaTarget) {
+        "অধ্যায় $chapterNumber  •  পাতা $pdfPageNumber"
+    } else {
+        "Chapter $chapterNumber  •  Page $pdfPageNumber"
+    }
+
+    internal fun formatSummaryChapterPill(
+        chapterNumber: Int,
+        engineBadge: String,
+        isBanglaTarget: Boolean
+    ): String {
+        val label = if (isBanglaTarget) "অধ্যায় $chapterNumber" else "Chapter $chapterNumber"
+        return if (engineBadge.isNotBlank()) "$label  •  $engineBadge" else label
+    }
+
     suspend fun generateBanglaBookPdf(
         context: Context,
         bookTitle: String,
@@ -101,6 +168,7 @@ object BanglaPdfGenerator {
         engineSummaryLabel: String,
         sourceLanguage: String = "en",
         targetLanguage: String = "bn",
+        summaryMetadata: SummaryPdfMetadata? = null,
         onBuildProgress: (renderedBatches: Int, totalBatches: Int) -> Unit = { _, _ -> }
     ): GeneratedBanglaPdfResult = withContext(Dispatchers.IO) {
         require(pages.isNotEmpty()) { "কমপক্ষে ১টি অনুবাদ করা পেজ প্রয়োজন।" }
@@ -111,12 +179,18 @@ object BanglaPdfGenerator {
         val outDir = File(context.filesDir, "converted_bangla_pdfs").apply { if (!exists()) mkdirs() }
         val safeTitle = sanitizeFileStem(bookTitle)
         val langSlug = if (isBanglaTarget) "bangla" else targetCanon.lowercase().replace(Regex("[^a-z0-9]"), "")
-        val modeTag = if (layoutMode == BanglaPdfLayoutMode.BILINGUAL) {
+        val modeTag = if (summaryMetadata != null) {
+            "${langSlug}_summary"
+        } else if (layoutMode == BanglaPdfLayoutMode.BILINGUAL) {
             if (isBanglaTarget) "bilingual" else "${langSlug}_bilingual"
         } else {
             langSlug
         }
-        val rangeTag = "p${startPageOneBased}_${endPageOneBased}"
+        val rangeTag = if (summaryMetadata != null) {
+            "ch1_${summaryMetadata.totalChapters}"
+        } else {
+            "p${startPageOneBased}_${endPageOneBased}"
+        }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
         val finalFile = File(outDir, "${safeTitle}_${modeTag}_${rangeTag}_$stamp.pdf")
 
@@ -130,13 +204,14 @@ object BanglaPdfGenerator {
         var usedNativeSuccessfully = true
 
         try {
-            // Render cover + batches sequentially so native PdfDocument RAM stays tiny even for 500 pages
-            var runningOutputPageNumber = 1
+            // For Summary PDF exports, render chapter batches first starting at page 2 so we know the
+            // exact total rendered PDF page count (Y = 1 cover + content pages) before drawing the cover page!
+            var runningOutputPageNumber = if (summaryMetadata != null) 2 else 1
 
             for ((batchIdx, batchPages) in batches.withIndex()) {
                 coroutineContext.ensureActive()
                 val batchFile = File(tempBatchDir, "batch_${batchIdx.toString().padStart(4, '0')}.pdf")
-                val includeCover = batchIdx == 0
+                val includeCover = summaryMetadata == null && batchIdx == 0
                 val renderedCount = renderBatchWithAndroidPdfDocument(
                     context = context,
                     bookTitle = bookTitle,
@@ -151,7 +226,8 @@ object BanglaPdfGenerator {
                     sourceLanguage = sourceCanon,
                     targetLanguage = targetCanon,
                     startingOutputPageNumber = runningOutputPageNumber,
-                    targetFile = batchFile
+                    targetFile = batchFile,
+                    summaryMetadata = summaryMetadata
                 )
                 if (renderedCount <= 0 || !batchFile.exists() || batchFile.length() < 64L) {
                     usedNativeSuccessfully = false
@@ -161,6 +237,35 @@ object BanglaPdfGenerator {
                 totalRenderedPages += renderedCount
                 runningOutputPageNumber += renderedCount
                 onBuildProgress(batchIdx + 1, batches.size)
+            }
+
+            if (usedNativeSuccessfully && batchFiles.isNotEmpty() && summaryMetadata != null) {
+                val coverFile = File(tempBatchDir, "cover_0000.pdf")
+                val actualFinalPageCount = totalRenderedPages + 1
+                val coverCount = renderBatchWithAndroidPdfDocument(
+                    context = context,
+                    bookTitle = bookTitle,
+                    author = author,
+                    batchPages = emptyList(),
+                    layoutMode = layoutMode,
+                    includeCoverPage = true,
+                    totalSourcePages = pages.size,
+                    startPageOneBased = startPageOneBased,
+                    endPageOneBased = endPageOneBased,
+                    engineSummaryLabel = engineSummaryLabel,
+                    sourceLanguage = sourceCanon,
+                    targetLanguage = targetCanon,
+                    startingOutputPageNumber = 1,
+                    targetFile = coverFile,
+                    summaryMetadata = summaryMetadata,
+                    summaryCoverActualTotalPages = actualFinalPageCount
+                )
+                if (coverCount > 0 && coverFile.exists() && coverFile.length() >= 64L) {
+                    batchFiles.add(0, coverFile)
+                    totalRenderedPages = actualFinalPageCount
+                } else {
+                    usedNativeSuccessfully = false
+                }
             }
 
             if (usedNativeSuccessfully && batchFiles.isNotEmpty()) {
@@ -177,7 +282,8 @@ object BanglaPdfGenerator {
                     pages = pages,
                     layoutMode = layoutMode,
                     targetLanguage = targetCanon,
-                    outputFile = finalFile
+                    outputFile = finalFile,
+                    summaryMetadata = summaryMetadata
                 )
                 onBuildProgress(batches.size, batches.size)
             }
@@ -207,7 +313,9 @@ object BanglaPdfGenerator {
         sourceLanguage: String = "en",
         targetLanguage: String = "bn",
         startingOutputPageNumber: Int,
-        targetFile: File
+        targetFile: File,
+        summaryMetadata: SummaryPdfMetadata? = null,
+        summaryCoverActualTotalPages: Int = 0
     ): Int {
         var doc: PdfDocument? = null
         return try {
@@ -316,12 +424,21 @@ object BanglaPdfGenerator {
                     textSize = 10.5f
                     typeface = uiTypeface
                 }
-                val editionBanner = if (isBanglaTarget) {
-                    "BOIPOKA STUDIO  •  BANGLA EDITION"
-                } else {
-                    "BOIPOKA STUDIO  •  ${targetEnglishName.uppercase(Locale.US)} EDITION"
+                val editionBanner = when {
+                    summaryMetadata != null && isBanglaTarget ->
+                        "BOIPOKA STUDIO  •  FULL BOOK SUMMARY"
+                    summaryMetadata != null ->
+                        "BOIPOKA STUDIO  •  ${targetEnglishName.uppercase(Locale.US)} SUMMARY"
+                    isBanglaTarget ->
+                        "BOIPOKA STUDIO  •  BANGLA EDITION"
+                    else ->
+                        "BOIPOKA STUDIO  •  ${targetEnglishName.uppercase(Locale.US)} EDITION"
                 }
                 val editionSub = when {
+                    summaryMetadata != null && isBanglaTarget ->
+                        "পূর্ণাঙ্গ বই সামারি সংস্করণ (${summaryMetadata.editionLabel.ifBlank { "Novel Edition" }})"
+                    summaryMetadata != null ->
+                        "Full Book Summary Edition ($targetNativeDisplay)"
                     isBanglaTarget && layoutMode == BanglaPdfLayoutMode.BILINGUAL ->
                         "দ্বিভাষিক সংস্করণ ($sourceDisplay + বাংলা)"
                     isBanglaTarget ->
@@ -362,21 +479,32 @@ object BanglaPdfGenerator {
                     typeface = uiTypeface
                 }
                 val dateLabel = SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date())
-                val metaBlock = buildString {
-                    if (isBanglaTarget) {
-                        if (author.isNotBlank()) appendLine("মূল লেখক / উৎস: $author")
-                        appendLine("ভাষা: $sourceDisplay → বাংলা")
-                        appendLine("অনূদিত পাতা: পাতা $startPageOneBased – $endPageOneBased (মোট $totalSourcePages পাতা)")
-                        appendLine("অনুবাদ ইঞ্জিন: $engineSummaryLabel")
-                        appendLine("তৈরির তারিখ: $dateLabel")
-                    } else {
-                        if (author.isNotBlank()) appendLine("Author / Source: $author")
-                        appendLine("Languages: $sourceDisplay → $targetNativeDisplay")
-                        appendLine("Translated Pages: $startPageOneBased – $endPageOneBased ($totalSourcePages pages)")
-                        appendLine("Engine: $engineSummaryLabel")
-                        appendLine("Generated: $dateLabel")
-                    }
-                }.trim()
+                val metaBlock = if (summaryMetadata != null) {
+                    formatSummaryCoverMeta(
+                        author = author,
+                        summaryMetadata = summaryMetadata,
+                        totalRenderedPdfPages = summaryCoverActualTotalPages.coerceAtLeast(1),
+                        targetLanguage = targetCanon,
+                        engineSummaryLabel = engineSummaryLabel,
+                        dateLabel = dateLabel
+                    )
+                } else {
+                    buildString {
+                        if (isBanglaTarget) {
+                            if (author.isNotBlank()) appendLine("মূল লেখক / উৎস: $author")
+                            appendLine("ভাষা: $sourceDisplay → বাংলা")
+                            appendLine("অনূদিত পাতা: পাতা $startPageOneBased – $endPageOneBased (মোট $totalSourcePages পাতা)")
+                            appendLine("অনুবাদ ইঞ্জিন: $engineSummaryLabel")
+                            appendLine("তৈরির তারিখ: $dateLabel")
+                        } else {
+                            if (author.isNotBlank()) appendLine("Author / Source: $author")
+                            appendLine("Languages: $sourceDisplay → $targetNativeDisplay")
+                            appendLine("Translated Pages: $startPageOneBased – $endPageOneBased ($totalSourcePages pages)")
+                            appendLine("Engine: $engineSummaryLabel")
+                            appendLine("Generated: $dateLabel")
+                        }
+                    }.trim()
+                }
                 val metaLayout = StaticLayout.Builder
                     .obtain(metaBlock, 0, metaBlock.length, metaPaint, contentWidth)
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL)
@@ -388,7 +516,11 @@ object BanglaPdfGenerator {
                 canvas.restore()
 
                 canvas.drawText(
-                    "Generated by BoiPoka Studio (24-Language Book Converter)",
+                    if (summaryMetadata != null) {
+                        "Generated by BoiPoka Studio (Full Book Summary Engine)"
+                    } else {
+                        "Generated by BoiPoka Studio (24-Language Book Converter)"
+                    },
                     MARGIN_X,
                     FOOTER_Y,
                     footerPaint
@@ -398,7 +530,7 @@ object BanglaPdfGenerator {
                 localPageCount += 1
             }
 
-            // 2. Render each converted source page with automatic multi-page flow (zero text clipping!)
+            // 2. Render each converted source page / summary chapter with automatic multi-page flow (zero text clipping!)
             val shortHeaderTitle = bookTitle.take(44)
             for (item in batchPages) {
                 val blocks = buildPageTextBlocks(
@@ -417,7 +549,9 @@ object BanglaPdfGenerator {
                 fun startNewOutputPage() {
                     currentPage?.let { prev ->
                         canvas?.drawLine(MARGIN_X, FOOTER_Y - 16f, PAGE_WIDTH - MARGIN_X, FOOTER_Y - 16f, dividerPaint)
-                        val footerText = if (isBanglaTarget) {
+                        val footerText = if (summaryMetadata != null) {
+                            formatSummaryPageFooter(item.sourcePageNumberOneBased, pageSeq, isBanglaTarget)
+                        } else if (isBanglaTarget) {
                             "মূল পাতা ${item.sourcePageNumberOneBased}  •  পাতা $pageSeq"
                         } else {
                             "Source p.${item.sourcePageNumberOneBased}  •  Page $pageSeq"
@@ -435,11 +569,19 @@ object BanglaPdfGenerator {
                     val c = started.canvas
                     c.drawColor(Color.rgb(253, 252, 248))
                     c.drawText(shortHeaderTitle, MARGIN_X, HEADER_TOP_Y, headerPaint)
-                    val pageMarker = when {
-                        isBanglaTarget && continuationIndex == 0 -> "মূল পাতা ${item.sourcePageNumberOneBased}"
-                        isBanglaTarget -> "মূল পাতা ${item.sourcePageNumberOneBased} (চলমান)"
-                        continuationIndex == 0 -> "Source p.${item.sourcePageNumberOneBased}"
-                        else -> "Source p.${item.sourcePageNumberOneBased} (cont.)"
+                    val pageMarker = if (summaryMetadata != null) {
+                        formatSummaryPageMarker(
+                            chapterNumber = item.sourcePageNumberOneBased,
+                            isContinuation = continuationIndex > 0,
+                            isBanglaTarget = isBanglaTarget
+                        )
+                    } else {
+                        when {
+                            isBanglaTarget && continuationIndex == 0 -> "মূল পাতা ${item.sourcePageNumberOneBased}"
+                            isBanglaTarget -> "মূল পাতা ${item.sourcePageNumberOneBased} (চলমান)"
+                            continuationIndex == 0 -> "Source p.${item.sourcePageNumberOneBased}"
+                            else -> "Source p.${item.sourcePageNumberOneBased} (cont.)"
+                        }
                     }
                     val markerWidth = headerPaint.measureText(pageMarker)
                     c.drawText(pageMarker, PAGE_WIDTH - MARGIN_X - markerWidth, HEADER_TOP_Y, headerPaint)
@@ -450,13 +592,17 @@ object BanglaPdfGenerator {
 
                 startNewOutputPage()
 
-                // Source page badge pill at start of each original page
+                // Source page / chapter badge pill at start of each unit
                 canvas?.let { c ->
-                    val pageWord = if (isBanglaTarget) "পাতা" else "Page"
-                    val badgeText = if (item.engineBadge.isNotBlank()) {
-                        "$pageWord ${item.sourcePageNumberOneBased}  •  ${item.engineBadge}"
+                    val badgeText = if (summaryMetadata != null) {
+                        formatSummaryChapterPill(item.sourcePageNumberOneBased, item.engineBadge, isBanglaTarget)
                     } else {
-                        "$pageWord ${item.sourcePageNumberOneBased}"
+                        val pageWord = if (isBanglaTarget) "পাতা" else "Page"
+                        if (item.engineBadge.isNotBlank()) {
+                            "$pageWord ${item.sourcePageNumberOneBased}  •  ${item.engineBadge}"
+                        } else {
+                            "$pageWord ${item.sourcePageNumberOneBased}"
+                        }
                     }
                     val badgeW = (sectionBadgePaint.measureText(badgeText) + 18f).coerceAtMost(contentWidth.toFloat())
                     c.drawRoundRect(
@@ -572,10 +718,12 @@ object BanglaPdfGenerator {
                     }
                 }
 
-                // Finish final output page for this source page
+                // Finish final output page for this source page / summary chapter
                 currentPage?.let { lastPage ->
                     canvas?.drawLine(MARGIN_X, FOOTER_Y - 16f, PAGE_WIDTH - MARGIN_X, FOOTER_Y - 16f, dividerPaint)
-                    val footerText = if (isBanglaTarget) {
+                    val footerText = if (summaryMetadata != null) {
+                        formatSummaryPageFooter(item.sourcePageNumberOneBased, pageSeq, isBanglaTarget)
+                    } else if (isBanglaTarget) {
                         "মূল পাতা ${item.sourcePageNumberOneBased}  •  পাতা $pageSeq"
                     } else {
                         "Source p.${item.sourcePageNumberOneBased}  •  Page $pageSeq"
@@ -766,7 +914,8 @@ object BanglaPdfGenerator {
         pages: List<ConvertedPageContent>,
         layoutMode: BanglaPdfLayoutMode,
         targetLanguage: String = "bn",
-        outputFile: File
+        outputFile: File,
+        summaryMetadata: SummaryPdfMetadata? = null
     ): Int {
         runCatching { PDFBoxResourceLoader.init(context.applicationContext) }
         val targetName = LanguageRegistry.displayName(targetLanguage, includeNative = false)
@@ -774,7 +923,11 @@ object BanglaPdfGenerator {
             doc.documentInformation.apply {
                 title = "${bookTitle.ifBlank { "BoiPoka Book" }} ($targetName Edition)"
                 author = "BoiPoka Studio"
-                subject = "${layoutMode.titleBangla} [$targetName] (${pages.size} pages)"
+                subject = if (summaryMetadata != null) {
+                    "Full Book Summary [$targetName] (${summaryMetadata.totalChapters} chapters, ${summaryMetadata.originalBookPages} original pages)"
+                } else {
+                    "${layoutMode.titleBangla} [$targetName] (${pages.size} pages)"
+                }
             }
             for (pageItem in pages) {
                 val page = PDPage(PDRectangle.A4)

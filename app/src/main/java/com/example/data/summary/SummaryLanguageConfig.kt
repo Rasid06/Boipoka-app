@@ -95,10 +95,19 @@ object SummaryLanguageConfig {
     }
 
     /**
-     * Section chunking: 12 pages per section for books <= 150 pages, 20 pages for longer books.
+     * Compact section chunking so 100% of every section's extracted pages and output fit comfortably
+     * inside token limits without ever chopping trailing pages or dropping endings:
+     * - Books <= 300 pages: 12 pages per section (within 10–14p range)
+     * - Books 301–600 pages: 14 pages per section (within 12–16p range)
+     * - Books > 600 pages: 16 pages per section (within 12–16p range)
      */
     fun calculateChunkSizePages(totalPages: Int): Int {
-        return if (totalPages.coerceAtLeast(1) <= 150) 12 else 20
+        val safe = totalPages.coerceAtLeast(1)
+        return when {
+            safe <= 300 -> 12
+            safe <= 600 -> 14
+            else -> 16
+        }
     }
 
     fun isRtlLanguage(langTag: String?): Boolean {
@@ -186,7 +195,7 @@ object SummaryLanguageConfig {
         val targetPages = calculateTargetPages(safeTotal, depth)
         val totalTargetUnits = targetPages * profile.unitsPerPage
         val chunkSize = calculateChunkSizePages(safeTotal)
-        val estimatedSections = ((safeTotal + chunkSize - 1) / chunkSize).coerceIn(1, 45)
+        val estimatedSections = ((safeTotal + chunkSize - 1) / chunkSize).coerceIn(1, 65)
         val readSpeedUnitsPerMin = if (profile.unitType == SummaryUnitType.CHARACTERS) 420 else 210
         val estimatedMinutes = (totalTargetUnits / readSpeedUnitsPerMin).coerceAtLeast(2)
         return SummaryBudgetPlan(
@@ -277,7 +286,9 @@ object SummaryLanguageConfig {
             "bn" -> """
                 Write in smooth, expressive, published-novel modern literary Bengali (চলিত রীতি) like an acclaimed Bengali novelist (never stiff machine translation or textbook bullet summaries).
                 - Use natural relationship pronouns (তুই / তুমি / আপনি) accurately matching intimacy, age, and social hierarchy between characters.
-                - Use natural Bengali transliteration of character and place names consistently throughout.
+                - Use ONE locked canonical Bengali spelling for every character name, place name, and cultural term throughout the entire book (ZERO spelling drift or typos).
+                - Translate cultural and language terms accurately (e.g., Farsi = ফারসি, NEVER ফরাসি; namaz = নামাজ).
+                - Write 100% pure, natural Bengali prose with ZERO stray untranslated English words or phrases.
                 - Ensure flawless Bengali case endings (বিভক্তি) and idiomatic emotional cadence.
             """.trimIndent()
             "hi" -> """

@@ -1,9 +1,16 @@
 package com.example.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "wordbook_entries")
+@Entity(
+    tableName = "wordbook_entries",
+    indices = [
+        Index(value = ["bookId", "pageNumber"]),
+        Index(value = ["nextReviewAtMillis"])
+    ]
+)
 data class WordEntryEntity(
     @PrimaryKey val id: String,
     val bookId: String = "",

@@ -52,7 +52,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.graphics.ImageBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.graphics.asImageBitmap
@@ -71,6 +77,37 @@ import com.example.ui.theme.LocalBanglaReadingConfig
 import com.example.ui.theme.resolveBanglaFontFamily
 import kotlinx.coroutines.flow.distinctUntilChanged
 import java.util.Locale
+
+// Memory-bounded KB cache (max 8 MB) for decoded EPUB inline chapter illustrations
+private val EpubInlineImageCache = object : LruCache<String, ImageBitmap>(
+    minOf((Runtime.getRuntime().maxMemory() / 1024L / 20L).toInt(), 8 * 1024).coerceAtLeast(2 * 1024)
+) {
+    override fun sizeOf(key: String, value: ImageBitmap): Int {
+        return ((value.width.toLong() * value.height.toLong() * 4L) / 1024L).toInt().coerceAtLeast(1)
+    }
+}
+
+internal fun trimEpubInlineImageCache() {
+    EpubInlineImageCache.evictAll()
+}
+
+internal fun decodeDownsampledEpubImage(bytes: ByteArray, maxDimensionPx: Int = 1080): ImageBitmap? {
+    if (bytes.isEmpty()) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+    var sampleSize = 1
+    val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+    while (maxSide / (sampleSize * 2) >= maxDimensionPx) {
+        sampleSize *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.RGB_565
+    }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)?.asImageBitmap()
+}
 
 /**
  * Native Reflowable EPUB Reader Canvas with Paper / Sepia / Night themes,
@@ -166,12 +203,26 @@ fun EpubReflowReaderView(
                         }
 
                         is EpubContentBlock.ImageBlock -> {
-                            val bmp = remember(page.pageIndex, bIdx) {
-                                runCatching {
-                                    BitmapFactory.decodeByteArray(block.imageBytes, 0, block.imageBytes.size)
-                                }.getOrNull()
+                            val imageCacheKey = "${page.pageIndex}_${bIdx}_${block.imageBytes.size}"
+                            val cachedImage = remember(imageCacheKey) {
+                                EpubInlineImageCache.get(imageCacheKey)
                             }
-                            if (bmp != null) {
+                            val decodedImage by produceState<ImageBitmap?>(
+                                initialValue = cachedImage,
+                                key1 = imageCacheKey
+                            ) {
+                                if (value != null) return@produceState
+                                val loaded = withContext(Dispatchers.Default) {
+                                    runCatching {
+                                        decodeDownsampledEpubImage(block.imageBytes, maxDimensionPx = 1080)
+                                    }.getOrNull()
+                                }
+                                if (loaded != null) {
+                                    EpubInlineImageCache.put(imageCacheKey, loaded)
+                                }
+                                value = loaded
+                            }
+                            if (decodedImage != null) {
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
                                     color = mutedColor.copy(alpha = 0.08f),
@@ -183,7 +234,7 @@ fun EpubReflowReaderView(
                                         verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Image(
-                                            bitmap = bmp.asImageBitmap(),
+                                            bitmap = decodedImage!!,
                                             contentDescription = block.altText.ifBlank { "Chapter illustration" },
                                             contentScale = ContentScale.Fit,
                                             modifier = Modifier

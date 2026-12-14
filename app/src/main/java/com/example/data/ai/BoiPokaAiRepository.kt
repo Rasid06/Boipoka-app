@@ -17,6 +17,7 @@ import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.ResponseStoppedException
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.SpeechConfig
@@ -140,7 +141,8 @@ data class TqcReviewResponse(
 data class SynthesizedSpeechAudio(
     val bytes: ByteArray,
     val mimeType: String,
-    val latencyMs: Long = 0L
+    val latencyMs: Long = 0L,
+    val usedByok: Boolean = false
 )
 
 data class AskBookTurn(
@@ -657,7 +659,17 @@ class BoiPokaAiRepository(
         return soonest
     }
 
+    fun isGeminiByokActiveForTts(): Boolean {
+        val cfg = byokStore?.currentConfig() ?: return false
+        return cfg.mode == AiProviderMode.GOOGLE_GEMINI && cfg.hasGeminiKey
+    }
+
+    fun hasSavedGeminiByokKey(): Boolean {
+        return byokStore?.currentConfig()?.hasGeminiKey == true
+    }
+
     fun getTtsCooldownRemainingMs(preferLiteModel: Boolean = false): Long {
+        if (hasSavedGeminiByokKey()) return 0L
         val candidates = if (preferLiteModel) {
             listOf(MODEL_TTS_LITE, MODEL_TTS, MODEL_TTS_PREVIEW_FALLBACK)
         } else {
@@ -739,6 +751,22 @@ class BoiPokaAiRepository(
                 TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in combinedMessage }
         }
         return false
+    }
+
+    internal fun isMaxTokensError(t: Throwable): Boolean {
+        val combinedMessage = listOfNotNull(
+            t.message,
+            t.localizedMessage,
+            t.cause?.message,
+            t.cause?.localizedMessage
+        ).joinToString(" ").lowercase()
+        if (t is ResponseStoppedException) {
+            return combinedMessage.contains("max_tokens") ||
+                combinedMessage.contains("max tokens") ||
+                combinedMessage.isBlank()
+        }
+        return combinedMessage.contains("reason: max_tokens") ||
+            combinedMessage.contains("max_tokens")
     }
 
     internal fun formatFriendlyError(e: Exception, defaultMsg: String): Exception {
@@ -1194,7 +1222,7 @@ class BoiPokaAiRepository(
                             systemInstruction = systemInstruction,
                             prompt = prompt,
                             temperature = temperature,
-                            maxOutputTokens = maxOutputTokens.coerceAtMost(4096)
+                            maxOutputTokens = maxOutputTokens.coerceAtMost(8192)
                         )
                     }
                     AiProviderMode.BUILT_IN -> error("Unreachable")
@@ -1238,53 +1266,82 @@ class BoiPokaAiRepository(
         temperature: Float,
         maxOutputTokens: Int
     ): String {
-        val safeMaxTokens = maxOutputTokens.coerceIn(512, 8192)
+        val initialBudget = maxOutputTokens.coerceIn(1024, 16384)
+        val expectsJson = systemInstruction.contains("JSON", ignoreCase = true)
         val sysContent = systemInstruction.trim().takeIf { it.isNotBlank() }?.let { sys ->
             content { text(sys) }
         }
-        val stdModel = Firebase.ai.generativeModel(
-            modelName = MODEL_STANDARD,
-            generationConfig = generationConfig {
-                this.temperature = temperature
-                this.maxOutputTokens = safeMaxTokens
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
-            },
-            systemInstruction = sysContent
-        )
-        val liteModel = Firebase.ai.generativeModel(
-            modelName = MODEL_LITE,
-            generationConfig = generationConfig {
-                this.temperature = temperature
-                this.maxOutputTokens = safeMaxTokens
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-            },
-            systemInstruction = sysContent
-        )
-        return executeWithModelFallback(
-            preferLite = !preferDeepStandardModel,
-            standardModel = stdModel,
-            liteModel = liteModel,
-            primaryTimeoutMs = 45_000L,
-            fallbackTimeoutMs = 55_000L
-        ) { model ->
-            try {
+
+        suspend fun invokeWithBudget(
+            budget: Int,
+            acceptPartialOnMaxTokens: Boolean
+        ): String {
+            val stdModel = Firebase.ai.generativeModel(
+                modelName = MODEL_STANDARD,
+                generationConfig = generationConfig {
+                    this.temperature = temperature
+                    this.maxOutputTokens = budget
+                    thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                },
+                systemInstruction = sysContent
+            )
+            val liteModel = Firebase.ai.generativeModel(
+                modelName = MODEL_LITE,
+                generationConfig = generationConfig {
+                    this.temperature = temperature
+                    this.maxOutputTokens = budget
+                    thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+                },
+                systemInstruction = sysContent
+            )
+            return executeWithModelFallback(
+                preferLite = !preferDeepStandardModel,
+                standardModel = stdModel,
+                liteModel = liteModel,
+                primaryTimeoutMs = 45_000L,
+                fallbackTimeoutMs = 55_000L
+            ) { model ->
                 val buffer = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    buffer.append(chunk.text.orEmpty())
+                try {
+                    model.generateContentStream(prompt).collect { chunk ->
+                        buffer.append(chunk.text.orEmpty())
+                    }
+                    val streamed = buffer.toString()
+                    if (streamed.isNotBlank()) return@executeWithModelFallback streamed
+                    // Fallback to unary call if stream yielded no text chunks
+                    model.generateContent(prompt).text.orEmpty()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ResponseStoppedException) {
+                    val partial = buffer.toString().trim()
+                    if (acceptPartialOnMaxTokens && isMaxTokensError(e) && partial.length >= 400) {
+                        Log.w(TAG, "Stream hit MAX_TOKENS at budget=$budget after ${partial.length} chars; returning accumulated output")
+                        return@executeWithModelFallback partial
+                    }
+                    throw e
+                } catch (e: UnknownException) {
+                    // Known Firebase AI Logic Ktor SSE chunking/EOF glitch on long responses:
+                    // cleanly retry once using unary generateContent() on the same model before failing over.
+                    Log.w(TAG, "Stream hit UnknownException (cause=${e.cause?.javaClass?.simpleName}: ${e.cause?.message}); retrying unary generateContent()")
+                    currentCoroutineContext().ensureActive()
+                    model.generateContent(prompt).text.orEmpty()
                 }
-                val streamed = buffer.toString()
-                if (streamed.isNotBlank()) return@executeWithModelFallback streamed
-                // Fallback to unary call if stream yielded no text chunks
-                model.generateContent(prompt).text.orEmpty()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: UnknownException) {
-                // Known Firebase AI Logic Ktor SSE chunking/EOF glitch on long responses:
-                // cleanly retry once using unary generateContent() on the same model before failing over.
-                Log.w(TAG, "Stream hit UnknownException (cause=${e.cause?.javaClass?.simpleName}: ${e.cause?.message}); retrying unary generateContent()")
-                currentCoroutineContext().ensureActive()
-                model.generateContent(prompt).text.orEmpty()
             }
+        }
+
+        return try {
+            invokeWithBudget(budget = initialBudget, acceptPartialOnMaxTokens = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isMaxTokensError(e)) throw e
+            val escalatedBudget = if (initialBudget < 8192) 8192 else 16384
+            Log.w(TAG, "Summary model hit MAX_TOKENS at budget=$initialBudget; retrying with escalated budget=$escalatedBudget")
+            currentCoroutineContext().ensureActive()
+            invokeWithBudget(
+                budget = escalatedBudget,
+                acceptPartialOnMaxTokens = !expectsJson
+            )
         }
     }
 
@@ -2826,6 +2883,13 @@ class BoiPokaAiRepository(
             return Result.failure(IllegalArgumentException("Text is empty."))
         }
 
+        val byokCfg = byokStore?.currentConfig()
+        val savedGeminiKey = byokStore?.getDecryptedGeminiKey().orEmpty().trim()
+        val preferGeminiByok = byokCfg?.mode == AiProviderMode.GOOGLE_GEMINI && savedGeminiKey.isNotEmpty()
+        val voiceName = resolveTtsVoiceName(voicePersona)
+        val resolvedBcp47 = resolveTtsLanguageCode(languageCode, banglaAccent)
+        val styleDirective = buildTtsStyleDirective(voicePersona, narrationStyle)
+
         val candidateNames = (if (preferLiteModel) {
             listOf(MODEL_TTS_LITE, MODEL_TTS, MODEL_TTS_PREVIEW_FALLBACK)
         } else {
@@ -2833,9 +2897,50 @@ class BoiPokaAiRepository(
         }).distinct()
 
         return ttsNetworkMutex.withLock {
+            suspend fun trySynthesizeViaGeminiByok(): Result<SynthesizedSpeechAudio> {
+                if (savedGeminiKey.isEmpty()) {
+                    return Result.failure(IllegalStateException("No saved Google Gemini BYOK key."))
+                }
+                return try {
+                    val audio = withTimeout(TTS_FALLBACK_TIMEOUT_MS + 10_000L) {
+                        ByokRestClient.synthesizeSpeechWithGoogleGemini(
+                            apiKey = savedGeminiKey,
+                            text = cleaned,
+                            voiceName = voiceName,
+                            languageCode = resolvedBcp47.orEmpty(),
+                            styleDirective = styleDirective,
+                            preferLiteModel = preferLiteModel
+                        )
+                    }
+                    _perfMetrics.update { it.copy(totalAiCalls = it.totalAiCalls + 1) }
+                    Result.success(audio.copy(usedByok = true))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Gemini BYOK TTS failed (voice=$voiceName): ${e.message}")
+                    Result.failure(e)
+                }
+            }
+
+            // Tier 1A: User's own Google Gemini BYOK key when GOOGLE_GEMINI provider is active
+            if (preferGeminiByok) {
+                val byokRes = trySynthesizeViaGeminiByok()
+                if (byokRes.isSuccess) {
+                    return@withLock byokRes
+                }
+                if (!byokCfg.autoFallbackToBuiltIn) {
+                    return@withLock byokRes
+                }
+                Log.w(TAG, "Gemini BYOK TTS failed; falling back to Built-in Firebase TTS")
+            }
+
             var nowMs = System.currentTimeMillis()
             val nonUnavailable = candidateNames.filter { it !in unavailableTtsModels }
             if (nonUnavailable.isEmpty()) {
+                if (!preferGeminiByok && savedGeminiKey.isNotEmpty()) {
+                    val byokFallback = trySynthesizeViaGeminiByok()
+                    if (byokFallback.isSuccess) return@withLock byokFallback
+                }
                 return@withLock Result.failure(Exception("All Gemini TTS models are unavailable in this region."))
             }
 
@@ -2850,6 +2955,11 @@ class BoiPokaAiRepository(
             }
 
             if (readyNames.isEmpty()) {
+                if (!preferGeminiByok && savedGeminiKey.isNotEmpty()) {
+                    Log.w(TAG, "Built-in Firebase TTS cooling down; falling back to saved Gemini BYOK key")
+                    val byokFallback = trySynthesizeViaGeminiByok()
+                    if (byokFallback.isSuccess) return@withLock byokFallback
+                }
                 val waitSecs = ((soonestTtsCooldownRemainingMs(nonUnavailable, nowMs).coerceAtLeast(1_000L)) + 999L) / 1_000L
                 return@withLock Result.failure(
                     Exception("AI voice cooling down (${waitSecs}s) — auto-resuming shortly.")
@@ -2867,8 +2977,6 @@ class BoiPokaAiRepository(
                 delay(requiredSpacing - elapsedSinceLast)
             }
 
-            val resolvedBcp47 = resolveTtsLanguageCode(languageCode, banglaAccent)
-            val styleDirective = buildTtsStyleDirective(voicePersona, narrationStyle)
             val startMs = System.currentTimeMillis()
             var lastError: Exception = IllegalStateException("Gemini TTS failed to synthesize audio.")
 
@@ -2910,7 +3018,8 @@ class BoiPokaAiRepository(
                                 SynthesizedSpeechAudio(
                                     bytes = audioPart.inlineData,
                                     mimeType = audioPart.mimeType,
-                                    latencyMs = elapsed
+                                    latencyMs = elapsed,
+                                    usedByok = false
                                 )
                             )
                         } else {
@@ -2969,6 +3078,15 @@ class BoiPokaAiRepository(
                             break
                         }
                     }
+                }
+            }
+
+            // Tier 1B: Built-in Firebase TTS hit quota/unavailability -> fall back to saved Gemini BYOK key before dropping to Android Device TTS
+            if (!preferGeminiByok && savedGeminiKey.isNotEmpty()) {
+                Log.w(TAG, "Built-in Firebase TTS failed (${lastError.message}); falling back to saved Gemini BYOK key")
+                val byokFallback = trySynthesizeViaGeminiByok()
+                if (byokFallback.isSuccess) {
+                    return@withLock byokFallback
                 }
             }
             Result.failure(lastError)

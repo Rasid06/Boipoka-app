@@ -41,6 +41,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -2894,7 +2895,7 @@ class ReaderViewModel(
         val dirtyBook = pendingPersistBook
         pendingPersistBook = null
         if (dirtyBook != null) {
-            CoroutineScope(Dispatchers.IO).launch {
+            persistCleanupScope.launch {
                 runCatching { bookDao.upsertBook(dirtyBook) }
             }
         }
@@ -2902,9 +2903,11 @@ class ReaderViewModel(
         _pdfSession.value?.close()
         _pdfSession.value = null
         _epubSession.value = null
+        com.example.data.pdf.ScannedPdfOcrHelper.release()
     }
 
     companion object {
+        private val persistCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val PAGE_NUMBER_ONLY_REGEX = Regex("^[-–—•\\s]*\\d{1,4}(\\s*/\\s*\\d{1,4})?[-–—•\\s]*$")
         private val NON_ALNUM_REGEX = Regex("[^\\p{L}\\p{N}]")
 

@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,15 +12,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.mandatorySystemGestures
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -66,11 +72,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -93,6 +101,8 @@ fun ActiveFullBookSummaryBanner(
     state: FullBookSummaryUiState,
     onClick: () -> Unit,
     onPause: () -> Unit,
+    onResume: () -> Unit = {},
+    onDismiss: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val pct = (state.progressFraction * 100f).toInt().coerceIn(0, 100)
@@ -143,7 +153,7 @@ fun ActiveFullBookSummaryBanner(
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
                         text = "$pct%",
@@ -153,13 +163,40 @@ fun ActiveFullBookSummaryBanner(
                     if (state.isRunning) {
                         IconButton(
                             onClick = onPause,
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Pause,
                                 contentDescription = "Pause summary",
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = onResume,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .testTag("active_summary_banner_resume")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = "Resume summary",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .testTag("active_summary_banner_dismiss")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss summary banner",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(17.dp)
                             )
                         }
                     }
@@ -186,6 +223,8 @@ fun FullBookSummaryReaderView(
     voicePersonaName: String,
     savingToBookshelf: Boolean,
     exportingFormat: SummaryExportFormat?,
+    topInset: Dp = 0.dp,
+    bottomInset: Dp = 0.dp,
     onBackToSetup: () -> Unit,
     onCloseModal: () -> Unit,
     onPause: () -> Unit,
@@ -220,20 +259,39 @@ fun FullBookSummaryReaderView(
     val isSummaryAudioPlaying = (ttsState.speaking || ttsState.loading) &&
         ttsState.activeTag.startsWith("full_summary_")
 
+    val resolvedTopInset = maxOf(
+        topInset,
+        WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    )
+    val localNavBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val localGestureBottom = WindowInsets.mandatorySystemGestures.asPaddingValues().calculateBottomPadding()
+    // Ensure Samsung One UI / Android 15-16 Dialog windows (where navigationBars can report 0dp or 15dp)
+    // always reserve at least 24.dp system gesture clearance underneath the extra 8.dp bottom padding.
+    val requiredNavFloor = maxOf(bottomInset, localNavBottom, localGestureBottom, 24.dp)
+    val fallbackExtraNavBottom = (requiredNavFloor - localNavBottom).coerceAtLeast(0.dp)
+    val hasReadyChapters = state.sections.isNotEmpty()
+    val actionButtonsAlpha by animateFloatAsState(
+        targetValue = if (hasReadyChapters) 1f else 0.45f,
+        label = "summary_bottom_actions_alpha"
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding()
             .testTag("full_book_summary_reader")
     ) {
-        // 1. Compact Sticky Header
+        // 1. Compact Sticky Header (background extends behind status bar seamlessly)
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             tonalElevation = 1.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = resolvedTopInset)
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -258,7 +316,8 @@ fun FullBookSummaryReaderView(
                             text = state.bookTitle.ifBlank { "ফুল বুক সামারি" },
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth()
                         )
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -334,18 +393,6 @@ fun FullBookSummaryReaderView(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.FormatListBulleted,
                             contentDescription = "Table of Contents (সূচিপত্র)"
-                        )
-                    }
-
-                    IconButton(
-                        onClick = onCloseModal,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("summary_reader_close_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Close summary reader"
                         )
                     }
                 }
@@ -617,26 +664,40 @@ fun FullBookSummaryReaderView(
                                 .padding(top = 12.dp)
                         ) {
                             Column(
-                                modifier = Modifier.padding(22.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(22.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 if (state.isRunning) {
                                     CircularProgressIndicator(
-                                        modifier = Modifier.size(34.dp),
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .testTag("summary_center_loading_spinner"),
                                         strokeWidth = 3.dp,
-                                        color = MaterialTheme.colorScheme.primary
+                                        color = MasteryEmerald,
+                                        trackColor = MasteryEmerald.copy(alpha = 0.24f),
+                                        strokeCap = StrokeCap.Round
                                     )
+                                    Spacer(Modifier.height(14.dp))
                                 }
                                 Text(
-                                    text = state.statusBanner.ifBlank { "প্রথম অধ্যায় তৈরি হচ্ছে..." },
+                                    text = if (state.phase == SummaryGenerationPhase.PAUSED || state.phase == SummaryGenerationPhase.ERROR_PAUSED) {
+                                        "সামারি তৈরি সাময়িকভাবে পজ করা হয়েছে"
+                                    } else {
+                                        "পুরো বই বিশ্লেষণ ও সাজানো হচ্ছে"
+                                    },
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = MaterialTheme.colorScheme.onSurface
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.testTag("summary_center_loading_title")
                                 )
+                                Spacer(Modifier.height(8.dp))
                                 Text(
                                     text = "প্রথম অধ্যায় শেষ হওয়ার সাথে সাথেই আপনি পড়া শুরু করতে পারবেন—বাকি অধ্যায়গুলো পেছনে নিরবচ্ছিন্নভাবে তৈরি হতে থাকবে।",
                                     style = BanglaCaptionStyle.copy(lineHeight = 20.sp),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
                                 )
                             }
                         }
@@ -688,17 +749,24 @@ fun FullBookSummaryReaderView(
         }
 
         // 5. Seamless BoiPoka Ecosystem Bottom Bar (Listen TTS | Save to Bookshelf | Export)
+        // Applies navigationBarsPadding() + extra 8dp clearance (+ host-Activity Dialog fallback) so gesture pill never touches action buttons
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             tonalElevation = 2.dp,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("summary_reader_bottom_bar")
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(bottom = fallbackExtraNavBottom + 8.dp)
+            ) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .navigationBarsPadding()
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -708,7 +776,7 @@ fun FullBookSummaryReaderView(
                         onClick = {
                             if (isSummaryAudioPlaying) onStopAudio() else onListenAll(0)
                         },
-                        enabled = state.sections.isNotEmpty(),
+                        enabled = hasReadyChapters,
                         shape = RoundedCornerShape(12.dp),
                         color = if (isSummaryAudioPlaying) {
                             MaterialTheme.colorScheme.primary
@@ -716,12 +784,13 @@ fun FullBookSummaryReaderView(
                             MaterialTheme.colorScheme.primaryContainer
                         },
                         modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 46.dp)
+                            .weight(1.22f)
+                            .heightIn(min = 48.dp)
+                            .alpha(actionButtonsAlpha)
                             .testTag("summary_listen_tts_button")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
@@ -729,9 +798,9 @@ fun FullBookSummaryReaderView(
                                 imageVector = if (isSummaryAudioPlaying) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
                                 contentDescription = "Listen to summary",
                                 tint = if (isSummaryAudioPlaying) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(17.dp)
+                                modifier = Modifier.size(16.dp)
                             )
-                            Spacer(Modifier.width(5.dp))
+                            Spacer(Modifier.width(4.dp))
                             Text(
                                 text = if (isSummaryAudioPlaying) "থামান" else "শুনুন ($voicePersonaName)",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -746,17 +815,18 @@ fun FullBookSummaryReaderView(
                     // Save to Bookshelf
                     Surface(
                         onClick = onSaveToBookshelf,
-                        enabled = state.sections.isNotEmpty() && !savingToBookshelf,
+                        enabled = hasReadyChapters && !savingToBookshelf,
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
                         modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 46.dp)
+                            .weight(0.92f)
+                            .heightIn(min = 48.dp)
+                            .alpha(actionButtonsAlpha)
                             .testTag("summary_save_bookshelf_button")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
@@ -767,16 +837,17 @@ fun FullBookSummaryReaderView(
                                     imageVector = Icons.Default.BookmarkAdded,
                                     contentDescription = "Save summary to bookshelf",
                                     tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(17.dp)
+                                    modifier = Modifier.size(16.dp)
                                 )
                             }
-                            Spacer(Modifier.width(5.dp))
+                            Spacer(Modifier.width(4.dp))
                             Text(
                                 text = "লাইব্রেরি",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -784,16 +855,18 @@ fun FullBookSummaryReaderView(
                     // Export (.txt / .md / .html / .pdf)
                     Surface(
                         onClick = { showExportDialog = true },
-                        enabled = state.sections.isNotEmpty() && exportingFormat == null,
+                        enabled = hasReadyChapters && exportingFormat == null,
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
                         modifier = Modifier
-                            .heightIn(min = 46.dp)
+                            .weight(0.92f)
+                            .heightIn(min = 48.dp)
+                            .alpha(actionButtonsAlpha)
                             .testTag("summary_export_button")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
@@ -804,7 +877,7 @@ fun FullBookSummaryReaderView(
                                     imageVector = Icons.Default.Download,
                                     contentDescription = "Export summary",
                                     tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(17.dp)
+                                    modifier = Modifier.size(16.dp)
                                 )
                             }
                             Spacer(Modifier.width(4.dp))
@@ -813,7 +886,8 @@ fun FullBookSummaryReaderView(
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -835,7 +909,10 @@ fun FullBookSummaryReaderView(
                         modifier = Modifier.heightIn(max = 360.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        itemsIndexed(state.sections) { idx, sec ->
+                        itemsIndexed(
+                            items = state.sections,
+                            key = { _, sec -> sec.sectionId }
+                        ) { idx, sec ->
                             Surface(
                                 onClick = {
                                     showTocDialog = false

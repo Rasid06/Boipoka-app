@@ -268,7 +268,10 @@ fun ReaderQuizTab(
             }
 
             // Interactive MCQ Cards
-            itemsIndexed(quizResult.mcqs) { qIndex, item ->
+            itemsIndexed(
+                items = quizResult.mcqs,
+                key = { qIndex, item -> "mcq_${qIndex}_${item.question.hashCode()}" }
+            ) { qIndex, item ->
                 QuizMcqCard(
                     index = qIndex,
                     item = item,
@@ -295,7 +298,10 @@ fun ReaderQuizTab(
                         modifier = Modifier.padding(top = 6.dp)
                     )
                 }
-                itemsIndexed(quizResult.shortQuestions) { sIdx, qa ->
+                itemsIndexed(
+                    items = quizResult.shortQuestions,
+                    key = { sIdx, qa -> "short_${sIdx}_${qa.question.hashCode()}" }
+                ) { sIdx, qa ->
                     ShortQaCard(
                         index = sIdx,
                         qa = qa,

@@ -140,7 +140,46 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-private val CoverBitmapCache = LruCache<String, ImageBitmap>(32)
+// Memory-bounded cover bitmap cache (1/12th JVM max heap, clamped 4–16 MB) to prevent OOM on large libraries
+private val CoverBitmapCache = object : LruCache<String, ImageBitmap>(
+    minOf((Runtime.getRuntime().maxMemory() / 1024L / 12L).toInt(), 16 * 1024).coerceAtLeast(4 * 1024)
+) {
+    override fun sizeOf(key: String, value: ImageBitmap): Int {
+        // RGB_565 uses 2 bytes/px; ARGB_8888 uses 4 bytes/px — use conservative 4 bytes/px upper bound in KB
+        return ((value.width.toLong() * value.height.toLong() * 4L) / 1024L).toInt().coerceAtLeast(1)
+    }
+}
+
+private val BookCoverPalettes = listOf(
+    listOf(Color(0xFF10312C), Color(0xFF0A1A1D)),
+    listOf(Color(0xFF16263A), Color(0xFF0D1623)),
+    listOf(Color(0xFF231F36), Color(0xFF131120)),
+    listOf(Color(0xFF2B2419), Color(0xFF17130E))
+)
+
+internal fun trimCoverBitmapCache() {
+    CoverBitmapCache.evictAll()
+}
+
+internal fun decodeDownsampledCoverBitmap(filePath: String, maxDimensionPx: Int = 420): ImageBitmap? {
+    val file = File(filePath)
+    if (!file.exists() || file.length() <= 32L) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+    var sampleSize = 1
+    val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+    while (maxSide / (sampleSize * 2) >= maxDimensionPx) {
+        sampleSize *= 2
+    }
+
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+    }
+    return BitmapFactory.decodeFile(file.absolutePath, decodeOpts)?.asImageBitmap()
+}
 
 @Composable
 fun LibraryScreen(
@@ -288,46 +327,16 @@ fun LibraryScreen(
                 .padding(innerPadding),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (conversionState.phase != com.example.data.pdf.BanglaConversionPhase.IDLE) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .widthIn(max = 760.dp)
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                ) {
-                    ActiveBanglaConversionBanner(
-                        state = conversionState,
-                        onClick = { showBanglaConverterSheet = true },
-                        onPause = { banglaConverter.pauseOrCancelConversion() }
-                    )
-                }
-            }
-
-            if (summaryState.phase != SummaryGenerationPhase.IDLE && summaryState.phase != SummaryGenerationPhase.COMPLETED) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .widthIn(max = 760.dp)
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                ) {
-                    ActiveFullBookSummaryBanner(
-                        state = summaryState,
-                        onClick = { showFullBookSummaryModal = true },
-                        onPause = { fullBookSummaryEngine.pauseGeneration() }
-                    )
-                }
-            }
-
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .widthIn(max = 760.dp),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 84.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // 1. Clean Minimalist Editorial Top Bar
-                item {
+                // 1. Clean Minimalist Editorial Top Bar (always anchored cleanly at the top)
+                item(key = "home_editorial_header") {
                     CleanEditorialHeader(
                         isSignedIn = isSignedIn,
                         userDisplayName = userDisplayName,
@@ -339,6 +348,33 @@ fun LibraryScreen(
                             if (isSignedIn) viewModel.syncWithCloud() else onNavigateSync()
                         }
                     )
+                }
+
+                // Live Bangla PDF Conversion Banner (cleanly below brand header, never overlapping top edge)
+                if (conversionState.phase != com.example.data.pdf.BanglaConversionPhase.IDLE) {
+                    item(key = "active_bangla_conversion_banner") {
+                        ActiveBanglaConversionBanner(
+                            state = conversionState,
+                            onClick = { showBanglaConverterSheet = true },
+                            onPause = { banglaConverter.pauseOrCancelConversion() }
+                        )
+                    }
+                }
+
+                // Live Full Book Summary Banner (cleanly below brand header with Resume + Dismiss actions)
+                if (summaryState.phase != SummaryGenerationPhase.IDLE && summaryState.phase != SummaryGenerationPhase.COMPLETED) {
+                    item(key = "active_full_book_summary_banner") {
+                        ActiveFullBookSummaryBanner(
+                            state = summaryState,
+                            onClick = { showFullBookSummaryModal = true },
+                            onPause = { fullBookSummaryEngine.pauseGeneration() },
+                            onResume = {
+                                fullBookSummaryEngine.resumeCurrentSummary()
+                                showFullBookSummaryModal = true
+                            },
+                            onDismiss = { fullBookSummaryEngine.resetToIdle() }
+                        )
+                    }
                 }
 
                 // 2. Unified Smart Search & Instant Bangla Translator + Human Voice Bar
@@ -720,31 +756,31 @@ internal fun CleanEditorialHeader(
     onToggleTheme: () -> Unit,
     onSyncClick: () -> Unit
 ) {
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.ic_boipoka_logo),
-                contentDescription = "BoiPoka Studio logo",
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .testTag("home_brand_logo")
-            )
-            Column(
+            Row(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(1.dp)
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Image(
+                    painter = painterResource(id = R.drawable.ic_boipoka_logo),
+                    contentDescription = "BoiPoka Studio logo",
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .testTag("home_brand_logo")
+                )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
                         text = buildAnnotatedString {
@@ -765,13 +801,13 @@ internal fun CleanEditorialHeader(
                                 append("Poka")
                             }
                         },
-                        style = BoiPokaBrandTitleStyle,
+                        style = BoiPokaBrandTitleStyle.copy(fontSize = 21.sp),
                         maxLines = 1,
                         softWrap = false
                     )
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(7.dp))
                             .background(
                                 Brush.linearGradient(
                                     listOf(
@@ -786,106 +822,110 @@ internal fun CleanEditorialHeader(
                             text = "v14",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFamily = SoraFontFamily,
-                                letterSpacing = 0.6.sp
+                                fontSize = 11.sp,
+                                letterSpacing = 0.2.sp
                             ),
                             fontWeight = FontWeight.ExtraBold,
                             color = MaterialTheme.colorScheme.onPrimary,
                             maxLines = 1,
                             softWrap = false,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
                 }
-                Text(
-                    text = if (isSignedIn && !userDisplayName.isNullOrBlank()) {
-                        "স্বাগতম, ${userDisplayName.substringBefore(' ')} • বইপোকা স্টুডিও"
-                    } else {
-                        "বইপোকা স্টুডিও • PDF, EPUB ও অডিওবুক"
-                    },
-                    style = BanglaCaptionStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
-        }
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Surface(
-                onClick = onSyncClick,
-                shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.testTag("hero_sync_badge")
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                Surface(
+                    onClick = onSyncClick,
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.testTag("hero_sync_badge")
                 ) {
-                    when {
-                        syncState is SyncUiState.Syncing -> {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        when {
+                            syncState is SyncUiState.Syncing -> {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(13.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            isSignedIn -> {
+                                Icon(
+                                    Icons.Default.CloudDone,
+                                    contentDescription = stringResource(R.string.cloud_synced_badge),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            else -> {
+                                Icon(
+                                    Icons.Default.CloudOff,
+                                    contentDescription = stringResource(R.string.guest_mode_badge),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
                         }
-                        isSignedIn -> {
-                            Icon(
-                                Icons.Default.CloudDone,
-                                contentDescription = stringResource(R.string.cloud_synced_badge),
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(15.dp)
-                            )
-                        }
-                        else -> {
-                            Icon(
-                                Icons.Default.CloudOff,
-                                contentDescription = stringResource(R.string.guest_mode_badge),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(15.dp)
-                            )
-                        }
+                        Text(
+                            text = when {
+                                syncState is SyncUiState.Syncing -> "Sync"
+                                isSignedIn && pendingCount > 0 -> "$pendingCount"
+                                isSignedIn -> "Synced"
+                                else -> "Local"
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
-                    Text(
-                        text = when {
-                            syncState is SyncUiState.Syncing -> "Sync"
-                            isSignedIn && pendingCount > 0 -> "$pendingCount"
-                            isSignedIn -> "Synced"
-                            else -> "Local"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        softWrap = false
-                    )
                 }
-            }
 
-            Surface(
-                onClick = onToggleTheme,
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier
-                    .size(40.dp)
-                    .testTag("home_theme_toggle_button")
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = if (isDarkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                        contentDescription = "Toggle light or dark theme",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(19.dp)
-                    )
+                Surface(
+                    onClick = onToggleTheme,
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .size(38.dp)
+                        .testTag("home_theme_toggle_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (isDarkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
+                            contentDescription = "Toggle light or dark theme",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }
+
+        // Full-width greeting subtitle — never truncated by Sync badge on 360dp phones
+        Text(
+            text = if (isSignedIn && !userDisplayName.isNullOrBlank()) {
+                "স্বাগতম, ${userDisplayName.substringBefore(' ')} • বইপোকা স্টুডিও"
+            } else {
+                "বইপোকা স্টুডিও • PDF, EPUB ও অডিওবুক"
+            },
+            style = BanglaCaptionStyle,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(start = 42.dp)
+        )
     }
 }
 
@@ -1903,10 +1943,7 @@ internal fun MiniatureBookCover(
         }
         val loaded = withContext(Dispatchers.IO) {
             runCatching {
-                val file = File(coverThumbnailPath)
-                if (file.exists() && file.length() > 32L) {
-                    BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
-                } else null
+                decodeDownsampledCoverBitmap(coverThumbnailPath, maxDimensionPx = 420)
             }.getOrNull()
         }
         if (loaded != null) {
@@ -1915,13 +1952,7 @@ internal fun MiniatureBookCover(
         value = loaded
     }
 
-    val palettes = listOf(
-        listOf(Color(0xFF10312C), Color(0xFF0A1A1D)),
-        listOf(Color(0xFF16263A), Color(0xFF0D1623)),
-        listOf(Color(0xFF231F36), Color(0xFF131120)),
-        listOf(Color(0xFF2B2419), Color(0xFF17130E))
-    )
-    val gradient = palettes[colorIndex % palettes.size]
+    val gradient = BookCoverPalettes[colorIndex % BookCoverPalettes.size]
     val accent = when (colorIndex % 4) {
         0 -> Color(0xFF34D399)
         1 -> Color(0xFF60A5FA)

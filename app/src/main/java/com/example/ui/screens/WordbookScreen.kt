@@ -165,22 +165,22 @@ fun WordbookScreen(
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             FilledTonalButton(
                                 onClick = { showExportStudioDialog = true },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.testTag("wordbook_export_studio_button")
                             ) {
                                 Icon(
                                     Icons.Default.FileDownload,
                                     contentDescription = "Open Bilingual Export Studio",
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
-                                Spacer(Modifier.width(5.dp))
+                                Spacer(Modifier.width(4.dp))
                                 Text(
-                                    text = "Export Studio",
+                                    text = "Export",
                                     style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1,
                                     softWrap = false
@@ -192,9 +192,11 @@ fun WordbookScreen(
                                         clipboard.setText(AnnotatedString(viewModel.buildCopyAllText()))
                                         viewModel.notifyMessage("Copied ${words.size} wordbook entries.")
                                     },
-                                    modifier = Modifier.testTag("wordbook_copy_all_button")
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .testTag("wordbook_copy_all_button")
                                 ) {
-                                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy all words")
+                                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy all words", modifier = Modifier.size(20.dp))
                                 }
                                 IconButton(
                                     onClick = {
@@ -206,9 +208,11 @@ fun WordbookScreen(
                                         }
                                         context.startActivity(Intent.createChooser(shareIntent, "Export BoiPoka Wordbook CSV"))
                                     },
-                                    modifier = Modifier.testTag("wordbook_export_csv_button")
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .testTag("wordbook_export_csv_button")
                                 ) {
-                                    Icon(Icons.Default.FileDownload, contentDescription = "Export wordbook as CSV")
+                                    Icon(Icons.Default.FileDownload, contentDescription = "Export wordbook as CSV", modifier = Modifier.size(20.dp))
                                 }
                             }
                         }
@@ -238,7 +242,7 @@ fun WordbookScreen(
 
                 item {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(WordFilter.entries) { filter ->
+                        items(WordFilter.entries, key = { it.name }) { filter ->
                             FilterChip(
                                 selected = selectedFilter == filter,
                                 onClick = { viewModel.selectFilter(filter) },

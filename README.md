@@ -13,9 +13,9 @@
   - Automatic on-device ML Kit OCR fallback for scanned / image-only PDFs.
 - **100% Free Forever Architecture (3-Tier AI + Offline):**
   1. **Zero-Setup Offline Mode:** Google ML Kit on-device English↔Bangla translation, OCR, and Android TTS — works completely offline with no API key required.
-  2. **Optional Free BYOK (Bring Your Own Key):** Use your own free **Google Gemini API Key** (from Google AI Studio, no credit card required) or **OpenRouter API Key** (with curated `:free` model presets + custom model IDs), encrypted locally with Android Keystore AES-256-GCM.
-  3. **Built-in Default AI & Optional Cloud Sync:** Supported via Firebase AI Logic and Firebase Firestore when configured with your own Firebase project.
-- **Study Companion:** Wordbook, spaced-repetition Flashcards, interactive page quizzes, document glossary lock, and hands-free Bangla Read-Along audiobook narration.
+  2. **Optional Free BYOK (Bring Your Own Key):** Use your own free **Google Gemini API Key** (active **Gemini 4 Hydrogen**, **Gemini 3.8 Flash**, and **Gemini 3.5 Flash-Lite** models + **BYOK Gemini Neural Audiobook TTS** with `gemini-3.8-flash-tts` / `gemini-3.8-flash-lite-tts` / `gemini-3.1-flash-tts-preview`) or **OpenRouter API Key** (`openrouter/free` Auto Free Router + live free model discovery), encrypted locally with Android Keystore AES-256-GCM.
+  3. **Built-in Default AI & Optional Cloud Sync:** Supported via Firebase AI Logic (Gemini 4 Hydrogen & Gemini 3.5 Flash-Lite) and Firebase Firestore when configured with your own Firebase project.
+- **Study Companion & Full-Book Audiobook Studio:** Wordbook, spaced-repetition Flashcards, Full Book Summary Engine, document glossary lock, and hands-free Bangla Read-Along neural audiobook narration (Built-in Firebase TTS, **Gemini BYOK Neural TTS**, and offline Android TTS fallback).
 
 ## Security & Privacy
 
@@ -37,8 +37,8 @@
 ## Using Free BYOK API Keys Inside the App
 
 1. Open **Settings → AI & Translation → AI প্রোভাইডার ও ফ্রি API Key (BYOK)** (or tap the **🔑 BYOK** chip inside the Bangla PDF Converter).
-2. Choose **Google Gemini Key** (get a free key at `https://aistudio.google.com/apikey`) or **OpenRouter Key** (get a free key at `https://openrouter.ai/keys` and pick a `:free` model).
-3. Paste your key, tap **Test Key** to verify, and tap **Save**.
+2. Choose **Google Gemini Key** (get a free key at `https://aistudio.google.com/apikey` — supports both text/PDF translation with Gemini 4 / 3.8 / 3.5 and **Gemini BYOK Neural Audiobook TTS**) or **OpenRouter Key** (get a free key at `https://openrouter.ai/keys` and use `openrouter/free`).
+3. Tap **লাইভ মডেল রিফ্রেশ** to fetch currently supported live models directly from Google Gemini or OpenRouter, tap **Test Key** to verify, and tap **Save**.
 
 ## License
 

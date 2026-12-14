@@ -1,11 +1,18 @@
 package com.example.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.data.language.LanguageRegistry
 import java.security.MessageDigest
 
-@Entity(tableName = "page_ai_cache")
+@Entity(
+    tableName = "page_ai_cache",
+    indices = [
+        Index(value = ["bookId", "pageNumber", "targetLanguage", "tone", "glossaryHash"]),
+        Index(value = ["bookId", "pageNumber"])
+    ]
+)
 data class PageAiCacheEntity(
     @PrimaryKey val id: String,
     val bookId: String,

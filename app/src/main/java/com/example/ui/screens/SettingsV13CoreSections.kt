@@ -410,6 +410,10 @@ internal fun AiTranslationSectionContent(
     val byokConfig by viewModel.byokConfig.collectAsStateWithLifecycle()
     val byokTesting by viewModel.byokTesting.collectAsStateWithLifecycle()
     val byokTestResult by viewModel.byokTestResult.collectAsStateWithLifecycle()
+    val byokLiveGeminiModels by viewModel.byokLiveGeminiModels.collectAsStateWithLifecycle()
+    val byokLiveOpenRouterModels by viewModel.byokLiveOpenRouterModels.collectAsStateWithLifecycle()
+    val byokFetchingModels by viewModel.byokFetchingModels.collectAsStateWithLifecycle()
+    val byokModelsStatusMessage by viewModel.byokModelsStatusMessage.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
         viewModel.refreshOfflineTranslationPacks()
@@ -428,7 +432,12 @@ internal fun AiTranslationSectionContent(
         onClearOpenRouterKey = viewModel::clearByokOpenRouterKey,
         onSelectOpenRouterModel = viewModel::setByokOpenRouterModel,
         onToggleAutoFallback = viewModel::setByokAutoFallback,
-        onTestConnection = viewModel::testByokConnection
+        onTestConnection = viewModel::testByokConnection,
+        liveGeminiModels = byokLiveGeminiModels,
+        liveOpenRouterModels = byokLiveOpenRouterModels,
+        fetchingModels = byokFetchingModels,
+        modelsStatusMessage = byokModelsStatusMessage,
+        onRefreshLiveModels = viewModel::refreshLiveByokModels
     )
 
     SettingsChipGroup(

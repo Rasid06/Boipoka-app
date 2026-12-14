@@ -15,8 +15,10 @@ import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOut
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineNode
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -33,6 +35,7 @@ import kotlin.math.min
 
 private const val TAG = "PdfBookSession"
 
+@Immutable
 data class PdfWordBox(
     val index: Int,
     val rawText: String,
@@ -44,18 +47,21 @@ data class PdfWordBox(
     val sentenceIndex: Int
 )
 
+@Immutable
 data class PdfSearchMatch(
     val pageIndex: Int,
     val matchCount: Int,
     val snippet: String
 )
 
+@Immutable
 data class PdfTocEntry(
     val title: String,
     val pageIndex: Int,
     val level: Int = 0
 )
 
+@Immutable
 data class PdfPageTextLayout(
     val pageIndex: Int,
     val words: List<PdfWordBox>,
@@ -128,7 +134,7 @@ data class PdfPageTextLayout(
     fun rangeText(startIndex: Int, endIndex: Int): String {
         return rangeWords(startIndex, endIndex)
             .joinToString(" ") { it.rawText }
-            .replace(Regex("\\s+"), " ")
+            .replace(PdfBookSession.WHITESPACE_REGEX, " ")
             .trim()
     }
 }
@@ -159,7 +165,9 @@ class PdfBookSession(
         }
     }
     private val textLayoutCache = LruCache<Int, PdfPageTextLayout>(16)
-    private val plainPageTextCache = ConcurrentHashMap<Int, String>()
+    // Bounded plain-text LRU cache (200 pages) prevents unbounded RAM growth on 500+ page searches
+    private val plainPageTextCache = LruCache<Int, String>(200)
+    private val plainTextStripper = PDFTextStripper().apply { sortByPosition = true }
     private val aspectRatioMap = ConcurrentHashMap<Int, Float>()
 
     @Volatile
@@ -305,8 +313,111 @@ class PdfBookSession(
     }
 
     /**
+     * Lightweight page-streamed plain-text extractor used by Full Book Summary & search pipelines.
+     * Avoids allocating full [PdfWordBox] bounding-box layouts and recycles temporary OCR bitmaps
+     * immediately without polluting [bitmapCache] — keeping RAM flat across 500+ page PDFs.
+     */
+    suspend fun extractPlainTextForPage(
+        pageIndex: Int,
+        allowOcrFallback: Boolean = true
+    ): String = withContext(Dispatchers.IO) {
+        if (closed.get()) return@withContext ""
+        plainPageTextCache.get(pageIndex)?.let { cached ->
+            if (cached.isNotBlank() || !allowOcrFallback) return@withContext cached
+        }
+
+        val embeddedText = textMutex.withLock {
+            if (closed.get()) return@withLock ""
+            try {
+                ensurePdfBoxInit(appContext)
+                val doc = pdDocument ?: PDDocument.load(
+                    file,
+                    MemoryUsageSetting.setupTempFileOnly()
+                ).also { pdDocument = it }
+                if (pageIndex in 0 until doc.numberOfPages) {
+                    plainTextStripper.startPage = pageIndex + 1
+                    plainTextStripper.endPage = pageIndex + 1
+                    plainTextStripper.getText(doc).orEmpty().replace(WHITESPACE_REGEX, " ").trim()
+                } else {
+                    ""
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w(TAG, "Plain text extraction failed on page $pageIndex", t)
+                ""
+            }
+        }
+
+        if (embeddedText.length >= 12 || !allowOcrFallback) {
+            plainPageTextCache.put(pageIndex, embeddedText)
+            return@withContext embeddedText
+        }
+
+        // Scanned / image-only PDF page fallback: render a temporary downsampled bitmap, run ML Kit OCR,
+        // and recycle immediately in finally so 500 scanned pages never accumulate in RAM.
+        val cachedBmp = bitmapCache.get(pageIndex)?.takeIf { !it.isRecycled }
+        val ocrText = if (cachedBmp != null) {
+            ScannedPdfOcrHelper.extractPlainTextFromBitmap(cachedBmp).trim()
+        } else {
+            val tempBitmap = renderTemporaryPageBitmap(pageIndex, targetWidthPx = 1000)
+            if (tempBitmap != null) {
+                try {
+                    ScannedPdfOcrHelper.extractPlainTextFromBitmap(tempBitmap).trim()
+                } finally {
+                    if (!tempBitmap.isRecycled) {
+                        tempBitmap.recycle()
+                    }
+                }
+            } else {
+                ""
+            }
+        }
+
+        val finalText = ocrText.ifBlank { embeddedText }
+        plainPageTextCache.put(pageIndex, finalText)
+        finalText
+    }
+
+    private suspend fun renderTemporaryPageBitmap(
+        pageIndex: Int,
+        targetWidthPx: Int = 1000
+    ): Bitmap? {
+        if (closed.get()) return null
+        val opened = if (renderer == null) open() else true
+        if (!opened) return null
+
+        return renderMutex.withLock {
+            if (closed.get()) return@withLock null
+            val r = renderer ?: return@withLock null
+            if (pageIndex !in 0 until r.pageCount) return@withLock null
+            var page: PdfRenderer.Page? = null
+            var bitmap: Bitmap? = null
+            try {
+                page = r.openPage(pageIndex)
+                val scale = targetWidthPx.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                val width = (page.width * scale).toInt().coerceIn(480, 1200)
+                val height = (page.height * scale).toInt().coerceIn(480, 1900)
+                bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                Canvas(bitmap).drawColor(Color.WHITE)
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bitmap
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                bitmap?.takeIf { !it.isRecycled }?.recycle()
+                throw e
+            } catch (t: Throwable) {
+                bitmap?.takeIf { !it.isRecycled }?.recycle()
+                Log.w(TAG, "Temp OCR render failed on page $pageIndex", t)
+                null
+            } finally {
+                try { page?.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    /**
      * Searches across all pages of the currently opened PDF on Dispatchers.IO.
-     * Caches extracted plain page text in memory so repeated searches in the same book are nearly instant.
+     * Caches extracted plain page text in a bounded LRU cache so repeated searches in the same book are instant.
      */
     suspend fun searchInBook(
         query: String,
@@ -324,31 +435,7 @@ class PdfBookSession(
             currentCoroutineContext().ensureActive()
             if (closed.get()) break
 
-            val pageText = plainPageTextCache[pageIdx] ?: textMutex.withLock {
-                if (closed.get()) return@withLock ""
-                plainPageTextCache[pageIdx] ?: try {
-                    ensurePdfBoxInit(appContext)
-                    val doc = pdDocument ?: PDDocument.load(
-                        file,
-                        MemoryUsageSetting.setupTempFileOnly()
-                    ).also { pdDocument = it }
-                    if (pageIdx in 0 until doc.numberOfPages) {
-                        val stripper = PDFTextStripper().apply {
-                            startPage = pageIdx + 1
-                            endPage = pageIdx + 1
-                            sortByPosition = true
-                        }
-                        stripper.getText(doc).orEmpty().replace(Regex("\\s+"), " ").trim()
-                    } else {
-                        ""
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Search text extraction failed on page $pageIdx", e)
-                    ""
-                }.also { extracted ->
-                    plainPageTextCache[pageIdx] = extracted
-                }
-            }
+            val pageText = extractPlainTextForPage(pageIdx, allowOcrFallback = false)
 
             if (pageText.isNotEmpty()) {
                 buildSearchMatchForText(pageIdx, pageText, needle)?.let { match ->
@@ -416,9 +503,9 @@ class PdfBookSession(
         if (!closed.compareAndSet(false, true)) return
         bitmapCache.evictAll()
         textLayoutCache.evictAll()
-        plainPageTextCache.clear()
-        // Close native handles safely after any in-flight render or text-extraction lock completes
-        CoroutineScope(Dispatchers.IO).launch {
+        plainPageTextCache.evictAll()
+        // Close native handles safely on shared cleanup scope after any in-flight lock completes
+        closeScope.launch {
             renderMutex.withLock {
                 try { renderer?.close() } catch (_: Exception) {}
                 try { pfd?.close() } catch (_: Exception) {}
@@ -450,6 +537,8 @@ class PdfBookSession(
 
     companion object {
         private val pdfBoxInitialized = AtomicBoolean(false)
+        private val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        internal val WHITESPACE_REGEX = Regex("\\s+")
 
         private fun ensurePdfBoxInit(context: Context) {
             if (pdfBoxInitialized.compareAndSet(false, true)) {
@@ -603,7 +692,7 @@ class PdfBookSession(
             val needle = query.trim()
             if (needle.isEmpty() || pageText.isBlank()) return null
 
-            val normalizedText = pageText.replace(Regex("\\s+"), " ").trim()
+            val normalizedText = pageText.replace(WHITESPACE_REGEX, " ").trim()
             val firstIdx = normalizedText.indexOf(needle, ignoreCase = true)
             if (firstIdx < 0) return null
 

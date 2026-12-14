@@ -44,15 +44,13 @@ class AppContainer(context: Context) {
         )
     }
 
-    val ttsManager: BanglaTtsManager by lazy {
-        BanglaTtsManager(appContext, aiRepository)
-    }
+    private val ttsManagerLazy = lazy { BanglaTtsManager(appContext, aiRepository) }
+    val ttsManager: BanglaTtsManager get() = ttsManagerLazy.value
 
-    val onDeviceTranslator: OnDeviceMlKitTranslator by lazy {
-        OnDeviceMlKitTranslator()
-    }
+    private val onDeviceTranslatorLazy = lazy { OnDeviceMlKitTranslator() }
+    val onDeviceTranslator: OnDeviceMlKitTranslator get() = onDeviceTranslatorLazy.value
 
-    val banglaPdfConverter: com.example.data.pdf.BanglaPdfConversionEngine by lazy {
+    private val banglaPdfConverterLazy = lazy {
         com.example.data.pdf.BanglaPdfConversionEngine(
             context = appContext,
             bookDao = bookDao,
@@ -63,12 +61,13 @@ class AppContainer(context: Context) {
             glossaryDao = glossaryDao
         )
     }
+    val banglaPdfConverter: com.example.data.pdf.BanglaPdfConversionEngine get() = banglaPdfConverterLazy.value
 
     val summaryStorage: com.example.data.summary.SummaryStorage by lazy {
         com.example.data.summary.SummaryStorage(appContext)
     }
 
-    val fullBookSummaryEngine: com.example.data.summary.FullBookSummaryEngine by lazy {
+    private val fullBookSummaryEngineLazy = lazy {
         com.example.data.summary.FullBookSummaryEngine(
             context = appContext,
             bookDao = bookDao,
@@ -77,11 +76,38 @@ class AppContainer(context: Context) {
             storage = summaryStorage
         )
     }
+    val fullBookSummaryEngine: com.example.data.summary.FullBookSummaryEngine get() = fullBookSummaryEngineLazy.value
 
     val cloudSyncRepository: CloudSyncRepository by lazy {
         val dbId = appContext.getString(R.string.firestore_database_id)
         val firestore = FirebaseFirestore.getInstance(dbId)
         CloudSyncRepository(firestore)
+    }
+
+    /**
+     * Releases volatile memory caches and idle native ML Kit resources under memory pressure
+     * without interrupting active conversions/summaries or touching persistent user data.
+     */
+    fun trimMemoryCaches(aggressive: Boolean = false) {
+        com.example.ui.screens.trimCoverBitmapCache()
+        com.example.ui.screens.trimEpubInlineImageCache()
+        if (ttsManagerLazy.isInitialized()) {
+            ttsManagerLazy.value.trimMemoryCache()
+        }
+        val converterRunning = banglaPdfConverterLazy.isInitialized() &&
+            banglaPdfConverterLazy.value.state.value.isActive
+        val summaryRunning = fullBookSummaryEngineLazy.isInitialized() &&
+            fullBookSummaryEngineLazy.value.state.value.isRunning
+
+        if (!converterRunning && !summaryRunning) {
+            com.example.data.pdf.ScannedPdfOcrHelper.release()
+        }
+        if (fullBookSummaryEngineLazy.isInitialized() && !summaryRunning) {
+            fullBookSummaryEngineLazy.value.clearInMemoryTextCache()
+        }
+        if (onDeviceTranslatorLazy.isInitialized() && !converterRunning) {
+            onDeviceTranslatorLazy.value.trimIdleTranslators(keepMostRecent = if (aggressive) 0 else 1)
+        }
     }
 
     companion object {
@@ -92,6 +118,10 @@ class AppContainer(context: Context) {
             return instance ?: synchronized(this) {
                 instance ?: AppContainer(context.applicationContext).also { instance = it }
             }
+        }
+
+        fun trimMemoryIfCreated(aggressive: Boolean = false) {
+            instance?.trimMemoryCaches(aggressive = aggressive)
         }
     }
 }

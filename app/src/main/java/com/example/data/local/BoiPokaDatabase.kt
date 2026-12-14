@@ -18,7 +18,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         StoryRecapEntity::class,
         BookChatMessageEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 abstract class BoiPokaDatabase : RoomDatabase() {
@@ -163,6 +163,27 @@ abstract class BoiPokaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_page_ai_cache_bookId_pageNumber_targetLanguage_tone_glossaryHash` " +
+                        "ON `page_ai_cache` (`bookId`, `pageNumber`, `targetLanguage`, `tone`, `glossaryHash`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_page_ai_cache_bookId_pageNumber` " +
+                        "ON `page_ai_cache` (`bookId`, `pageNumber`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_wordbook_entries_bookId_pageNumber` " +
+                        "ON `wordbook_entries` (`bookId`, `pageNumber`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_wordbook_entries_nextReviewAtMillis` " +
+                        "ON `wordbook_entries` (`nextReviewAtMillis`)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): BoiPokaDatabase {
             return instance ?: synchronized(this) {
                 @Suppress("DEPRECATION")
@@ -178,7 +199,8 @@ abstract class BoiPokaDatabase : RoomDatabase() {
                         MIGRATION_5_6,
                         MIGRATION_6_7,
                         MIGRATION_7_8,
-                        MIGRATION_8_9
+                        MIGRATION_8_9,
+                        MIGRATION_9_10
                     )
                     .fallbackToDestructiveMigration()
                     .build()

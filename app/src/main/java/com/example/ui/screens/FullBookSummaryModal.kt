@@ -9,14 +9,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.mandatorySystemGestures
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
@@ -38,6 +42,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -118,6 +123,7 @@ fun FullBookSummaryModal(
     }
     var depthPreset by remember { mutableStateOf(summaryState.depthPreset) }
     var showLanguageDialog by remember { mutableStateOf(false) }
+    var showAllBooks by remember { mutableStateOf(false) }
 
     // Switch into Reader automatically if generation is already running or completed/paused with sections
     var inReaderMode by remember {
@@ -156,6 +162,14 @@ fun FullBookSummaryModal(
         readableBooks.firstOrNull { it.id == selectedBookId } ?: readableBooks.firstOrNull()
     }
 
+    // Capture real host Activity system bar + gesture pill insets BEFORE creating the Dialog window,
+    // because Android 15/16 & Samsung One UI Dialog windows can report 0dp or compressed navigationBars insets.
+    val hostStatusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val hostNavBottom = maxOf(
+        WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
+        WindowInsets.mandatorySystemGestures.asPaddingValues().calculateBottomPadding()
+    )
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -163,6 +177,16 @@ fun FullBookSummaryModal(
             decorFitsSystemWindows = false
         )
     ) {
+        val safeTopInset = maxOf(
+            WindowInsets.statusBars.asPaddingValues().calculateTopPadding(),
+            hostStatusTop
+        )
+        val safeBottomInset = maxOf(
+            WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
+            WindowInsets.mandatorySystemGestures.asPaddingValues().calculateBottomPadding(),
+            hostNavBottom
+        )
+
         Surface(
             color = MaterialTheme.colorScheme.background,
             modifier = Modifier
@@ -176,6 +200,8 @@ fun FullBookSummaryModal(
                     voicePersonaName = voicePersonaName,
                     savingToBookshelf = savingToBookshelf,
                     exportingFormat = exportingFormat,
+                    topInset = safeTopInset,
+                    bottomInset = safeBottomInset,
                     onBackToSetup = { inReaderMode = false },
                     onCloseModal = onDismiss,
                     onPause = { engine.pauseGeneration() },
@@ -244,13 +270,13 @@ fun FullBookSummaryModal(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(MaterialTheme.colorScheme.background)
-                        .statusBarsPadding()
+                        .padding(top = safeTopInset)
                 ) {
                     // Top Bar
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -304,8 +330,13 @@ fun FullBookSummaryModal(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 12.dp,
+                            bottom = safeBottomInset + 36.dp
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         // Active or Saved Summary Quick Resume Card
                         if (summaryState.isRunning || summaryState.sections.isNotEmpty()) {
@@ -412,7 +443,8 @@ fun FullBookSummaryModal(
                                     }
                                 }
                             } else {
-                                items(readableBooks.take(14), key = { it.id }) { book ->
+                                val displayedBooks = if (showAllBooks) readableBooks.take(24) else readableBooks.take(3)
+                                items(displayedBooks, key = { it.id }) { book ->
                                     val isSelected = selectedBook?.id == book.id
                                     val savedForBook = savedSummaries.firstOrNull { it.bookId == book.id }
                                     Surface(
@@ -432,7 +464,7 @@ fun FullBookSummaryModal(
                                             .testTag("summary_book_item_${book.id}")
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
@@ -479,6 +511,33 @@ fun FullBookSummaryModal(
                                                     contentDescription = "Selected book",
                                                     tint = MaterialTheme.colorScheme.primary,
                                                     modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (readableBooks.size > 3) {
+                                    item(key = "toggle_more_books") {
+                                        Surface(
+                                            onClick = { showAllBooks = !showAllBooks },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("summary_toggle_more_books_button")
+                                        ) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier.padding(vertical = 8.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (showAllBooks) {
+                                                        "কম বই দেখান ▲"
+                                                    } else {
+                                                        "আরও ${readableBooks.size - 3}টি বই দেখুন ▾"
+                                                    },
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = MaterialTheme.colorScheme.primary
                                                 )
                                             }
                                         }
@@ -725,20 +784,8 @@ fun FullBookSummaryModal(
                                 }
                             }
                         }
-                    }
-
-                    // Bottom Pinned Primary CTA
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        tonalElevation = 2.dp,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .navigationBarsPadding()
-                                .padding(horizontal = 16.dp, vertical = 12.dp)
-                        ) {
+                        // Primary CTA directly below Live Estimate Preview (always in comfortable reach, never stuck behind nav bar!)
+                        item(key = "primary_start_cta") {
                             val existing = existingMatchingSummary
                             val ctaLabel = when {
                                 selectedBook == null -> "আগে একটি বই বাছাই করুন"
@@ -746,44 +793,85 @@ fun FullBookSummaryModal(
                                 existing != null && existing.sections.isNotEmpty() -> "অসমাপ্ত সামারি চালিয়ে যান (${existing.sections.size}/${existing.totalSections})"
                                 else -> "ফুল বুক সামারি শুরু করুন"
                             }
-                            Button(
-                                onClick = {
-                                    val bk = selectedBook ?: return@Button
-                                    if (existing != null && existing.completed) {
-                                        engine.openSavedSummary(existing)
-                                    } else {
-                                        engine.startOrResumeSummary(
-                                            book = bk,
-                                            targetLanguage = targetLanguage,
-                                            depth = depthPreset,
-                                            forceRestart = false
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        val bk = selectedBook ?: return@Button
+                                        if (existing != null && existing.completed) {
+                                            engine.openSavedSummary(existing)
+                                        } else {
+                                            engine.startOrResumeSummary(
+                                                book = bk,
+                                                targetLanguage = targetLanguage,
+                                                depth = depthPreset,
+                                                forceRestart = false
+                                            )
+                                        }
+                                        inReaderMode = true
+                                    },
+                                    enabled = selectedBook != null && !importingNewBook,
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.primary,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp)
+                                        .heightIn(min = 52.dp)
+                                        .testTag("summary_start_generate_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = ctaLabel,
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                if (selectedBook != null && (existing != null || hasCachedBlueprint)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val bk = selectedBook
+                                            engine.startOrResumeSummary(
+                                                book = bk,
+                                                targetLanguage = targetLanguage,
+                                                depth = depthPreset,
+                                                forceRestart = true
+                                            )
+                                            inReaderMode = true
+                                        },
+                                        enabled = !importingNewBook,
+                                        shape = RoundedCornerShape(14.dp),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("summary_regenerate_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Refresh,
+                                            contentDescription = "Regenerate summary from scratch",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = "পুনরায় তৈরি করুন (Regenerate)",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    inReaderMode = true
-                                },
-                                enabled = selectedBook != null && !importingNewBook,
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.primary,
-                                    contentColor = MaterialTheme.colorScheme.onPrimary
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 50.dp)
-                                    .testTag("summary_start_generate_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.AutoAwesome,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = ctaLabel,
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                }
                             }
                         }
                     }

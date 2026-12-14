@@ -114,13 +114,15 @@ class ByokProviderStore(context: Context) {
     }
 
     fun setGeminiModelId(modelId: String) {
-        val safe = sanitizeModelId(modelId, DEFAULT_GEMINI_BYOK_MODEL)
+        val migrated = migrateRetiredModelId(modelId, AiProviderMode.GOOGLE_GEMINI)
+        val safe = sanitizeModelId(migrated, DEFAULT_GEMINI_BYOK_MODEL)
         prefs.edit().putString(KEY_GEMINI_MODEL, safe).apply()
         refreshSnapshot()
     }
 
     fun setOpenRouterModelId(modelId: String) {
-        val safe = sanitizeModelId(modelId, DEFAULT_OPENROUTER_BYOK_MODEL)
+        val migrated = migrateRetiredModelId(modelId, AiProviderMode.OPENROUTER)
+        val safe = sanitizeModelId(migrated, DEFAULT_OPENROUTER_BYOK_MODEL)
         prefs.edit().putString(KEY_OPENROUTER_MODEL, safe).apply()
         refreshSnapshot()
     }
@@ -261,20 +263,32 @@ class ByokProviderStore(context: Context) {
             else -> false
         }
 
+        val rawSavedGeminiModel = prefs.getString(KEY_GEMINI_MODEL, null)
+        val migratedGeminiModel = sanitizeModelId(
+            migrateRetiredModelId(rawSavedGeminiModel ?: DEFAULT_GEMINI_BYOK_MODEL, AiProviderMode.GOOGLE_GEMINI),
+            DEFAULT_GEMINI_BYOK_MODEL
+        )
+        if (rawSavedGeminiModel != null && rawSavedGeminiModel != migratedGeminiModel) {
+            prefs.edit().putString(KEY_GEMINI_MODEL, migratedGeminiModel).apply()
+        }
+
+        val rawSavedOpenRouterModel = prefs.getString(KEY_OPENROUTER_MODEL, null)
+        val migratedOpenRouterModel = sanitizeModelId(
+            migrateRetiredModelId(rawSavedOpenRouterModel ?: DEFAULT_OPENROUTER_BYOK_MODEL, AiProviderMode.OPENROUTER),
+            DEFAULT_OPENROUTER_BYOK_MODEL
+        )
+        if (rawSavedOpenRouterModel != null && rawSavedOpenRouterModel != migratedOpenRouterModel) {
+            prefs.edit().putString(KEY_OPENROUTER_MODEL, migratedOpenRouterModel).apply()
+        }
+
         return ByokConfig(
             mode = mode,
             hasGeminiKey = hasGem,
             maskedGeminiKey = if (hasGem) prefs.getString(KEY_GEMINI_MASKED, "••••") ?: "••••" else "",
-            geminiModelId = sanitizeModelId(
-                prefs.getString(KEY_GEMINI_MODEL, DEFAULT_GEMINI_BYOK_MODEL).orEmpty(),
-                DEFAULT_GEMINI_BYOK_MODEL
-            ),
+            geminiModelId = migratedGeminiModel,
             hasOpenRouterKey = hasOr,
             maskedOpenRouterKey = if (hasOr) prefs.getString(KEY_OPENROUTER_MASKED, "••••") ?: "••••" else "",
-            openRouterModelId = sanitizeModelId(
-                prefs.getString(KEY_OPENROUTER_MODEL, DEFAULT_OPENROUTER_BYOK_MODEL).orEmpty(),
-                DEFAULT_OPENROUTER_BYOK_MODEL
-            ),
+            openRouterModelId = migratedOpenRouterModel,
             autoFallbackToBuiltIn = prefs.getBoolean(KEY_AUTO_FALLBACK, true)
         )
     }
@@ -334,7 +348,7 @@ class ByokProviderStore(context: Context) {
         private const val KEY_OPENROUTER_MASKED = "openrouter_key_masked"
         private const val KEY_OPENROUTER_MODEL = "openrouter_model_id"
 
-        const val DEFAULT_GEMINI_BYOK_MODEL = "gemini-2.5-flash"
+        const val DEFAULT_GEMINI_BYOK_MODEL = "gemini-3.8-flash"
         const val DEFAULT_OPENROUTER_BYOK_MODEL = "openrouter/free"
 
         const val GEMINI_KEY_GUIDE_URL = "https://aistudio.google.com/apikey"
@@ -343,17 +357,55 @@ class ByokProviderStore(context: Context) {
         private val SAFE_MODEL_ID_REGEX = Regex("^[a-zA-Z0-9._:/-]{2,120}$")
 
         val GEMINI_MODEL_PRESETS = listOf(
-            ByokModelPreset("gemini-2.5-flash", "Gemini 2.5 Flash", "Book-Grade"),
-            ByokModelPreset("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", "Ultra Fast"),
-            ByokModelPreset("gemini-2.0-flash", "Gemini 2.0 Flash", "Free Tier")
+            ByokModelPreset("gemini-4-hydrogen", "Gemini 4 Hydrogen", "Book-Grade"),
+            ByokModelPreset("gemini-3.8-flash", "Gemini 3.8 Flash", "Free Tier"),
+            ByokModelPreset("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", "Ultra Fast")
         )
 
         val OPENROUTER_FREE_MODEL_PRESETS = listOf(
-            ByokModelPreset("openrouter/free", "Auto Free Router", "Recommended"),
-            ByokModelPreset("google/gemini-2.0-flash-exp:free", "Gemini 2.0 Flash", "Free"),
+            ByokModelPreset("openrouter/free", "Auto Free Router", "Always Works"),
             ByokModelPreset("deepseek/deepseek-chat-v3-0324:free", "DeepSeek V3", "Free"),
             ByokModelPreset("meta-llama/llama-3.3-70b-instruct:free", "Llama 3.3 70B", "Free")
         )
+
+        /**
+         * Transparently upgrades retired/deprecated Gemini & OpenRouter model IDs saved in
+         * SharedPreferences so existing users never hit HTTP 404 Model Not Found errors.
+         */
+        internal fun migrateRetiredModelId(rawModelId: String, mode: AiProviderMode): String {
+            val trimmed = rawModelId.trim()
+            if (trimmed.isEmpty()) {
+                return when (mode) {
+                    AiProviderMode.GOOGLE_GEMINI -> DEFAULT_GEMINI_BYOK_MODEL
+                    AiProviderMode.OPENROUTER -> DEFAULT_OPENROUTER_BYOK_MODEL
+                    AiProviderMode.BUILT_IN -> ""
+                }
+            }
+            val lower = trimmed.lowercase()
+            return when (mode) {
+                AiProviderMode.GOOGLE_GEMINI -> {
+                    val bare = lower.removePrefix("models/")
+                    when {
+                        bare.startsWith("gemini-2.5-flash-lite") -> "gemini-3.5-flash-lite"
+                        bare.startsWith("gemini-2.0") ||
+                            bare.startsWith("gemini-2.5") ||
+                            bare.startsWith("gemini-1.5") ||
+                            bare == "gemini-pro" ||
+                            bare == "gemini-4-argon" -> DEFAULT_GEMINI_BYOK_MODEL
+                        else -> trimmed
+                    }
+                }
+                AiProviderMode.OPENROUTER -> {
+                    when {
+                        lower == "google/gemini-2.0-flash-exp:free" ||
+                            lower.startsWith("google/gemini-2.0-") ||
+                            lower.startsWith("google/gemini-1.5-") -> DEFAULT_OPENROUTER_BYOK_MODEL
+                        else -> trimmed
+                    }
+                }
+                AiProviderMode.BUILT_IN -> trimmed
+            }
+        }
 
         internal fun maskApiKey(raw: String): String {
             val clean = raw.trim()

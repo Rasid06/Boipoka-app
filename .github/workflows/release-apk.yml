@@ -8,13 +8,19 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      include_aab:
+        description: "Also build Play Store Release AAB (.aab)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
   build-and-release-apk:
-    name: Build and Publish Android APK
+    name: Build and Publish Android Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -39,21 +45,40 @@ jobs:
             "$SDKMANAGER" "platforms;android-36.1" "build-tools;36.0.0" || true
           fi
 
-      - name: Prepare signing keystore and optional Firebase config
+      - name: Prepare release signing keystore and optional Firebase config
         env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
           FIREBASE_APPLET_CONFIG_XML_BASE64: ${{ secrets.FIREBASE_APPLET_CONFIG_XML_BASE64 }}
         run: |
-          if [ ! -f debug.keystore ]; then
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+            echo "::add-mask::${STORE_PASSWORD}"
+            echo "::add-mask::${KEY_PASSWORD}"
+            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> "$GITHUB_ENV"
+            echo "RELEASE_STORE_PASSWORD=${STORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=${KEY_PASSWORD}" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=permanent" >> "$GITHUB_ENV"
+            echo "Using permanent Release Keystore from GitHub Secrets."
+          else
+            EPHEMERAL_PASS="$(openssl rand -hex 16)"
+            echo "::add-mask::${EPHEMERAL_PASS}"
+            keytool -genkeypair -noprompt \
+              -keystore my-upload-key.jks \
+              -storepass "${EPHEMERAL_PASS}" \
+              -alias upload \
+              -keypass "${EPHEMERAL_PASS}" \
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
-              -dname "CN=BoiPoka Debug,O=BoiPoka,C=BD"
+              -dname "CN=BoiPoka Studio,O=BoiPoka,C=BD"
+            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> "$GITHUB_ENV"
+            echo "RELEASE_STORE_PASSWORD=${EPHEMERAL_PASS}" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=${EPHEMERAL_PASS}" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=ephemeral" >> "$GITHUB_ENV"
+            echo "::warning::RELEASE_KEYSTORE_BASE64 / STORE_PASSWORD / KEY_PASSWORD secrets not configured yet. Using a temporary keystore for this build; configure those 3 secrets in GitHub Settings for seamless in-place updates."
           fi
 
           if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
@@ -72,45 +97,78 @@ jobs:
             sed -i 's|</resources>|    <string name="default_web_client_id" translatable="false"></string>\n</resources>|' app/src/main/res/values/firebase_applet_config.xml
           fi
 
-      - name: Build BoiPoka Studio APK
+      - name: Build BoiPoka Studio Release APK (R8 Optimized)
+        env:
+          KEYSTORE_PATH: ${{ env.KEYSTORE_PATH }}
+          STORE_PASSWORD: ${{ env.RELEASE_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ env.RELEASE_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
-          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
-      - name: Prepare release metadata and APK artifact
+      - name: Build Play Store Release AAB (optional)
+        if: ${{ inputs.include_aab == true }}
+        env:
+          KEYSTORE_PATH: ${{ env.KEYSTORE_PATH }}
+          STORE_PASSWORD: ${{ env.RELEASE_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ env.RELEASE_KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:bundleRelease --no-daemon --stacktrace
+
+      - name: Clean up keystore from runner workspace
+        if: always()
+        run: |
+          rm -f my-upload-key.jks
+
+      - name: Prepare release metadata and artifacts
         run: |
           mkdir -p release-artifacts
-          APK_NAME="BoiPoka-Studio-v14.1.0-build-${GITHUB_RUN_NUMBER}.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "release-artifacts/${APK_NAME}"
+          APK_NAME="BoiPoka-Studio-v14.1.0-release-build-${GITHUB_RUN_NUMBER}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "release-artifacts/${APK_NAME}"
+
+          if [ -f app/build/outputs/bundle/release/app-release.aab ]; then
+            AAB_NAME="BoiPoka-Studio-v14.1.0-release-build-${GITHUB_RUN_NUMBER}.aab"
+            cp app/build/outputs/bundle/release/app-release.aab "release-artifacts/${AAB_NAME}"
+          fi
+
           ls -lh release-artifacts/
 
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             echo "RELEASE_TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
             echo "RELEASE_NAME=BoiPoka Studio ${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
           else
-            echo "RELEASE_TAG=v14.1.0-build-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
-            echo "RELEASE_NAME=BoiPoka Studio v14.1.0 (Build ${GITHUB_RUN_NUMBER})" >> "$GITHUB_ENV"
+            echo "RELEASE_TAG=v14.1.0-release-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+            echo "RELEASE_NAME=BoiPoka Studio v14.1.0 Release (Build ${GITHUB_RUN_NUMBER})" >> "$GITHUB_ENV"
           fi
 
-      - name: Upload APK build artifact
+          if [ "${SIGNING_MODE}" = "permanent" ]; then
+            echo "SIGNING_NOTE=Signed with your permanent Release Keystore (supports seamless in-place updates)." >> "$GITHUB_ENV"
+          else
+            echo "SIGNING_NOTE=Signed with a temporary one-time keystore (add RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD in GitHub Secrets for seamless future in-place updates)." >> "$GITHUB_ENV"
+          fi
+
+      - name: Upload Release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BoiPoka-Studio-v14.1.0-APK
-          path: release-artifacts/*.apk
+          name: BoiPoka-Studio-v14.1.0-Release
+          path: release-artifacts/*
           retention-days: 30
 
-      - name: Publish GitHub Release with APK
+      - name: Publish GitHub Release with Release APK
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_NAME }}
           body: |
-            BoiPoka Studio v14.1.0 — Android APK Release
-            - 24-Language Genre-Adaptive Full Book Summary Engine
+            BoiPoka Studio v14.1.0 — Optimized Android Release APK (R8 Minified & Resource Shrunk)
+            - 24-Language Genre-Adaptive Full Book Summary Engine (v2 Full-Coverage + Locked Glossary)
             - 24-Language AI PDF Converter (EN to Bangla + 24 Languages)
+            - Active Gemini 4 / 3.8 / 3.5 & OpenRouter BYOK + Live Model Refresh + BYOK Gemini Neural Audiobook TTS
             - Offline-first PDF / EPUB reader, OCR Book Scanner, Bangla Voice Studio, Wordbook and Flashcards
 
-            Download and install the APK file below on your Android device.
-          files: release-artifacts/*.apk
+            **Signing Status:** ${{ env.SIGNING_NOTE }}
+
+            Download and install the Release APK file below on your Android device.
+          files: release-artifacts/*
           make_latest: true
           generate_release_notes: true

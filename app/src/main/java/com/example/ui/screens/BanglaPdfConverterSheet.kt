@@ -353,7 +353,8 @@ fun BanglaPdfConverterSheet(
                                 text = "AI PDF Converter",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
                             Surface(
                                 color = MasteryEmerald.copy(alpha = 0.16f),

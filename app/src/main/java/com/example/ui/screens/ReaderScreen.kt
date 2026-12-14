@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -1038,6 +1040,8 @@ fun ReaderScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 380.dp, max = 560.dp)
+                    .navigationBarsPadding()
+                    .imePadding()
             ) {
                 ReaderStudioPanelContent(
                     studioTab = studioTab,
@@ -1097,23 +1101,30 @@ fun ReaderScreen(
             sheetState = searchSheetState,
             containerColor = MaterialTheme.colorScheme.surface
         ) {
-            InBookSearchAndBookmarksSheet(
-                bookTitle = book?.title ?: "Current Book",
-                searchQuery = bookSearchQuery,
-                searchMatches = bookSearchMatches,
-                isSearching = isSearchingBook,
-                searchProgress = bookSearchProgress,
-                bookmarkedPages = bookmarkedPages,
-                tocEntries = tocEntries,
-                currentPage = currentPage,
-                onQueryChange = viewModel::searchInBook,
-                onClearSearch = viewModel::clearBookSearch,
-                onJumpToPage = { targetPage ->
-                    showSearchSheet = false
-                    viewModel.goToPage(targetPage)
-                },
-                onRemoveBookmark = viewModel::removeBookmark
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+            ) {
+                InBookSearchAndBookmarksSheet(
+                    bookTitle = book?.title ?: "Current Book",
+                    searchQuery = bookSearchQuery,
+                    searchMatches = bookSearchMatches,
+                    isSearching = isSearchingBook,
+                    searchProgress = bookSearchProgress,
+                    bookmarkedPages = bookmarkedPages,
+                    tocEntries = tocEntries,
+                    currentPage = currentPage,
+                    onQueryChange = viewModel::searchInBook,
+                    onClearSearch = viewModel::clearBookSearch,
+                    onJumpToPage = { targetPage ->
+                        showSearchSheet = false
+                        viewModel.goToPage(targetPage)
+                    },
+                    onRemoveBookmark = viewModel::removeBookmark
+                )
+            }
         }
     }
 
@@ -1125,16 +1136,22 @@ fun ReaderScreen(
             sheetState = quoteSheetState,
             containerColor = MaterialTheme.colorScheme.surface
         ) {
-            QuoteCardShareSheet(
-                sourceQuote = srcQuote,
-                banglaTranslation = bnQuote,
-                bookTitle = book?.title ?: "BoiPoka Studio",
-                pageNumber = currentPage + 1,
-                onShared = { msg ->
-                    quoteCardPayload = null
-                    showCopyNotice(msg)
-                }
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+            ) {
+                QuoteCardShareSheet(
+                    sourceQuote = srcQuote,
+                    banglaTranslation = bnQuote,
+                    bookTitle = book?.title ?: "BoiPoka Studio",
+                    pageNumber = currentPage + 1,
+                    onShared = { msg ->
+                        quoteCardPayload = null
+                        showCopyNotice(msg)
+                    }
+                )
+            }
         }
     }
 
@@ -1146,15 +1163,21 @@ fun ReaderScreen(
             sheetState = notebookSheetState,
             containerColor = MaterialTheme.colorScheme.surface
         ) {
-            HighlightsNotebookSheet(
-                bookTitle = book?.title ?: "Current Book",
-                entries = savedWords,
-                onJumpToPage = { targetPage ->
-                    showNotebookSheet = false
-                    viewModel.goToPage(targetPage)
-                },
-                onSharedNotice = showCopyNotice
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+            ) {
+                HighlightsNotebookSheet(
+                    bookTitle = book?.title ?: "Current Book",
+                    entries = savedWords,
+                    onJumpToPage = { targetPage ->
+                        showNotebookSheet = false
+                        viewModel.goToPage(targetPage)
+                    },
+                    onSharedNotice = showCopyNotice
+                )
+            }
         }
     }
 
@@ -1166,24 +1189,30 @@ fun ReaderScreen(
             sheetState = comfortSheetState,
             containerColor = MaterialTheme.colorScheme.surface
         ) {
-            ReaderComfortControlsSheet(
-                paperMode = paperMode,
-                nightDimmerLevel = preferences.nightDimmerLevel,
-                volumeKeyPageTurn = preferences.volumeKeyPageTurn,
-                keepScreenOn = preferences.keepScreenOn,
-                autoPreTranslateNextPage = preferences.autoPreTranslateNextPage,
-                onSelectPaperMode = viewModel::setReaderPaperMode,
-                onChangeNightDimmer = viewModel::setNightDimmerLevel,
-                onToggleVolumeKeyPageTurn = viewModel::setVolumeKeyPageTurn,
-                onToggleKeepScreenOn = viewModel::setKeepScreenOn,
-                onToggleAutoPreTranslate = viewModel::setAutoPreTranslateNextPage,
-                autoScrollEnabled = autoScrollEnabled,
-                onToggleAutoScroll = { enabled ->
-                    autoScrollEnabled = enabled
-                    autoScrollPaused = false
-                    if (enabled) showComfortSheet = false
-                }
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+            ) {
+                ReaderComfortControlsSheet(
+                    paperMode = paperMode,
+                    nightDimmerLevel = preferences.nightDimmerLevel,
+                    volumeKeyPageTurn = preferences.volumeKeyPageTurn,
+                    keepScreenOn = preferences.keepScreenOn,
+                    autoPreTranslateNextPage = preferences.autoPreTranslateNextPage,
+                    onSelectPaperMode = viewModel::setReaderPaperMode,
+                    onChangeNightDimmer = viewModel::setNightDimmerLevel,
+                    onToggleVolumeKeyPageTurn = viewModel::setVolumeKeyPageTurn,
+                    onToggleKeepScreenOn = viewModel::setKeepScreenOn,
+                    onToggleAutoPreTranslate = viewModel::setAutoPreTranslateNextPage,
+                    autoScrollEnabled = autoScrollEnabled,
+                    onToggleAutoScroll = { enabled ->
+                        autoScrollEnabled = enabled
+                        autoScrollPaused = false
+                        if (enabled) showComfortSheet = false
+                    }
+                )
+            }
         }
     }
 

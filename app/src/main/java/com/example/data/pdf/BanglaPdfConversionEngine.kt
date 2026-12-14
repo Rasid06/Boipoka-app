@@ -89,6 +89,7 @@ data class BanglaPdfConversionConfig(
     val autoAddToLibrary: Boolean = true
 )
 
+@androidx.compose.runtime.Immutable
 data class BanglaPdfConversionState(
     val phase: BanglaConversionPhase = BanglaConversionPhase.IDLE,
     val bookId: String = "",
@@ -1083,6 +1084,7 @@ class BanglaPdfConversionEngine(
             runCatching { pdDocument?.close() }
             runCatching { pdfRenderer?.close() }
             runCatching { pdfPfd?.close() }
+            runCatching { ScannedPdfOcrHelper.release() }
         }
 
         // Step 3: Build the low-memory batched PDF
@@ -1299,7 +1301,7 @@ class BanglaPdfConversionEngine(
         previewSnippet: String? = null
     ) {
         val cleanedPreview = previewSnippet
-            ?.replace(Regex("\\s+"), " ")
+            ?.replace(MULTI_WHITESPACE_REGEX, " ")
             ?.trim()
             ?.take(145)
         _state.update {
@@ -1391,8 +1393,8 @@ class BanglaPdfConversionEngine(
             stripper.endPage = pageZero + 1
             stripper.getText(doc)
                 .replace("\r\n", "\n")
-                .replace(Regex("[ \t]+"), " ")
-                .replace(Regex("\n{3,}"), "\n\n")
+                .replace(HORIZONTAL_SPACE_REGEX, " ")
+                .replace(EXCESS_NEWLINES_REGEX, "\n\n")
                 .trim()
         } catch (t: Throwable) {
             Log.w(TAG, "PDFTextStripper failed on page ${pageZero + 1}; falling back to OCR", t)
@@ -1418,8 +1420,7 @@ class BanglaPdfConversionEngine(
             val canvas = Canvas(bitmap)
             canvas.drawColor(Color.WHITE)
             page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-            val layout = ScannedPdfOcrHelper.extractWordLayoutFromBitmap(pageZero, bitmap)
-            layout?.sentences?.values?.joinToString(" ")?.trim().orEmpty()
+            ScannedPdfOcrHelper.extractPlainTextFromBitmap(bitmap, pageZero)
         } catch (t: Throwable) {
             Log.w(TAG, "OCR fallback skipped on page ${pageZero + 1}: ${t.message}")
             ""
@@ -1430,6 +1431,9 @@ class BanglaPdfConversionEngine(
     }
 
     companion object {
+        private val MULTI_WHITESPACE_REGEX = Regex("\\s+")
+        private val HORIZONTAL_SPACE_REGEX = Regex("[ \t]+")
+        private val EXCESS_NEWLINES_REGEX = Regex("\n{3,}")
         const val MAX_PAGES_PER_JOB = 500
         const val MAX_429_RETRY_ATTEMPTS = 4
         const val BASE_INTER_REQUEST_DELAY_MS = 1_150L

@@ -9,6 +9,7 @@ import com.example.data.language.LanguageRegistry
 import com.example.data.local.BookDao
 import com.example.data.local.BookEntity
 import com.example.data.pdf.PdfManager
+import com.example.data.pdf.ScannedPdfOcrHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +40,7 @@ enum class SummaryGenerationPhase {
     ERROR_PAUSED
 }
 
+@androidx.compose.runtime.Immutable
 data class FullBookSummaryUiState(
     val phase: SummaryGenerationPhase = SummaryGenerationPhase.IDLE,
     val bookId: String = "",
@@ -80,11 +82,22 @@ data class FullBookSummaryUiState(
             }
             SummaryGenerationPhase.ANALYZING_BLUEPRINT -> 0.24f
             SummaryGenerationPhase.PLANNING_SECTIONS -> 0.30f
-            SummaryGenerationPhase.WRITING_SECTIONS,
-            SummaryGenerationPhase.PAUSED,
-            SummaryGenerationPhase.ERROR_PAUSED -> {
+            SummaryGenerationPhase.WRITING_SECTIONS -> {
                 val secFrac = if (totalSections > 0) completedSectionsCount.toFloat() / totalSections else 0f
                 (0.32f + secFrac * 0.66f).coerceIn(0.32f, 0.98f)
+            }
+            SummaryGenerationPhase.PAUSED,
+            SummaryGenerationPhase.ERROR_PAUSED -> {
+                if (completedSectionsCount > 0 && totalSections > 0) {
+                    val secFrac = completedSectionsCount.toFloat() / totalSections
+                    (0.32f + secFrac * 0.66f).coerceIn(0.32f, 0.98f)
+                } else if (genre != null) {
+                    0.28f
+                } else if (extractProgressPages > 0 && totalBookPages > 0) {
+                    (0.04f + (extractProgressPages.toFloat() / totalBookPages) * 0.14f).coerceIn(0.04f, 0.18f)
+                } else {
+                    0.06f
+                }
             }
             SummaryGenerationPhase.COMPLETED -> 1f
         }
@@ -230,7 +243,19 @@ class FullBookSummaryEngine(
     fun resetToIdle() {
         activeJob?.cancel()
         activeJob = null
+        clearInMemoryTextCache()
         _state.value = FullBookSummaryUiState()
+    }
+
+    /**
+     * Releases cached raw extracted book text when idle or under system memory pressure
+     * without affecting saved blueprints or sections on disk.
+     */
+    fun clearInMemoryTextCache() {
+        if (!_state.value.isRunning) {
+            cachedBookId = null
+            cachedPageTexts = emptyList()
+        }
     }
 
     private suspend fun runSummaryPipeline(
@@ -241,6 +266,10 @@ class FullBookSummaryEngine(
         forceRestart: Boolean
     ) {
         try {
+            if (forceRestart) {
+                storage.deleteSummary(summaryKey)
+                storage.deleteBlueprint(book.id)
+            }
             val existingSaved = if (!forceRestart) {
                 storage.loadSummary(book.id, requestedTargetLanguage, depth)
             } else null
@@ -292,11 +321,22 @@ class FullBookSummaryEngine(
             }
             val actualTotalPages = pagesText.size
 
-            // 2. PASS 1 — Language-neutral Book DNA & Weighted Blueprint (reused across all 24 languages!)
-            val cachedBp = storage.loadBlueprint(book.id)?.takeIf {
-                it.totalPages == actualTotalPages && it.sections.isNotEmpty()
+            // 2. PASS 1 — Full-Coverage Book DNA, Weighted Blueprint & Locked Glossary (v2 cached per bookId)
+            val cachedBp = if (!forceRestart) {
+                storage.loadBlueprint(book.id)?.takeIf {
+                    it.totalPages == actualTotalPages &&
+                        it.sections.isNotEmpty() &&
+                        it.schemaVersion >= SummaryStorage.CURRENT_SCHEMA_VERSION
+                }
+            } else null
+
+            val initialGlossaryTargetLang = if (requestedTargetLanguage == SummaryLanguageConfig.SAME_AS_BOOK) {
+                SummaryLanguageConfig.DEFAULT_TARGET_LANGUAGE
+            } else {
+                requestedTargetLanguage
             }
-            val blueprint: BookBlueprint = if (cachedBp != null) {
+
+            var blueprint: BookBlueprint = if (cachedBp != null) {
                 _state.update {
                     it.copy(
                         phase = SummaryGenerationPhase.PLANNING_SECTIONS,
@@ -317,7 +357,11 @@ class FullBookSummaryEngine(
                         statusBanner = "ধাপ ১/৩: পুরো বই বিশ্লেষণ ও ধরন শনাক্ত করা হচ্ছে..."
                     )
                 }
-                val generatedBp = generateBookBlueprint(book, pagesText)
+                val generatedBp = generateBookBlueprint(
+                    book = book,
+                    pagesText = pagesText,
+                    initialTargetLanguage = initialGlossaryTargetLang
+                )
                 storage.saveBlueprint(generatedBp)
                 generatedBp
             }
@@ -332,6 +376,22 @@ class FullBookSummaryEngine(
             } else {
                 requestedTargetLanguage
             }
+
+            // Ensure a locked target-language glossary exists for the resolved target language (all 24 languages)
+            if (blueprint.glossaryFor(resolvedTargetLang).isEmpty() && blueprint.glossarySourceTerms.isNotEmpty()) {
+                val builtGlossary = buildLockedGlossaryForLanguage(
+                    bookTitle = book.title,
+                    sourceTerms = blueprint.glossarySourceTerms,
+                    targetLanguage = resolvedTargetLang
+                )
+                if (builtGlossary.isNotEmpty()) {
+                    val updatedMap = blueprint.glossaryByLanguage.toMutableMap()
+                    updatedMap[resolvedTargetLang.trim().lowercase()] = builtGlossary
+                    blueprint = blueprint.copy(glossaryByLanguage = updatedMap)
+                    storage.saveBlueprint(blueprint)
+                }
+            }
+            val lockedGlossary = blueprint.glossaryFor(resolvedTargetLang)
 
             val budgetPlan = SummaryLanguageConfig.buildBudgetPlan(
                 totalBookPages = actualTotalPages,
@@ -388,11 +448,11 @@ class FullBookSummaryEngine(
                     delay(API_COOLDOWN_MS)
                 }
 
+                // ZERO TRUNCATION: pass 100% of [Page startPage] through [Page endPage]
                 val sectionRawText = buildSectionPagesText(
                     pagesText = pagesText,
                     startPageOneBased = secSpec.startPage,
-                    endPageOneBased = secSpec.endPage,
-                    maxChars = aiRepository.recommendedSectionRawCharLimit()
+                    endPageOneBased = secSpec.endPage
                 )
                 val activeClues = findAntiSpoilerCluesForSection(
                     twists = blueprint.majorTwists,
@@ -417,6 +477,7 @@ class FullBookSummaryEngine(
                     targetLanguage = resolvedTargetLang,
                     rollingMemory = rollingMemory,
                     activeClues = activeClues,
+                    lockedGlossary = lockedGlossary,
                     sectionRawText = sectionRawText
                 )
 
@@ -540,9 +601,8 @@ class FullBookSummaryEngine(
                     val total = session.pageCount.coerceAtLeast(1)
                     for (i in 0 until total) {
                         currentCoroutineContext().ensureActive()
-                        // PdfBookSession.extractPageTextLayout automatically runs on-device ML Kit OCR fallback for scanned pages!
-                        val layout = session.extractPageTextLayout(i)
-                        val text = layout.words.joinToString(" ") { it.rawText }.trim()
+                        // Lightweight plain-text extraction with automatic downsampled OCR fallback (zero bitmapCache bloat!)
+                        val text = session.extractPlainTextForPage(i, allowOcrFallback = true).trim()
                         out.add(text)
                         if ((i + 1) % 3 == 0 || i == total - 1) {
                             _state.update { it.copy(totalBookPages = total, extractProgressPages = i + 1) }
@@ -550,6 +610,7 @@ class FullBookSummaryEngine(
                     }
                 } finally {
                     session.close()
+                    ScannedPdfOcrHelper.release()
                 }
             }
         }
@@ -563,7 +624,8 @@ class FullBookSummaryEngine(
 
     private suspend fun generateBookBlueprint(
         book: BookEntity,
-        pagesText: List<String>
+        pagesText: List<String>,
+        initialTargetLanguage: String = SummaryLanguageConfig.DEFAULT_TARGET_LANGUAGE
     ): BookBlueprint {
         val totalPages = pagesText.size
         val sampleText = pagesText.take(6).joinToString(" ").take(1500)
@@ -571,6 +633,11 @@ class FullBookSummaryEngine(
             .takeIf { it !in setOf("und", "mixed", "auto") } ?: "en"
 
         val chunkSize = SummaryLanguageConfig.calculateChunkSizePages(totalPages)
+        val resolvedGlossaryLang = if (initialTargetLanguage == SummaryLanguageConfig.SAME_AS_BOOK) {
+            detectedSourceLang
+        } else {
+            LanguageRegistry.canonicalize(initialTargetLanguage).ifBlank { SummaryLanguageConfig.DEFAULT_TARGET_LANGUAGE }
+        }
         val combinedEstimateChars = pagesText.sumOf { it.length + 14 }
         val safeSinglePassLimit = minOf(LARGE_CONTEXT_CHAR_LIMIT, aiRepository.recommendedSinglePassCharLimit())
         val canTrySinglePass = aiRepository.isActiveProviderLargeContext() &&
@@ -578,24 +645,23 @@ class FullBookSummaryEngine(
 
         val blueprintSystemPrompt = """
             You are an elite literary structural analyst. Output ONLY a single valid JSON object (no markdown fences, no commentary).
-            All blueprint metadata MUST be written in concise English so it can be reused across 24 languages.
+            Write structural metadata in concise English, and write the "glossary" values in the exact requested target language with ONE canonical spelling per character, place, and cultural term.
         """.trimIndent()
 
         if (canTrySinglePass) {
-            val singlePassMaterial = buildString {
-                pagesText.forEachIndexed { i, txt ->
-                    val compact = txt.replace(Regex("\\s+"), " ").trim()
-                    if (compact.isNotBlank()) {
-                        append("[PAGE ").append(i + 1).append("] ").append(compact).append("\n")
-                    }
-                }
-            }
+            // ZERO TRUNCATION: emit every page 1..totalPages with explicit [Page X] markers
+            val singlePassMaterial = buildSectionPagesText(
+                pagesText = pagesText,
+                startPageOneBased = 1,
+                endPageOneBased = totalPages
+            )
             val singlePassPrompt = buildPass1BlueprintPrompt(
                 bookTitle = book.title,
                 author = book.author,
                 totalPages = totalPages,
                 suggestedChunkSize = chunkSize,
                 detectedSourceLang = detectedSourceLang,
+                targetGlossaryLanguage = resolvedGlossaryLang,
                 bookContent = singlePassMaterial
             )
             try {
@@ -604,7 +670,7 @@ class FullBookSummaryEngine(
                     prompt = singlePassPrompt,
                     preferDeepStandardModel = true,
                     temperature = 0.25f,
-                    maxOutputTokens = 4096
+                    maxOutputTokens = 8192
                 )
                 return parseAndNormalizeBlueprint(
                     rawJson = rawJson,
@@ -612,21 +678,21 @@ class FullBookSummaryEngine(
                     bookTitle = book.title,
                     totalPages = totalPages,
                     fallbackSourceLang = detectedSourceLang,
-                    fallbackChunkSize = chunkSize
+                    fallbackChunkSize = chunkSize,
+                    glossaryLanguage = resolvedGlossaryLang
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (isAuthOrExhaustedQuotaError(e)) throw e
-                Log.w(ENGINE_TAG, "Single-pass Pass 1 scan hit error (${e.javaClass.simpleName}: ${e.message}); falling back to 25-page beat-sheet synthesis")
+                Log.w(ENGINE_TAG, "Single-pass Pass 1 scan hit error (${e.javaClass.simpleName}: ${e.message}); falling back to 10-page zero-truncation beat-sheet synthesis")
             }
         }
 
-        // Adaptive chunked Pass 1 mode: extract dense 120-word factual beat sheets per 25-page chunk first,
-        // keeping every mobile network payload compact and immune to stream/proxy size timeouts.
-        val beatBatchSize = 25
+        // Zero-truncation Beat-Sheet Pass 1 mode: 10-page slices where EVERY SINGLE PAGE
+        // from startP through endP is passed in full with [Page X] markers — compact payload, sharp detail, zero tail truncation!
+        val beatBatchSize = PASS1_BEAT_BATCH_PAGES
         val totalBatches = (totalPages + beatBatchSize - 1) / beatBatchSize
-        val beatCharBudget = aiRepository.recommendedSectionRawCharLimit().coerceIn(14_000, 24_000)
         val beatSheets = mutableListOf<String>()
         for (batchIdx in 0 until totalBatches) {
             currentCoroutineContext().ensureActive()
@@ -637,23 +703,24 @@ class FullBookSummaryEngine(
                     statusBanner = "ধাপ ১/৩: বইয়ের বিট-শিট বিশ্লেষণ (${batchIdx + 1}/$totalBatches • পৃষ্ঠা $startP–$endP)..."
                 )
             }
-            val chunkBody = buildSectionPagesText(pagesText, startP, endP, maxChars = beatCharBudget)
+            val chunkBody = buildSectionPagesText(pagesText, startP, endP)
             if (chunkBody.isBlank()) {
                 beatSheets.add("[PAGES $startP-$endP BEAT SHEET]\n(Blank or visual-only pages)")
                 continue
             }
             if (batchIdx > 0) delay(API_COOLDOWN_MS)
             val beat = callAiWithBackoff(
-                systemInstruction = "You are a precision literary analyst. Extract dense, strictly factual 120-word English beat sheets preserving character names, emotional turning points, intimacy/romance/conflict/humor moments, clues, and twists with exact page numbers.",
+                systemInstruction = "You are a precision literary analyst. Extract thorough, strictly factual ~200-word English beat sheets covering 100% of EVERY page from the first page to the very last page of the 10-page slice. NEVER skip tail pages. Record all major plot turns, deaths, betrayals, twists, romantic/intimate/marital moments, emotional peaks, key dialogues, ending resolutions, and character/place/cultural names with exact [Page X] citations.",
                 prompt = """
                     Book: "${book.title}" (Pages $startP to $endP of $totalPages).
-                    Summarize the factual events, emotional peaks, key dialogues, clues, and turning points in ~120 concise English words citing exact [PAGE X] numbers:
+                    Cover EVERY page from [Page $startP] through [Page $endP] equally (beginning, middle, AND final pages — do NOT skip the second half of this slice!).
+                    List all factual events, deaths, betrayals, romantic/intimate/wedding-night scenes, emotional peaks, key dialogues, clues, twists, ending resolutions, and key proper nouns/cultural terms citing exact [Page X] numbers:
 
                     $chunkBody
                 """.trimIndent(),
                 preferDeepStandardModel = false,
                 temperature = 0.2f,
-                maxOutputTokens = 650
+                maxOutputTokens = PASS1_BEAT_MAX_OUTPUT_TOKENS
             )
             beatSheets.add("[PAGES $startP-$endP BEAT SHEET]\n${beat.trim()}")
         }
@@ -661,13 +728,15 @@ class FullBookSummaryEngine(
         _state.update {
             it.copy(statusBanner = "ধাপ ১/৩: সম্পূর্ণ বইয়ের নীলনকশা (Book Blueprint) তৈরি হচ্ছে...")
         }
-        val combinedBeats = beatSheets.joinToString("\n\n").take(48_000)
+        // ZERO truncation on combined beat sheets so final chapters and epilogue are ALWAYS included!
+        val combinedBeats = beatSheets.joinToString("\n\n")
         val blueprintPrompt = buildPass1BlueprintPrompt(
             bookTitle = book.title,
             author = book.author,
             totalPages = totalPages,
             suggestedChunkSize = chunkSize,
             detectedSourceLang = detectedSourceLang,
+            targetGlossaryLanguage = resolvedGlossaryLang,
             bookContent = combinedBeats
         )
 
@@ -676,7 +745,7 @@ class FullBookSummaryEngine(
             prompt = blueprintPrompt,
             preferDeepStandardModel = true,
             temperature = 0.25f,
-            maxOutputTokens = 4096
+            maxOutputTokens = 8192
         )
 
         return parseAndNormalizeBlueprint(
@@ -685,8 +754,39 @@ class FullBookSummaryEngine(
             bookTitle = book.title,
             totalPages = totalPages,
             fallbackSourceLang = detectedSourceLang,
-            fallbackChunkSize = chunkSize
+            fallbackChunkSize = chunkSize,
+            glossaryLanguage = resolvedGlossaryLang
         )
+    }
+
+    private suspend fun buildLockedGlossaryForLanguage(
+        bookTitle: String,
+        sourceTerms: List<String>,
+        targetLanguage: String
+    ): Map<String, String> {
+        if (sourceTerms.isEmpty()) return emptyMap()
+        val langLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
+        val extraHint = if (LanguageRegistry.canonicalize(targetLanguage) == "bn") {
+            "For Bengali (বাংলা): use natural canonical Bengali transliterations (zero variants/typos) and accurate cultural translations (e.g. Farsi -> ফারসি, NEVER ফরাসি; namaz -> নামাজ)."
+        } else {
+            "Use ONE natural, canonical spelling in $langLabel for every name, place, and cultural term."
+        }
+        return runCatching {
+            val raw = callAiWithBackoff(
+                systemInstruction = "Output ONLY a flat JSON object mapping each source term string to ONE canonical spelling in $langLabel. No markdown fences.",
+                prompt = """
+                    Book: "$bookTitle"
+                    Target Language: $langLabel
+                    $extraHint
+                    Map every term below to its single locked spelling in $langLabel:
+                    ${JSONArray(sourceTerms.take(60))}
+                """.trimIndent(),
+                preferDeepStandardModel = false,
+                temperature = 0.1f,
+                maxOutputTokens = PASS1_BEAT_MAX_OUTPUT_TOKENS
+            )
+            parseGlossaryMap(JSONObject(extractJsonObject(raw)))
+        }.getOrDefault(emptyMap())
     }
 
     private suspend fun callAiWithBackoff(
@@ -697,6 +797,8 @@ class FullBookSummaryEngine(
         maxOutputTokens: Int
     ): String {
         var lastError: Exception? = null
+        var effectiveMaxTokens = maxOutputTokens
+        var escalatedForMaxTokens = false
         val maxRetries = RETRY_DELAYS_MS.size
         for (attempt in 0..maxRetries) {
             currentCoroutineContext().ensureActive()
@@ -706,7 +808,7 @@ class FullBookSummaryEngine(
                     prompt = prompt,
                     preferDeepStandardModel = preferDeepStandardModel,
                     temperature = temperature,
-                    maxOutputTokens = maxOutputTokens
+                    maxOutputTokens = effectiveMaxTokens
                 )
                 _state.update { it.copy(retryBanner = null) }
                 if (res.isBlank()) throw IllegalStateException("Empty AI response received.")
@@ -715,6 +817,18 @@ class FullBookSummaryEngine(
                 throw e
             } catch (e: Exception) {
                 lastError = e
+                if (aiRepository.isMaxTokensError(e) && !escalatedForMaxTokens && attempt < maxRetries) {
+                    escalatedForMaxTokens = true
+                    effectiveMaxTokens = (effectiveMaxTokens * 2).coerceIn(8192, 16384)
+                    Log.w(ENGINE_TAG, "MAX_TOKENS hit on attempt ${attempt + 1}; escalating token budget to $effectiveMaxTokens and retrying")
+                    _state.update {
+                        it.copy(
+                            retryBanner = "আউটপুট লিমিট বৃদ্ধি করে স্বয়ংক্রিয়ভাবে পুনরায় চেষ্টা করা হচ্ছে..."
+                        )
+                    }
+                    delay(1_000L)
+                    continue
+                }
                 val retryable = aiRepository.isRetryableRateLimitOrTransient(e)
                 if (!retryable || attempt >= maxRetries) {
                     throw e
@@ -743,13 +857,18 @@ class FullBookSummaryEngine(
     companion object {
         private const val API_COOLDOWN_MS = 1_500L
         private const val LARGE_CONTEXT_CHAR_LIMIT = 460_000
+        internal const val PASS1_BEAT_BATCH_PAGES = 10
+        internal const val PASS1_BEAT_MAX_OUTPUT_TOKENS = 4096
         internal val RETRY_DELAYS_MS = longArrayOf(2_000L, 4_000L, 8_000L, 16_000L)
 
+        /**
+         * Builds the full extracted text for `[Page startPageOneBased]` through `[Page endPageOneBased]`
+         * with explicit `[Page X]` markers before EVERY page and ZERO trailing-page truncation.
+         */
         internal fun buildSectionPagesText(
             pagesText: List<String>,
             startPageOneBased: Int,
-            endPageOneBased: Int,
-            maxChars: Int = 36_000
+            endPageOneBased: Int
         ): String {
             if (pagesText.isEmpty()) return ""
             val startIdx = (startPageOneBased - 1).coerceIn(0, pagesText.lastIndex)
@@ -757,14 +876,9 @@ class FullBookSummaryEngine(
             val sb = StringBuilder()
             for (i in startIdx..endIdx) {
                 val txt = pagesText[i].replace(Regex("\\s+"), " ").trim()
-                if (txt.isBlank()) continue
-                val line = "[PAGE ${i + 1}] $txt\n"
-                if (sb.length + line.length > maxChars) {
-                    val remaining = (maxChars - sb.length).coerceAtLeast(0)
-                    if (remaining > 60) sb.append(line.take(remaining))
-                    break
-                }
-                sb.append(line)
+                if (sb.isNotEmpty()) sb.append("\n\n")
+                sb.append("[Page ").append(i + 1).append("]\n")
+                sb.append(txt.ifBlank { "(Blank or visual-only page)" })
             }
             return sb.toString().trim()
         }
@@ -783,11 +897,11 @@ class FullBookSummaryEngine(
         internal fun genreStyleDirective(genre: BookPrimaryGenre): String = when (genre) {
             BookPrimaryGenre.ROMANCE -> """
                 GENRE STYLE (ROMANCE):
-                Write tender, atmospheric, emotionally immersive narrative prose. Faithfully preserve slow-burn tension, stolen glances, emotional and physical intimacy (tastefully and faithfully without stripping away emotional weight), vulnerability, longing, heartbreak, and reunions.
+                Write tender, atmospheric, emotionally immersive narrative prose. Faithfully preserve slow-burn tension, stolen glances, emotional and physical intimacy (vividly, sensitively, and faithfully in literary prose without rushing or sanitizing away emotional truth), vulnerability, longing, heartbreak, and reunions.
             """.trimIndent()
             BookPrimaryGenre.LITERARY_DRAMA -> """
                 GENRE STYLE (LITERARY DRAMA):
-                Write cinematic, deeply human literary prose. Preserve psychological depth, betrayal, grief, quiet resilience, warm humor/comic relief for contrast, iconic dialogues, and layered character arcs.
+                Write cinematic, deeply human literary prose. Preserve psychological depth, intimate/marital turning points, betrayal, grief, quiet resilience, warm humor/comic relief for contrast, iconic dialogues, and layered character arcs.
             """.trimIndent()
             BookPrimaryGenre.THRILLER_MYSTERY -> """
                 GENRE STYLE (THRILLER & MYSTERY):
@@ -813,52 +927,67 @@ class FullBookSummaryEngine(
             totalPages: Int,
             suggestedChunkSize: Int,
             detectedSourceLang: String,
+            targetGlossaryLanguage: String = SummaryLanguageConfig.DEFAULT_TARGET_LANGUAGE,
             bookContent: String
-        ): String = """
-            Analyze this entire book and produce a single Language-Neutral BookBlueprint JSON in English.
-            Book Title: "$bookTitle"
-            Author: "$author"
-            Total Pages: $totalPages
-            Suggested Section Span: ~$suggestedChunkSize pages per section (align with natural chapter/scene shifts; cover page 1 to $totalPages with ZERO gaps and ZERO overlaps).
-            Hint Detected Source Language: $detectedSourceLang
-
-            Return ONLY valid JSON with this exact structure:
-            {
-              "sourceLanguage": "ISO-639-1 code e.g. en, bn, fr, ja, ar",
-              "bookDNA": {
-                "primaryGenre": "one of: romance | literary_drama | thriller_mystery | fantasy_scifi | biography_memoir | non_fiction",
-                "emotionalPalette": ["4 to 6 vivid emotional/thematic threads e.g. slow-burn love, betrayal, heartbreak, warm humor, resilience"],
-                "narrativeVoice": "short description of POV and tone",
-                "pacingStyle": "short description of pacing rhythm"
-              },
-              "majorTwists": [
-                {
-                  "revealPage": 180,
-                  "cluePages": [24, 92],
-                  "clueToPreserve": "brief neutral description of the clue/detail to plant naturally WITHOUT revealing what it means"
-                }
-              ],
-              "sections": [
-                {
-                  "sectionId": 1,
-                  "startPage": 1,
-                  "endPage": 20,
-                  "importanceWeight": 4,
-                  "tone": "atmospheric and tender",
-                  "mustKeepMoments": ["specific pivotal scenes, dialogues, emotional/intimate/humorous beats or key case studies to zoom in on"]
-                }
-              ]
+        ): String {
+            val glossaryLangLabel = LanguageRegistry.displayName(targetGlossaryLanguage, includeNative = true)
+            val maxSpan = if (totalPages <= 300) 14 else 16
+            val minSpan = if (totalPages <= 300) 10 else 12
+            val banglaGlossaryExample = if (LanguageRegistry.canonicalize(targetGlossaryLanguage) == "bn") {
+                """e.g. { "Mariam": "মরিয়ম", "Jalil": "জলিল", "Rasheed": "রশিদ", "Laila": "লায়লা", "Tariq": "তারিক", "Farsi": "ফারসি", "namaz": "নামাজ" } (NOTE: Farsi MUST be ফারসি, NEVER ফরাসি)"""
+            } else {
+                """Map every major character name, place name, and cultural term to ONE single canonical spelling in $glossaryLangLabel"""
             }
+            return """
+                Analyze this ENTIRE book from [Page 1] through [Page $totalPages] and produce a single BookBlueprint JSON.
+                Book Title: "$bookTitle"
+                Author: "$author"
+                Total Pages: $totalPages
+                STRICT Section Span Rule: Every section MUST span $minSpan–$maxSpan pages (around $suggestedChunkSize pages), aligned with natural chapter/scene shifts, covering Page 1 through Page $totalPages with ZERO gaps, ZERO overlaps, and the final section MUST end at Page $totalPages including the book's true climax and ending/epilogue!
+                Hint Detected Source Language: $detectedSourceLang
+                Target Glossary Language: $glossaryLangLabel
 
-            Rules for importanceWeight (1 to 5):
-            - 5 = Climax, major plot twist, deep romance/intimacy peak, shattering betrayal, grief, or book-defining thesis breakthrough.
-            - 4 = Strong turning point, key confrontation, memorable dialogue, or core case study.
-            - 3 = Standard plot/idea progression.
-            - 1-2 = Slow transition, filler exposition, or repetitive background.
+                Return ONLY valid JSON with this exact structure:
+                {
+                  "sourceLanguage": "ISO-639-1 code e.g. en, bn, fr, ja, ar",
+                  "bookDNA": {
+                    "primaryGenre": "one of: romance | literary_drama | thriller_mystery | fantasy_scifi | biography_memoir | non_fiction",
+                    "emotionalPalette": ["4 to 6 vivid emotional/thematic threads e.g. slow-burn love, betrayal, heartbreak, warm humor, resilience"],
+                    "narrativeVoice": "short description of POV and tone",
+                    "pacingStyle": "short description of pacing rhythm"
+                  },
+                  "glossary": {
+                    "Source Character/Place/Term": "ONE canonical spelling in $glossaryLangLabel ($banglaGlossaryExample)"
+                  },
+                  "majorTwists": [
+                    {
+                      "revealPage": 180,
+                      "cluePages": [24, 92],
+                      "clueToPreserve": "brief neutral description of the clue/detail to plant naturally WITHOUT revealing what it means"
+                    }
+                  ],
+                  "sections": [
+                    {
+                      "sectionId": 1,
+                      "startPage": 1,
+                      "endPage": $suggestedChunkSize,
+                      "importanceWeight": 4,
+                      "tone": "atmospheric and tender",
+                      "mustKeepMoments": ["list 4 to 8 specific pivotal moments spanning the BEGINNING, MIDDLE, AND END of this page range: major deaths, betrayals, twists, romantic/intimate/wedding-night scenes, emotional turns, key dialogues, and ending resolutions"]
+                    }
+                  ]
+                }
 
-            BOOK CONTENT:
-            $bookContent
-        """.trimIndent()
+                Rules for importanceWeight (1 to 5):
+                - 5 = Climax, major plot twist, death/tragedy, deep romance/intimacy peak, shattering betrayal, or ending resolution.
+                - 4 = Strong turning point, key confrontation, memorable dialogue, or core case study.
+                - 3 = Standard plot/idea progression.
+                - 1-2 = Slow transition, filler exposition, or repetitive background.
+
+                BOOK CONTENT ([Page 1] to [Page $totalPages]):
+                $bookContent
+            """.trimIndent()
+        }
 
         internal fun buildPass2SystemPrompt(
             genre: BookPrimaryGenre,
@@ -873,15 +1002,27 @@ class FullBookSummaryEngine(
                 "Strictly honor the requested WORD count budget."
             }
             return """
-                You are BoiPoka Studio's master literary storyteller writing an unforgettable, full-book abridged edition in $langLabel.
+                You are BoiPoka Studio's master literary storyteller writing an unforgettable, full-coverage abridged edition in $langLabel.
                 ${genreStyleDirective(genre)}
 
-                NATIVE LITERARY TRANSCREATION:
+                NATIVE LITERARY TRANSCREATION & PURE TARGET-LANGUAGE PROSE:
                 $culturalRule
+                - Use ONLY the locked canonical glossary spellings provided in the prompt for every character, place, and cultural term (ZERO spelling drift or variants).
+                - Write 100% pure, natural literary $langLabel prose with ZERO stray untranslated English words or phrases (unless $langLabel is English).
+
+                EQUAL END-TO-END PAGE COVERAGE RULE (CRITICAL — NEVER DROP SECOND HALVES):
+                - You MUST read and cover 100% of [Page startPage] through [Page endPage] from first page to last page.
+                - Allocate roughly 1/3 of <story> to the beginning pages, 1/3 to the middle pages, and 1/3 to the final pages of the assigned page range so the second half and ending of EVERY section are NEVER skipped, rushed, or dropped.
+                - EVERY SINGLE item listed in MUST-KEEP MOMENTS MUST appear vividly inside <story> before closing </story>.
+
+                FAITHFUL ROMANCE, INTIMACY & EMOTIONAL DEPTH RULE (NO RUSHING OR SANITIZING):
+                - NEVER flatten, rush, or sanitize romantic, emotional, or intimate scenes into vague one-line summaries (e.g. never compress a pivotal intimate or wedding-night scene into a single dry phrase like "রাতে মিলনের পর...").
+                - When the source pages contain romance, longing, first kisses, physical intimacy, or painful/dramatic marital & wedding-night scenes, render them with faithful literary realism—vividly, sensitively, and emotionally in rich literary prose matching the original author's emotional truth (capturing atmosphere, sensory details, trembling/fear, tenderness, vulnerability, inner conflict, and dramatic choices without dry summarization, preachy censorship, or gratuitous non-literary phrasing).
+                - Preserve sharp emotional contrast: funny/light moments stay genuinely warm and funny, heartbreak feels heavy, and betrayals hit hard.
 
                 ZOOM-IN / ZOOM-OUT RULE:
-                - ZOOM OUT: Rapidly condense repetitive daily routines, filler exposition, or long technical/political digressions.
-                - ZOOM IN: Slow down and render vividly every single must-keep moment—love, intimacy, humor, betrayal, tragedy, iconic dialogues, and pivotal twists. NEVER flatten fiction into dry textbook bullet points.
+                - ZOOM OUT: Condense repetitive daily routines or filler exposition smoothly.
+                - ZOOM IN: Slow down and render vividly every single must-keep moment—love, intimacy, humor, betrayal, tragedy, deaths, iconic dialogues, and pivotal twists. NEVER flatten fiction into dry textbook bullet points.
 
                 STRICT ANTI-SPOILER GUARD:
                 - NEVER hint at, foreshadow overtly, explain, or spoil any future plot twists or outcomes from later pages.
@@ -893,7 +1034,7 @@ class FullBookSummaryEngine(
                 OUTPUT FORMAT (STRICT XML — NO EXTRA TEXT OUTSIDE THESE 3 TAGS):
                 <title>Evocative chapter/section title in $langLabel</title>
                 <story>Rich, immersive narrative prose in $langLabel with clear paragraph breaks (no markdown asterisks or hashes)</story>
-                <memory>Concise 120-word internal continuity tracker IN ENGLISH recording active characters, emotional/relationship shifts, unresolved threads, and the exact scene moment where this section ends</memory>
+                <memory>Concise 120-word internal continuity tracker IN ENGLISH recording active characters, emotional/relationship shifts, unresolved threads, and the exact scene moment at [Page endPage] where this section ends</memory>
             """.trimIndent()
         }
 
@@ -909,6 +1050,7 @@ class FullBookSummaryEngine(
             targetLanguage: String,
             rollingMemory: String,
             activeClues: List<MajorTwistClue>,
+            lockedGlossary: Map<String, String> = emptyMap(),
             sectionRawText: String
         ): String {
             val langLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
@@ -919,7 +1061,7 @@ class FullBookSummaryEngine(
                 "CONTINUITY MEMORY FROM PREVIOUS SECTION (continue seamlessly without re-introducing already-known backstory):\n$rollingMemory"
             }
             val mustKeepBlock = if (section.mustKeepMoments.isEmpty()) {
-                "- Capture all key emotional, relational, humorous, and plot beats faithfully."
+                "- Capture ALL major events, emotional turns, romantic/intimate beats, dialogues, and plot developments from [Page ${section.startPage}] all the way to [Page ${section.endPage}]."
             } else {
                 section.mustKeepMoments.joinToString("\n") { "- $it" }
             }
@@ -930,25 +1072,41 @@ class FullBookSummaryEngine(
                     "- Plant this detail naturally WITHOUT explaining or hinting at its future reveal: ${clue.clueToPreserve}"
                 }
             }
+            val glossaryBlock = if (lockedGlossary.isEmpty()) {
+                "Maintain ONE strict, consistent spelling in $langLabel for every character name, place name, and cultural term throughout this chapter."
+            } else {
+                lockedGlossary.entries.joinToString("\n") { (src, dst) -> "- $src -> $dst" }
+            }
+            val finalSectionDirective = if (sectionNumber >= totalSections) {
+                "\nFINAL CHAPTER MANDATE: This is the FINAL section through [Page ${blueprint.totalPages}]. Deliver the full climax, resolution, and true ending/epilogue of the book with complete emotional resonance."
+            } else {
+                ""
+            }
 
             return """
                 Book: "$bookTitle" by $author
-                Section $sectionNumber of $totalSections (Original Pages ${section.startPage}–${section.endPage} of ${blueprint.totalPages})
+                Section $sectionNumber of $totalSections (Original Pages [Page ${section.startPage}]–[Page ${section.endPage}] of ${blueprint.totalPages})$finalSectionDirective
                 Target Language: $langLabel
                 Target Length: ~$targetUnits $unitLabel (importanceWeight=${section.importanceWeight}/5)
                 Emotional Palette: ${blueprint.bookDna.emotionalPalette.joinToString(", ").ifBlank { "nuanced human drama" }}
                 Section Tone: ${section.tone}
                 Narrative Voice: ${blueprint.bookDna.narrativeVoice.ifBlank { "engaging third-person literary" }}
 
+                EQUAL PAGE COVERAGE REQUIREMENT:
+                Cover 100% of [Page ${section.startPage}] through [Page ${section.endPage}] (~1/3 early pages, ~1/3 middle pages, ~1/3 final pages through [Page ${section.endPage}]). Do NOT drop or rush the second half!
+
+                LOCKED CHARACTER, PLACE & TERM GLOSSARY (USE ONLY THESE EXACT SPELLINGS — ZERO DRIFT):
+                $glossaryBlock
+
                 $memoryBlock
 
-                MUST-KEEP MOMENTS (ZOOM IN):
+                MUST-KEEP MOMENTS (EVERY SINGLE ITEM MUST APPEAR IN <story>):
                 $mustKeepBlock
 
                 ANTI-SPOILER CLUES TO PRESERVE NATURALLY (DO NOT EXPLAIN OR SPOIL):
                 $clueBlock
 
-                SOURCE PAGES (${section.startPage}–${section.endPage}):
+                COMPLETE SOURCE PAGES ([Page ${section.startPage}] through [Page ${section.endPage}]):
                 $sectionRawText
 
                 Write ONLY <title>...</title>, <story>...</story>, and <memory>...</memory>.
@@ -1018,9 +1176,24 @@ class FullBookSummaryEngine(
             )
         }
 
+        internal fun parseGlossaryMap(obj: JSONObject?): Map<String, String> {
+            if (obj == null) return emptyMap()
+            val out = linkedMapOf<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val src = keys.next().trim()
+                val dst = obj.optString(src).trim()
+                if (src.isNotBlank() && dst.isNotBlank() && !dst.equals("null", ignoreCase = true)) {
+                    out[src] = dst
+                }
+            }
+            return out
+        }
+
         /**
          * Parses Pass 1 JSON into a validated [BookBlueprint] whose sections strictly cover
-         * `1..totalPages` contiguously with ZERO gaps and ZERO overlaps.
+         * `1..totalPages` contiguously with ZERO gaps, ZERO overlaps, compact page spans
+         * (10–14p for <=300p books, 12–16p for >300p books), and a locked glossary.
          */
         internal fun parseAndNormalizeBlueprint(
             rawJson: String,
@@ -1028,7 +1201,8 @@ class FullBookSummaryEngine(
             bookTitle: String,
             totalPages: Int,
             fallbackSourceLang: String,
-            fallbackChunkSize: Int
+            fallbackChunkSize: Int,
+            glossaryLanguage: String = SummaryLanguageConfig.DEFAULT_TARGET_LANGUAGE
         ): BookBlueprint {
             val safeTotal = totalPages.coerceAtLeast(1)
             val jsonStr = extractJsonObject(rawJson)
@@ -1051,6 +1225,17 @@ class FullBookSummaryEngine(
                 narrativeVoice = dnaObj?.optString("narrativeVoice").orEmpty().trim(),
                 pacingStyle = dnaObj?.optString("pacingStyle").orEmpty().trim()
             )
+
+            val parsedGlossary = parseGlossaryMap(root?.optJSONObject("glossary"))
+            val glossLangKey = LanguageRegistry.canonicalize(glossaryLanguage)
+                .ifBlank { SummaryLanguageConfig.DEFAULT_TARGET_LANGUAGE }
+                .lowercase()
+            val glossaryByLang = if (parsedGlossary.isNotEmpty()) {
+                mapOf(glossLangKey to parsedGlossary)
+            } else {
+                emptyMap()
+            }
+            val glossarySourceTerms = parsedGlossary.keys.toList()
 
             val twistsArr = root?.optJSONArray("majorTwists") ?: JSONArray()
             val twists = (0 until twistsArr.length()).mapNotNull { i ->
@@ -1080,7 +1265,7 @@ class FullBookSummaryEngine(
                 val mArr = s.optJSONArray("mustKeepMoments") ?: JSONArray()
                 val moments = (0 until mArr.length())
                     .mapNotNull { j -> mArr.optString(j).trim().takeIf(String::isNotBlank) }
-                    .take(8)
+                    .take(10)
                 rawSections.add(
                     BlueprintSection(
                         sectionId = i + 1,
@@ -1106,7 +1291,10 @@ class FullBookSummaryEngine(
                 sourceLanguage = sourceLang,
                 bookDna = bookDna,
                 majorTwists = twists,
-                sections = normalizedSections
+                sections = normalizedSections,
+                glossaryByLanguage = glossaryByLang,
+                glossarySourceTerms = glossarySourceTerms,
+                schemaVersion = SummaryStorage.CURRENT_SCHEMA_VERSION
             )
         }
 
@@ -1116,7 +1304,8 @@ class FullBookSummaryEngine(
             fallbackChunkSize: Int
         ): List<BlueprintSection> {
             val safeTotal = totalPages.coerceAtLeast(1)
-            val safeChunk = fallbackChunkSize.coerceIn(6, 25)
+            val safeChunk = fallbackChunkSize.coerceIn(10, 16)
+            val maxAllowedSpan = if (safeTotal <= 300) 14 else 16
 
             if (rawSections.isEmpty()) {
                 return buildFallbackUniformSections(safeTotal, safeChunk)
@@ -1136,17 +1325,38 @@ class FullBookSummaryEngine(
                 if (cursor > safeTotal) break
                 val effectiveStart = cursor
                 val effectiveEnd = sec.endPage.coerceIn(effectiveStart, safeTotal)
-                result.add(
-                    sec.copy(
-                        sectionId = result.size + 1,
-                        startPage = effectiveStart,
-                        endPage = effectiveEnd
+                val span = effectiveEnd - effectiveStart + 1
+                if (span <= maxAllowedSpan) {
+                    result.add(
+                        sec.copy(
+                            sectionId = result.size + 1,
+                            startPage = effectiveStart,
+                            endPage = effectiveEnd
+                        )
                     )
-                )
+                } else {
+                    // Automatically subdivide oversized sections so every Pass 2 section stays <= 14p (or 16p)
+                    val parts = ((span + maxAllowedSpan - 1) / maxAllowedSpan).coerceAtLeast(2)
+                    var subStart = effectiveStart
+                    for (p in 0 until parts) {
+                        val remainingPages = effectiveEnd - subStart + 1
+                        val remainingParts = parts - p
+                        val partLen = ((remainingPages + remainingParts - 1) / remainingParts).coerceAtLeast(1)
+                        val subEnd = minOf(effectiveEnd, subStart + partLen - 1)
+                        result.add(
+                            sec.copy(
+                                sectionId = result.size + 1,
+                                startPage = subStart,
+                                endPage = subEnd
+                            )
+                        )
+                        subStart = subEnd + 1
+                    }
+                }
                 cursor = effectiveEnd + 1
             }
 
-            // Cover any trailing pages cleanly with zero gaps
+            // Cover any trailing pages right up to totalPages cleanly with zero gaps
             while (cursor <= safeTotal) {
                 val endP = minOf(safeTotal, cursor + safeChunk - 1)
                 result.add(

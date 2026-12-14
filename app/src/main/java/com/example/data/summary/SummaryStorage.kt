@@ -2,6 +2,7 @@ package com.example.data.summary
 
 import android.content.Context
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -68,9 +69,20 @@ data class BookBlueprint(
     val bookDna: BookDna,
     val majorTwists: List<MajorTwistClue>,
     val sections: List<BlueprintSection>,
+    val glossaryByLanguage: Map<String, Map<String, String>> = emptyMap(),
+    val glossarySourceTerms: List<String> = emptyList(),
+    val schemaVersion: Int = SummaryStorage.CURRENT_SCHEMA_VERSION,
     val createdAtMillis: Long = System.currentTimeMillis()
-)
+) {
+    fun glossaryFor(targetLangCode: String): Map<String, String> {
+        val norm = targetLangCode.trim().lowercase()
+        return glossaryByLanguage[norm]
+            ?: glossaryByLanguage[norm.substringBefore('-')]
+            ?: emptyMap()
+    }
+}
 
+@Immutable
 data class SummarySectionOutput(
     val sectionId: Int,
     val startPage: Int,
@@ -82,6 +94,7 @@ data class SummarySectionOutput(
     val generatedAtMillis: Long = System.currentTimeMillis()
 )
 
+@Immutable
 data class SavedFullBookSummary(
     val summaryKey: String,
     val bookId: String,
@@ -98,6 +111,7 @@ data class SavedFullBookSummary(
     val sections: List<SummarySectionOutput>,
     val rollingMemory: String,
     val completed: Boolean,
+    val schemaVersion: Int = SummaryStorage.CURRENT_SCHEMA_VERSION,
     val updatedAtMillis: Long = System.currentTimeMillis()
 ) {
     val nextSectionIndex: Int get() = sections.size
@@ -117,8 +131,16 @@ class SummaryStorage(context: Context) {
     private val summariesDir = File(rootDir, "fullBookSummaries").apply { mkdirs() }
 
     companion object {
+        /**
+         * Schema version for Full Book Summary Blueprint & Summary cache files.
+         * v2 introduces zero-truncation full-page coverage, compact 12-16p sections,
+         * locked target-language glossaries, and faithful emotional/intimate prose —
+         * automatically invalidating legacy v1 truncated cache entries.
+         */
+        const val CURRENT_SCHEMA_VERSION = 2
+
         fun buildSummaryKey(bookId: String, targetLangCode: String, depth: SummaryDepthPreset): String {
-            return "${bookId.trim()}::${targetLangCode.trim().lowercase()}::${depth.id}"
+            return "${bookId.trim()}::${targetLangCode.trim().lowercase()}::${depth.id}::v$CURRENT_SCHEMA_VERSION"
         }
 
         private fun hashKey(raw: String): String {
@@ -127,32 +149,49 @@ class SummaryStorage(context: Context) {
         }
     }
 
-    private fun blueprintFile(bookId: String): File = File(blueprintsDir, "bp_${hashKey(bookId.trim())}.json")
+    private fun blueprintFile(bookId: String): File = File(blueprintsDir, "bp_v${CURRENT_SCHEMA_VERSION}_${hashKey(bookId.trim())}.json")
+
+    private fun legacyBlueprintFile(bookId: String): File = File(blueprintsDir, "bp_${hashKey(bookId.trim())}.json")
 
     private fun summaryFile(summaryKey: String): File = File(summariesDir, "sum_${hashKey(summaryKey)}.json")
 
     suspend fun saveBlueprint(blueprint: BookBlueprint) = withContext(Dispatchers.IO) {
-        val json = serializeBlueprint(blueprint)
-        writeAtomic(blueprintFile(blueprint.bookId), json)
+        val versioned = blueprint.copy(schemaVersion = CURRENT_SCHEMA_VERSION)
+        val json = serializeBlueprint(versioned)
+        writeAtomic(blueprintFile(versioned.bookId), json)
+        // Clean up any legacy v1 blueprint file for this book
+        runCatching { legacyBlueprintFile(versioned.bookId).takeIf { it.exists() }?.delete() }
     }
 
     suspend fun loadBlueprint(bookId: String): BookBlueprint? = withContext(Dispatchers.IO) {
+        // Automatically invalidate any legacy v1 blueprint file
+        runCatching { legacyBlueprintFile(bookId).takeIf { it.exists() }?.delete() }
         val file = blueprintFile(bookId)
         if (!file.exists()) return@withContext null
         runCatching {
-            deserializeBlueprint(file.readText(Charsets.UTF_8))
+            val bp = deserializeBlueprint(file.readText(Charsets.UTF_8))
+            if (bp.schemaVersion < CURRENT_SCHEMA_VERSION) {
+                runCatching { file.delete() }
+                null
+            } else {
+                bp
+            }
         }.onFailure {
             Log.w(STORAGE_TAG, "Failed to read blueprint for $bookId: ${it.message}")
         }.getOrNull()
     }
 
-    suspend fun hasBlueprint(bookId: String): Boolean = withContext(Dispatchers.IO) {
-        blueprintFile(bookId).exists()
+    suspend fun hasBlueprint(bookId: String): Boolean = loadBlueprint(bookId) != null
+
+    suspend fun deleteBlueprint(bookId: String) = withContext(Dispatchers.IO) {
+        runCatching { blueprintFile(bookId).delete() }
+        runCatching { legacyBlueprintFile(bookId).delete() }
     }
 
     suspend fun saveSummary(summary: SavedFullBookSummary) = withContext(Dispatchers.IO) {
-        val json = serializeSummary(summary)
-        writeAtomic(summaryFile(summary.summaryKey), json)
+        val versioned = summary.copy(schemaVersion = CURRENT_SCHEMA_VERSION)
+        val json = serializeSummary(versioned)
+        writeAtomic(summaryFile(versioned.summaryKey), json)
     }
 
     suspend fun loadSummary(
@@ -164,28 +203,35 @@ class SummaryStorage(context: Context) {
         val file = summaryFile(key)
         if (!file.exists()) return@withContext null
         runCatching {
-            deserializeSummary(file.readText(Charsets.UTF_8))
+            val loaded = deserializeSummary(file.readText(Charsets.UTF_8))
+            if (loaded.schemaVersion < CURRENT_SCHEMA_VERSION) {
+                runCatching { file.delete() }
+                null
+            } else {
+                loaded
+            }
         }.onFailure {
             Log.w(STORAGE_TAG, "Failed to read summary $key: ${it.message}")
         }.getOrNull()
     }
 
     suspend fun listSummariesForBook(bookId: String): List<SavedFullBookSummary> = withContext(Dispatchers.IO) {
-        summariesDir.listFiles()
-            ?.filter { it.isFile && it.name.endsWith(".json") }
-            ?.mapNotNull { file ->
-                runCatching { deserializeSummary(file.readText(Charsets.UTF_8)) }.getOrNull()
-            }
-            ?.filter { it.bookId == bookId }
-            ?.sortedByDescending { it.updatedAtMillis }
-            .orEmpty()
+        listAllSummaries().filter { it.bookId == bookId }
     }
 
     suspend fun listAllSummaries(): List<SavedFullBookSummary> = withContext(Dispatchers.IO) {
         summariesDir.listFiles()
             ?.filter { it.isFile && it.name.endsWith(".json") }
             ?.mapNotNull { file ->
-                runCatching { deserializeSummary(file.readText(Charsets.UTF_8)) }.getOrNull()
+                runCatching {
+                    val loaded = deserializeSummary(file.readText(Charsets.UTF_8))
+                    if (loaded.schemaVersion < CURRENT_SCHEMA_VERSION) {
+                        runCatching { file.delete() }
+                        null
+                    } else {
+                        loaded
+                    }
+                }.getOrNull()
             }
             ?.sortedByDescending { it.updatedAtMillis }
             .orEmpty()
@@ -211,6 +257,7 @@ class SummaryStorage(context: Context) {
 
     internal fun serializeBlueprint(bp: BookBlueprint): String {
         return JSONObject().apply {
+            put("schemaVersion", bp.schemaVersion)
             put("bookId", bp.bookId)
             put("bookTitle", bp.bookTitle)
             put("totalPages", bp.totalPages)
@@ -231,6 +278,14 @@ class SummaryStorage(context: Context) {
                     })
                 }
             })
+            put("glossarySourceTerms", JSONArray(bp.glossarySourceTerms))
+            put("glossaryByLanguage", JSONObject().apply {
+                bp.glossaryByLanguage.forEach { (lang, mapping) ->
+                    put(lang, JSONObject().apply {
+                        mapping.forEach { (src, dst) -> put(src, dst) }
+                    })
+                }
+            })
             put("sections", JSONArray().apply {
                 bp.sections.forEach { s ->
                     put(JSONObject().apply {
@@ -248,6 +303,7 @@ class SummaryStorage(context: Context) {
 
     internal fun deserializeBlueprint(raw: String): BookBlueprint {
         val root = JSONObject(raw)
+        val schemaVersion = root.optInt("schemaVersion", 1)
         val dnaObj = root.optJSONObject("bookDNA") ?: JSONObject()
         val paletteArr = dnaObj.optJSONArray("emotionalPalette") ?: JSONArray()
         val palette = (0 until paletteArr.length()).mapNotNull { paletteArr.optString(it).takeIf(String::isNotBlank) }
@@ -263,6 +319,26 @@ class SummaryStorage(context: Context) {
                 cluePages = cluePages,
                 clueToPreserve = clue
             )
+        }
+        val sourceTermsArr = root.optJSONArray("glossarySourceTerms") ?: JSONArray()
+        val sourceTerms = (0 until sourceTermsArr.length())
+            .mapNotNull { sourceTermsArr.optString(it).trim().takeIf(String::isNotBlank) }
+        val glossaryByLang = linkedMapOf<String, Map<String, String>>()
+        val glossObj = root.optJSONObject("glossaryByLanguage")
+        if (glossObj != null) {
+            val keys = glossObj.keys()
+            while (keys.hasNext()) {
+                val lang = keys.next()
+                val mapObj = glossObj.optJSONObject(lang) ?: continue
+                val map = linkedMapOf<String, String>()
+                val mKeys = mapObj.keys()
+                while (mKeys.hasNext()) {
+                    val src = mKeys.next().trim()
+                    val dst = mapObj.optString(src).trim()
+                    if (src.isNotBlank() && dst.isNotBlank()) map[src] = dst
+                }
+                if (map.isNotEmpty()) glossaryByLang[lang.trim().lowercase()] = map
+            }
         }
         val sectionsArr = root.optJSONArray("sections") ?: JSONArray()
         val sections = (0 until sectionsArr.length()).mapNotNull { i ->
@@ -291,12 +367,16 @@ class SummaryStorage(context: Context) {
             ),
             majorTwists = twists,
             sections = sections,
+            glossaryByLanguage = glossaryByLang,
+            glossarySourceTerms = sourceTerms,
+            schemaVersion = schemaVersion,
             createdAtMillis = root.optLong("createdAtMillis", System.currentTimeMillis())
         )
     }
 
     internal fun serializeSummary(summary: SavedFullBookSummary): String {
         return JSONObject().apply {
+            put("schemaVersion", summary.schemaVersion)
             put("summaryKey", summary.summaryKey)
             put("bookId", summary.bookId)
             put("bookTitle", summary.bookTitle)
@@ -331,6 +411,7 @@ class SummaryStorage(context: Context) {
 
     internal fun deserializeSummary(raw: String): SavedFullBookSummary {
         val root = JSONObject(raw)
+        val schemaVersion = root.optInt("schemaVersion", 1)
         val paletteArr = root.optJSONArray("emotionalPalette") ?: JSONArray()
         val palette = (0 until paletteArr.length()).mapNotNull { paletteArr.optString(it).takeIf(String::isNotBlank) }
         val sectionsArr = root.optJSONArray("sections") ?: JSONArray()
@@ -363,6 +444,7 @@ class SummaryStorage(context: Context) {
             sections = sections,
             rollingMemory = root.optString("rollingMemory"),
             completed = root.optBoolean("completed", false),
+            schemaVersion = schemaVersion,
             updatedAtMillis = root.optLong("updatedAtMillis", System.currentTimeMillis())
         )
     }

@@ -119,6 +119,18 @@ class LibraryViewModel(
     private val _byokTestResult = MutableStateFlow<ByokTestResult?>(null)
     val byokTestResult: StateFlow<ByokTestResult?> = _byokTestResult.asStateFlow()
 
+    private val _byokLiveGeminiModels = MutableStateFlow<List<com.example.data.ai.ByokModelPreset>>(emptyList())
+    val byokLiveGeminiModels: StateFlow<List<com.example.data.ai.ByokModelPreset>> = _byokLiveGeminiModels.asStateFlow()
+
+    private val _byokLiveOpenRouterModels = MutableStateFlow<List<com.example.data.ai.ByokModelPreset>>(emptyList())
+    val byokLiveOpenRouterModels: StateFlow<List<com.example.data.ai.ByokModelPreset>> = _byokLiveOpenRouterModels.asStateFlow()
+
+    private val _byokFetchingModels = MutableStateFlow(false)
+    val byokFetchingModels: StateFlow<Boolean> = _byokFetchingModels.asStateFlow()
+
+    private val _byokModelsStatusMessage = MutableStateFlow<String?>(null)
+    val byokModelsStatusMessage: StateFlow<String?> = _byokModelsStatusMessage.asStateFlow()
+
     private val _storageBreakdown = MutableStateFlow(StorageBreakdown())
 
     private val readingStatsFlow = combine(
@@ -1023,6 +1035,7 @@ class LibraryViewModel(
     fun setByokProviderMode(mode: AiProviderMode) {
         aiRepository.byokStore?.setProviderMode(mode)
         _byokTestResult.value = null
+        _byokModelsStatusMessage.value = null
     }
 
     fun saveByokGeminiKey(rawKey: String, activateImmediately: Boolean = true) {
@@ -1094,6 +1107,39 @@ class LibraryViewModel(
                 )
             } finally {
                 _byokTesting.value = false
+            }
+        }
+    }
+
+    fun refreshLiveByokModels(mode: AiProviderMode, candidateKeyInput: String) {
+        val store = aiRepository.byokStore ?: return
+        if (_byokFetchingModels.value) return
+        val effectiveKey = candidateKeyInput.trim().ifEmpty {
+            when (mode) {
+                AiProviderMode.GOOGLE_GEMINI -> store.getDecryptedGeminiKey()
+                AiProviderMode.OPENROUTER -> store.getDecryptedOpenRouterKey()
+                AiProviderMode.BUILT_IN -> ""
+            }
+        }
+        viewModelScope.launch {
+            _byokFetchingModels.value = true
+            _byokModelsStatusMessage.value = null
+            try {
+                val fetched = ByokRestClient.fetchAvailableModels(mode = mode, apiKey = effectiveKey)
+                if (fetched.isNotEmpty()) {
+                    when (mode) {
+                        AiProviderMode.GOOGLE_GEMINI -> _byokLiveGeminiModels.value = fetched
+                        AiProviderMode.OPENROUTER -> _byokLiveOpenRouterModels.value = fetched
+                        AiProviderMode.BUILT_IN -> Unit
+                    }
+                    _byokModelsStatusMessage.value = "✓ ${fetched.size}টি সাপোর্টেড লাইভ মডেল পাওয়া গেছে"
+                } else {
+                    _byokModelsStatusMessage.value = "কোনো লাইভ মডেল পাওয়া যায়নি—ডিফল্ট প্রিসেট দেখানো হচ্ছে।"
+                }
+            } catch (e: Exception) {
+                _byokModelsStatusMessage.value = "✗ ${e.message ?: "লাইভ মডেল লোড করা যায়নি।"}"
+            } finally {
+                _byokFetchingModels.value = false
             }
         }
     }

@@ -55,6 +55,7 @@ enum class AudiobookSleepTimer(val label: String, val durationSeconds: Int) {
     }
 }
 
+@androidx.compose.runtime.Immutable
 data class TtsPlaybackState(
     val ready: Boolean = true,
     val loading: Boolean = false,
@@ -121,6 +122,21 @@ class BanglaTtsManager(
     private var activeUtteranceAwaiter: ((Boolean) -> Unit)? = null
     @Volatile
     private var lastAiTtsFailureReason: String? = null
+    @Volatile
+    private var lastAiTtsUsedByok: Boolean = false
+
+    internal fun resolveAiEngineBadgeLabel(
+        personaBanglaName: String,
+        languageCode: String = "bn",
+        preferLiteModel: Boolean = false,
+        usedByok: Boolean = lastAiTtsUsedByok || (aiRepository?.isGeminiByokActiveForTts() == true)
+    ): String {
+        return when {
+            usedByok -> if (languageCode == "bn") "Gemini BYOK • $personaBanglaName" else "Gemini BYOK"
+            preferLiteModel -> if (languageCode == "bn") "Gemini Fast • $personaBanglaName" else "Gemini Fast"
+            else -> if (languageCode == "bn") "Gemini AI • $personaBanglaName" else "Gemini AI"
+        }
+    }
 
     private val _state = MutableStateFlow(TtsPlaybackState())
     val state: StateFlow<TtsPlaybackState> = _state.asStateFlow()
@@ -329,9 +345,10 @@ class BanglaTtsManager(
         val cleanMode = if (voiceMode in setOf("human_ai", "cloud_natural", "device")) voiceMode else "human_ai"
         val personaObj = BANGLA_VOICE_PERSONAS.firstOrNull { it.id.equals(voicePersona, ignoreCase = true) }
             ?: BANGLA_VOICE_PERSONAS.first()
+        val isByokActive = aiRepository?.isGeminiByokActiveForTts() == true
         val label = when (cleanMode) {
-            "human_ai" -> "Gemini AI • ${personaObj.banglaName}"
-            "cloud_natural" -> "Gemini Fast • ${personaObj.banglaName}"
+            "human_ai" -> resolveAiEngineBadgeLabel(personaObj.banglaName, "bn", preferLiteModel = false, usedByok = isByokActive)
+            "cloud_natural" -> resolveAiEngineBadgeLabel(personaObj.banglaName, "bn", preferLiteModel = true, usedByok = isByokActive)
             else -> "Offline Voice"
         }
         _state.update {
@@ -465,11 +482,11 @@ class BanglaTtsManager(
                     speaking = false,
                     activeTag = tag,
                     activeLanguage = effectiveLang,
-                    activeEngineLabel = if (preferLite) {
-                        "Gemini Fast • ${personaObj.banglaName}"
-                    } else {
-                        "Gemini AI • ${personaObj.banglaName}"
-                    },
+                    activeEngineLabel = resolveAiEngineBadgeLabel(
+                        personaBanglaName = personaObj.banglaName,
+                        languageCode = effectiveLang,
+                        preferLiteModel = preferLite
+                    ),
                     statusNotice = null
                 )
             }
@@ -590,11 +607,11 @@ class BanglaTtsManager(
                         loading = false,
                         speaking = true,
                         activeTag = tag,
-                        activeEngineLabel = if (preferLiteModel) {
-                            if (languageCode == "bn") "Gemini Fast • $personaBanglaName" else "Gemini Fast"
-                        } else {
-                            if (languageCode == "bn") "Gemini AI • $personaBanglaName" else "Gemini AI"
-                        },
+                        activeEngineLabel = resolveAiEngineBadgeLabel(
+                            personaBanglaName = personaBanglaName,
+                            languageCode = languageCode,
+                            preferLiteModel = preferLiteModel
+                        ),
                         currentChunk = index + 1,
                         totalChunks = chunks.size,
                         statusNotice = null
@@ -663,6 +680,7 @@ class BanglaTtsManager(
     ): File? = withContext(Dispatchers.IO) {
         findCachedAudioFile(cacheKey)?.let { cached ->
             lastAiTtsFailureReason = null
+            lastAiTtsUsedByok = repo.isGeminiByokActiveForTts()
             return@withContext cached
         }
 
@@ -679,6 +697,7 @@ class BanglaTtsManager(
             return@withContext null
         }
         lastAiTtsFailureReason = null
+        lastAiTtsUsedByok = audio.usedByok
         val playableBytes = preparePlayableAudioBytes(audio.bytes, audio.mimeType)
         if (playableBytes.size <= 44) {
             lastAiTtsFailureReason = "Empty audio buffer returned"
@@ -1096,8 +1115,11 @@ class BanglaTtsManager(
                             activeLanguage = effectiveLang,
                             activeEngineLabel = when {
                                 preferredMode == "device" || skipNetworkForCooldown -> "Offline Voice"
-                                preferLite -> "Gemini Fast • ${personaObj.banglaName}"
-                                else -> "Gemini AI • ${personaObj.banglaName}"
+                                else -> resolveAiEngineBadgeLabel(
+                                    personaBanglaName = personaObj.banglaName,
+                                    languageCode = effectiveLang,
+                                    preferLiteModel = preferLite
+                                )
                             },
                             currentChunk = idx + 1,
                             totalChunks = totalNow,
@@ -1143,11 +1165,11 @@ class BanglaTtsManager(
                                 it.copy(
                                     loading = false,
                                     speaking = true,
-                                    activeEngineLabel = if (preferLite) {
-                                        if (effectiveLang == "bn") "Gemini Fast • ${personaObj.banglaName}" else "Gemini Fast"
-                                    } else {
-                                        if (effectiveLang == "bn") "Gemini AI • ${personaObj.banglaName}" else "Gemini AI"
-                                    },
+                                    activeEngineLabel = resolveAiEngineBadgeLabel(
+                                        personaBanglaName = personaObj.banglaName,
+                                        languageCode = effectiveLang,
+                                        preferLiteModel = preferLite
+                                    ),
                                     statusNotice = null
                                 )
                             }
@@ -1225,11 +1247,11 @@ class BanglaTtsManager(
                 it.copy(
                     loading = false,
                     speaking = true,
-                    activeEngineLabel = if (preferLiteModel) {
-                        if (languageCode == "bn") "Gemini Fast • $personaBanglaName" else "Gemini Fast"
-                    } else {
-                        if (languageCode == "bn") "Gemini AI • $personaBanglaName" else "Gemini AI"
-                    }
+                    activeEngineLabel = resolveAiEngineBadgeLabel(
+                        personaBanglaName = personaBanglaName,
+                        languageCode = languageCode,
+                        preferLiteModel = preferLiteModel
+                    )
                 )
             }
             val st = _state.value
@@ -1354,6 +1376,14 @@ class BanglaTtsManager(
                 }
             }
         } catch (_: Exception) {}
+    }
+
+    /**
+     * Releases the 4 MB in-memory audio buffer cache under system memory pressure
+     * without affecting active playback or the persistent disk audio cache.
+     */
+    fun trimMemoryCache() {
+        memoryAudioCache.evictAll()
     }
 
     companion object {
