@@ -15,6 +15,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -23,9 +26,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val ENGINE_TAG = "FullBookSummaryEngine"
 
@@ -443,7 +449,7 @@ class FullBookSummaryEngine(
                     )
                 }
 
-                // 1500ms rate-limit cooldown between sequential API calls
+                // Lightweight pacing cooldown between sequential API calls (full exponential backoff handles any 429)
                 if (idx > startIndex || cachedBp == null) {
                     delay(API_COOLDOWN_MS)
                 }
@@ -689,40 +695,58 @@ class FullBookSummaryEngine(
             }
         }
 
-        // Zero-truncation Beat-Sheet Pass 1 mode: 10-page slices where EVERY SINGLE PAGE
-        // from startP through endP is passed in full with [Page X] markers — compact payload, sharp detail, zero tail truncation!
+        // Zero-truncation Parallel Beat-Sheet Pass 1 mode: 10-page slices where EVERY SINGLE PAGE
+        // from startP through endP is passed in full with [Page X] markers — up to 3 concurrent batches
+        // preserving exact page order for ~3x faster Pass 1 with zero tail truncation!
         val beatBatchSize = PASS1_BEAT_BATCH_PAGES
         val totalBatches = (totalPages + beatBatchSize - 1) / beatBatchSize
-        val beatSheets = mutableListOf<String>()
-        for (batchIdx in 0 until totalBatches) {
-            currentCoroutineContext().ensureActive()
-            val startP = batchIdx * beatBatchSize + 1
-            val endP = minOf(totalPages, (batchIdx + 1) * beatBatchSize)
-            _state.update {
-                it.copy(
-                    statusBanner = "ধাপ ১/৩: বইয়ের বিট-শিট বিশ্লেষণ (${batchIdx + 1}/$totalBatches • পৃষ্ঠা $startP–$endP)..."
-                )
-            }
-            val chunkBody = buildSectionPagesText(pagesText, startP, endP)
-            if (chunkBody.isBlank()) {
-                beatSheets.add("[PAGES $startP-$endP BEAT SHEET]\n(Blank or visual-only pages)")
-                continue
-            }
-            if (batchIdx > 0) delay(API_COOLDOWN_MS)
-            val beat = callAiWithBackoff(
-                systemInstruction = "You are a precision literary analyst. Extract thorough, strictly factual ~200-word English beat sheets covering 100% of EVERY page from the first page to the very last page of the 10-page slice. NEVER skip tail pages. Record all major plot turns, deaths, betrayals, twists, romantic/intimate/marital moments, emotional peaks, key dialogues, ending resolutions, and character/place/cultural names with exact [Page X] citations.",
-                prompt = """
-                    Book: "${book.title}" (Pages $startP to $endP of $totalPages).
-                    Cover EVERY page from [Page $startP] through [Page $endP] equally (beginning, middle, AND final pages — do NOT skip the second half of this slice!).
-                    List all factual events, deaths, betrayals, romantic/intimate/wedding-night scenes, emotional peaks, key dialogues, clues, twists, ending resolutions, and key proper nouns/cultural terms citing exact [Page X] numbers:
-
-                    $chunkBody
-                """.trimIndent(),
-                preferDeepStandardModel = false,
-                temperature = 0.2f,
-                maxOutputTokens = PASS1_BEAT_MAX_OUTPUT_TOKENS
+        val semaphore = Semaphore(PASS1_PARALLEL_CONCURRENCY)
+        val completedBatches = AtomicInteger(0)
+        _state.update {
+            it.copy(
+                statusBanner = "ধাপ ১/৩: বইয়ের বিট-শিট বিশ্লেষণ (0/$totalBatches • প্যারালাল)..."
             )
-            beatSheets.add("[PAGES $startP-$endP BEAT SHEET]\n${beat.trim()}")
+        }
+        val beatSheets = coroutineScope {
+            (0 until totalBatches).map { batchIdx ->
+                async {
+                    semaphore.withPermit {
+                        currentCoroutineContext().ensureActive()
+                        val startP = batchIdx * beatBatchSize + 1
+                        val endP = minOf(totalPages, (batchIdx + 1) * beatBatchSize)
+                        val chunkBody = buildSectionPagesText(pagesText, startP, endP)
+                        val resultText = if (chunkBody.isBlank()) {
+                            "[PAGES $startP-$endP BEAT SHEET]\n(Blank or visual-only pages)"
+                        } else {
+                            if (batchIdx >= PASS1_PARALLEL_CONCURRENCY) {
+                                delay(API_COOLDOWN_MS)
+                            }
+                            val beat = callAiWithBackoff(
+                                systemInstruction = "You are a precision literary analyst. Extract thorough, strictly factual ~200-word English beat sheets covering 100% of EVERY narrative page from the first page to the very last page of the 10-page slice. NEVER skip tail pages. Record all major plot turns, deaths, betrayals, twists, romantic/intimate/marital moments, emotional peaks, key dialogues, ending resolutions, and character/place/cultural names with exact [Page X] citations. Skip publisher acknowledgments, copyright/ISBN pages, or non-story author afterwords unless part of the final narrative epilogue.",
+                                prompt = """
+                                    Book: "${book.title}" (Pages $startP to $endP of $totalPages).
+                                    Cover EVERY story page from [Page $startP] through [Page $endP] equally (beginning, middle, AND final pages — do NOT skip the second half of this slice!).
+                                    Ignore non-story front/back-matter (copyright notices, ISBN, publisher acknowledgments, or author afterwords outside the narrative epilogue).
+                                    List all factual events, deaths, betrayals, romantic/intimate/wedding-night scenes, emotional peaks, key dialogues, clues, twists, ending resolutions, and key proper nouns/cultural terms citing exact [Page X] numbers:
+
+                                    $chunkBody
+                                """.trimIndent(),
+                                preferDeepStandardModel = false,
+                                temperature = 0.2f,
+                                maxOutputTokens = PASS1_BEAT_MAX_OUTPUT_TOKENS
+                            )
+                            "[PAGES $startP-$endP BEAT SHEET]\n${beat.trim()}"
+                        }
+                        val done = completedBatches.incrementAndGet()
+                        _state.update {
+                            it.copy(
+                                statusBanner = "ধাপ ১/৩: বইয়ের বিট-শিট বিশ্লেষণ ($done/$totalBatches • পৃষ্ঠা $startP–$endP)..."
+                            )
+                        }
+                        resultText
+                    }
+                }
+            }.awaitAll()
         }
 
         _state.update {
@@ -767,9 +791,9 @@ class FullBookSummaryEngine(
         if (sourceTerms.isEmpty()) return emptyMap()
         val langLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
         val extraHint = if (LanguageRegistry.canonicalize(targetLanguage) == "bn") {
-            "For Bengali (বাংলা): use natural canonical Bengali transliterations (zero variants/typos) and accurate cultural translations (e.g. Farsi -> ফারসি, NEVER ফরাসি; namaz -> নামাজ)."
+            "For Bengali (বাংলা): use ONE canonical Bengali spelling per name with zero drift (e.g. Rasheed -> রশিদ NEVER রাশেদ; Tariq -> তারিক NEVER তারেক/তরিক; Mariam -> মরিয়ম; Fariba -> ফারিবা) and accurate cultural translations (Farsi -> ফারসি NEVER ফরাসি; pomegranate tree -> ডালিম গাছ NEVER গ্রেনেড গাছ; namaz -> নামাজ; arbab -> আরবাব/জমিদার; akhund -> আখুন্দ/মোল্লা)."
         } else {
-            "Use ONE natural, canonical spelling in $langLabel for every name, place, and cultural term."
+            "Use ONE natural, canonical spelling in $langLabel for every name, place, and cultural term with zero untranslated foreign/English fragments."
         }
         return runCatching {
             val raw = callAiWithBackoff(
@@ -855,11 +879,17 @@ class FullBookSummaryEngine(
     }
 
     companion object {
-        private const val API_COOLDOWN_MS = 1_500L
+        private const val API_COOLDOWN_MS = 250L
         private const val LARGE_CONTEXT_CHAR_LIMIT = 460_000
         internal const val PASS1_BEAT_BATCH_PAGES = 10
+        internal const val PASS1_PARALLEL_CONCURRENCY = 3
         internal const val PASS1_BEAT_MAX_OUTPUT_TOKENS = 4096
         internal val RETRY_DELAYS_MS = longArrayOf(2_000L, 4_000L, 8_000L, 16_000L)
+
+        private val MOMENT_PAGE_RANGE_REGEX = Regex(
+            """(?:\[|\b)(?:pages?|pp?\.?)\s*(\d{1,5})(?:\s*[-–—]\s*(\d{1,5}))?\]?""",
+            RegexOption.IGNORE_CASE
+        )
 
         /**
          * Builds the full extracted text for `[Page startPageOneBased]` through `[Page endPageOneBased]`
@@ -883,6 +913,54 @@ class FullBookSummaryEngine(
             return sb.toString().trim()
         }
 
+        /**
+         * Extracts explicit page references (e.g. `[Page 220]`, `Pages 217-225`, `p. 45`) from a beat string.
+         */
+        internal fun extractReferencedPageRanges(text: String): List<IntRange> {
+            return MOMENT_PAGE_RANGE_REGEX.findAll(text).mapNotNull { m ->
+                val p1 = m.groupValues.getOrNull(1)?.toIntOrNull() ?: return@mapNotNull null
+                val p2 = m.groupValues.getOrNull(2)?.toIntOrNull()?.coerceAtLeast(p1) ?: p1
+                p1..p2
+            }.toList()
+        }
+
+        /**
+         * Strictly filters `mustKeepMoments` so beats citing pages outside `startPage..endPage`
+         * NEVER leak into an earlier or later section's Pass 2 prompt.
+         */
+        internal fun filterMomentsForPageRange(
+            moments: List<String>,
+            startPage: Int,
+            endPage: Int
+        ): List<String> {
+            return moments.filter { moment ->
+                val refs = extractReferencedPageRanges(moment)
+                if (refs.isEmpty()) {
+                    true
+                } else {
+                    refs.any { range -> range.first <= endPage && range.last >= startPage }
+                }
+            }
+        }
+
+        /**
+         * Trims previous-section continuity memory to a concise 1–2 sentence closing recap so
+         * earlier backstory never triggers repetition or timeline confusion.
+         */
+        internal fun trimToBriefPreviousEnding(rollingMemory: String): String {
+            val clean = rollingMemory.replace(Regex("\\s+"), " ").trim()
+            if (clean.isBlank()) return ""
+            val sentences = clean.split(Regex("(?<=[.!?।])\\s+"))
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+            val brief = if (sentences.size <= 2) {
+                clean
+            } else {
+                sentences.takeLast(2).joinToString(" ")
+            }
+            return if (brief.length <= 360) brief else brief.take(357).trimEnd() + "..."
+        }
+
         internal fun findAntiSpoilerCluesForSection(
             twists: List<MajorTwistClue>,
             startPage: Int,
@@ -890,6 +968,7 @@ class FullBookSummaryEngine(
         ): List<MajorTwistClue> {
             return twists.filter { twist ->
                 twist.clueToPreserve.isNotBlank() &&
+                    twist.revealPage > endPage &&
                     twist.cluePages.any { page -> page in startPage..endPage }
             }
         }
@@ -934,7 +1013,7 @@ class FullBookSummaryEngine(
             val maxSpan = if (totalPages <= 300) 14 else 16
             val minSpan = if (totalPages <= 300) 10 else 12
             val banglaGlossaryExample = if (LanguageRegistry.canonicalize(targetGlossaryLanguage) == "bn") {
-                """e.g. { "Mariam": "মরিয়ম", "Jalil": "জলিল", "Rasheed": "রশিদ", "Laila": "লায়লা", "Tariq": "তারিক", "Farsi": "ফারসি", "namaz": "নামাজ" } (NOTE: Farsi MUST be ফারসি, NEVER ফরাসি)"""
+                """e.g. { "Mariam": "মরিয়ম", "Jalil": "জলিল", "Rasheed": "রশিদ", "Laila": "লায়লা", "Tariq": "তারিক", "Fariba": "ফারিবা", "Farsi": "ফারসি", "namaz": "নামাজ", "pomegranate tree": "ডালিম গাছ" } (NOTE: Rasheed=রশিদ NEVER রাশেদ; Tariq=তারিক NEVER তারেক/তরিক; Farsi=ফারসি NEVER ফরাসি; pomegranate tree=ডালিম গাছ NEVER গ্রেনেড গাছ)"""
             } else {
                 """Map every major character name, place name, and cultural term to ONE single canonical spelling in $glossaryLangLabel"""
             }
@@ -944,6 +1023,8 @@ class FullBookSummaryEngine(
                 Author: "$author"
                 Total Pages: $totalPages
                 STRICT Section Span Rule: Every section MUST span $minSpan–$maxSpan pages (around $suggestedChunkSize pages), aligned with natural chapter/scene shifts, covering Page 1 through Page $totalPages with ZERO gaps, ZERO overlaps, and the final section MUST end at Page $totalPages including the book's true climax and ending/epilogue!
+                STRICT Page-Scoped Beats Rule: Every item in a section's "mustKeepMoments" MUST occur strictly inside that section's startPage..endPage and MUST include its exact [Page X] citation (NEVER place later chapters' twists, climaxes, or endings inside an earlier section!).
+                EXCLUDE BACK-MATTER & ACKNOWLEDGMENTS: Skip publisher acknowledgments, copyright/ISBN pages, reading-group guides, or author afterwords from story chapters unless explicitly part of the final narrative epilogue.
                 Hint Detected Source Language: $detectedSourceLang
                 Target Glossary Language: $glossaryLangLabel
 
@@ -973,7 +1054,7 @@ class FullBookSummaryEngine(
                       "endPage": $suggestedChunkSize,
                       "importanceWeight": 4,
                       "tone": "atmospheric and tender",
-                      "mustKeepMoments": ["list 4 to 8 specific pivotal moments spanning the BEGINNING, MIDDLE, AND END of this page range: major deaths, betrayals, twists, romantic/intimate/wedding-night scenes, emotional turns, key dialogues, and ending resolutions"]
+                      "mustKeepMoments": ["list 4 to 8 specific pivotal moments WITH exact [Page X] citations occurring STRICTLY inside startPage..endPage (spanning BEGINNING, MIDDLE, AND END of this slice only): major deaths, betrayals, twists, romantic/intimate/wedding-night scenes, emotional turns, key dialogues, and resolutions"]
                     }
                   ]
                 }
@@ -1001,28 +1082,46 @@ class FullBookSummaryEngine(
             } else {
                 "Strictly honor the requested WORD count budget."
             }
+            val banglaPrecisionGuards = if (LanguageRegistry.canonicalize(targetLanguage) == "bn") {
+                """
+                - BENGALI GLOSSARY & PURE-LANGUAGE GUARD: Strictly obey the locked glossary across every paragraph—never let character names drift (e.g., রশিদ NEVER becomes রাশেদ; তারিক NEVER becomes তারেক or তরিক) and NEVER swap or confuse characters' identities or family roles (e.g., verify who is speaking or acting from the source text—Laila's mother ফারিবা/মাম্মী must NEVER be mislabeled as মরিয়ম).
+                - ZERO STRAY ENGLISH / LITERAL MISTRANSLATIONS: Strictly forbid stray untranslated English/Latin words (e.g. NEVER leave "arbab", "akhund", "incorruptible" untranslated in Bengali prose) and forbid literal false-friend mistranslations (e.g., pomegranate tree = ডালিম গাছ, NEVER গ্রেনেড গাছ; Farsi = ফারসি, NEVER ফরাসি).
+                """.trimIndent()
+            } else {
+                """
+                - GLOSSARY & CHARACTER ACCURACY GUARD: Strictly obey the locked glossary across every paragraph—never let character names drift and NEVER swap or confuse characters' identities or family relations.
+                - ZERO STRAY UNTRANSLATED WORDS OR LITERAL MISTRANSLATIONS: Translate or naturally adapt every word and idiom accurately into pure literary $langLabel (avoid literal mistranslations or stray untranslated foreign words).
+                """.trimIndent()
+            }
             return """
                 You are BoiPoka Studio's master literary storyteller writing an unforgettable, full-coverage abridged edition in $langLabel.
                 ${genreStyleDirective(genre)}
+
+                STRICT PAGE BOUNDARY & ZERO TIMELINE REPETITION (HARD RULE):
+                - Write ONLY events that actually occur inside the provided source text for the assigned [Page startPage] through [Page endPage].
+                - NEVER jump ahead to future plot points, climaxes, murders, executions, letters, or endings from later chapters or outside knowledge of the book.
+                - If an event has not happened yet in this slice, DO NOT mention, hint at, or foreshadow it.
+                - EXCLUDE BACK-MATTER / ACKNOWLEDGMENTS: Skip publisher acknowledgments, copyright notices, ISBN/printing credits, or non-story author afterwords unless explicitly part of the final narrative epilogue.
 
                 NATIVE LITERARY TRANSCREATION & PURE TARGET-LANGUAGE PROSE:
                 $culturalRule
                 - Use ONLY the locked canonical glossary spellings provided in the prompt for every character, place, and cultural term (ZERO spelling drift or variants).
                 - Write 100% pure, natural literary $langLabel prose with ZERO stray untranslated English words or phrases (unless $langLabel is English).
+                $banglaPrecisionGuards
 
                 EQUAL END-TO-END PAGE COVERAGE RULE (CRITICAL — NEVER DROP SECOND HALVES):
                 - You MUST read and cover 100% of [Page startPage] through [Page endPage] from first page to last page.
                 - Allocate roughly 1/3 of <story> to the beginning pages, 1/3 to the middle pages, and 1/3 to the final pages of the assigned page range so the second half and ending of EVERY section are NEVER skipped, rushed, or dropped.
-                - EVERY SINGLE item listed in MUST-KEEP MOMENTS MUST appear vividly inside <story> before closing </story>.
+                - EVERY SINGLE item listed in MUST-KEEP MOMENTS (scoped to this page range) MUST appear vividly inside <story> before closing </story>.
 
-                FAITHFUL ROMANCE, INTIMACY & EMOTIONAL DEPTH RULE (NO RUSHING OR SANITIZING):
-                - NEVER flatten, rush, or sanitize romantic, emotional, or intimate scenes into vague one-line summaries (e.g. never compress a pivotal intimate or wedding-night scene into a single dry phrase like "রাতে মিলনের পর...").
-                - When the source pages contain romance, longing, first kisses, physical intimacy, or painful/dramatic marital & wedding-night scenes, render them with faithful literary realism—vividly, sensitively, and emotionally in rich literary prose matching the original author's emotional truth (capturing atmosphere, sensory details, trembling/fear, tenderness, vulnerability, inner conflict, and dramatic choices without dry summarization, preachy censorship, or gratuitous non-literary phrasing).
+                FAITHFUL ROMANCE, INTIMACY & EMOTIONAL DEPTH RULE (NO 2-SENTENCE RUSHING):
+                - Whenever the provided slice contains a major romantic, intimate, or wedding-night scene, dedicate **at least 1–2 full, immersive literary paragraphs** to it—capturing the physical atmosphere, sensory details, trembling, fear, tenderness, vulnerability, inner conflict, and emotional weight faithfully to the original text.
+                - NEVER summarize or rush such a pivotal romantic, intimate, or wedding-night scene in 2–3 brief sentences (e.g., never compress a wedding night or intimate afternoon into a dry phrase like "রাতে মিলনের পর...").
                 - Preserve sharp emotional contrast: funny/light moments stay genuinely warm and funny, heartbreak feels heavy, and betrayals hit hard.
 
                 ZOOM-IN / ZOOM-OUT RULE:
                 - ZOOM OUT: Condense repetitive daily routines or filler exposition smoothly.
-                - ZOOM IN: Slow down and render vividly every single must-keep moment—love, intimacy, humor, betrayal, tragedy, deaths, iconic dialogues, and pivotal twists. NEVER flatten fiction into dry textbook bullet points.
+                - ZOOM IN: Slow down and render vividly every single must-keep moment—love, intimacy, wedding nights, humor, betrayal, tragedy, deaths, iconic dialogues, and pivotal twists occurring in THIS slice. NEVER flatten fiction into dry textbook bullet points.
 
                 STRICT ANTI-SPOILER GUARD:
                 - NEVER hint at, foreshadow overtly, explain, or spoil any future plot twists or outcomes from later pages.
@@ -1034,7 +1133,7 @@ class FullBookSummaryEngine(
                 OUTPUT FORMAT (STRICT XML — NO EXTRA TEXT OUTSIDE THESE 3 TAGS):
                 <title>Evocative chapter/section title in $langLabel</title>
                 <story>Rich, immersive narrative prose in $langLabel with clear paragraph breaks (no markdown asterisks or hashes)</story>
-                <memory>Concise 120-word internal continuity tracker IN ENGLISH recording active characters, emotional/relationship shifts, unresolved threads, and the exact scene moment at [Page endPage] where this section ends</memory>
+                <memory>Strictly 1–2 concise factual sentences IN ENGLISH describing ONLY the exact closing scene at [Page endPage] where this section ends (no earlier backstory recap, no future events)</memory>
             """.trimIndent()
         }
 
@@ -1055,20 +1154,31 @@ class FullBookSummaryEngine(
         ): String {
             val langLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
             val unitLabel = if (profile.unitType == SummaryUnitType.CHARACTERS) "characters" else "words"
-            val memoryBlock = if (rollingMemory.isBlank()) {
-                "This is the OPENING section of the book. Establish setting, voice, and characters organically."
+            val briefEnding = trimToBriefPreviousEnding(rollingMemory)
+            val memoryBlock = if (briefEnding.isBlank()) {
+                "This is the OPENING section of the book. Establish setting, voice, and characters organically from [Page ${section.startPage}]."
             } else {
-                "CONTINUITY MEMORY FROM PREVIOUS SECTION (continue seamlessly without re-introducing already-known backstory):\n$rollingMemory"
+                "PREVIOUS SECTION ENDING (1–2 sentences for continuity only — do NOT repeat previous events, continue directly from [Page ${section.startPage}]):\n$briefEnding"
             }
-            val mustKeepBlock = if (section.mustKeepMoments.isEmpty()) {
-                "- Capture ALL major events, emotional turns, romantic/intimate beats, dialogues, and plot developments from [Page ${section.startPage}] all the way to [Page ${section.endPage}]."
+            val scopedMoments = filterMomentsForPageRange(
+                moments = section.mustKeepMoments,
+                startPage = section.startPage,
+                endPage = section.endPage
+            )
+            val mustKeepBlock = if (scopedMoments.isEmpty()) {
+                "- Capture ALL major events, emotional turns, romantic/intimate/wedding-night beats, dialogues, and plot developments occurring strictly inside [Page ${section.startPage}] through [Page ${section.endPage}]."
             } else {
-                section.mustKeepMoments.joinToString("\n") { "- $it" }
+                scopedMoments.joinToString("\n") { "- $it" }
             }
-            val clueBlock = if (activeClues.isEmpty()) {
-                "None for this section. Do NOT spoil any future events."
+            val scopedClues = findAntiSpoilerCluesForSection(
+                twists = activeClues,
+                startPage = section.startPage,
+                endPage = section.endPage
+            )
+            val clueBlock = if (scopedClues.isEmpty()) {
+                "None for this section. Do NOT spoil or jump ahead to any future events."
             } else {
-                activeClues.joinToString("\n") { clue ->
+                scopedClues.joinToString("\n") { clue ->
                     "- Plant this detail naturally WITHOUT explaining or hinting at its future reveal: ${clue.clueToPreserve}"
                 }
             }
@@ -1078,7 +1188,7 @@ class FullBookSummaryEngine(
                 lockedGlossary.entries.joinToString("\n") { (src, dst) -> "- $src -> $dst" }
             }
             val finalSectionDirective = if (sectionNumber >= totalSections) {
-                "\nFINAL CHAPTER MANDATE: This is the FINAL section through [Page ${blueprint.totalPages}]. Deliver the full climax, resolution, and true ending/epilogue of the book with complete emotional resonance."
+                "\nFINAL CHAPTER MANDATE: This is the FINAL section through [Page ${blueprint.totalPages}]. Deliver the full climax, resolution, and true narrative ending/epilogue from these pages with complete emotional resonance (skip publisher acknowledgments, copyright notes, or non-story afterwords)."
             } else {
                 ""
             }
@@ -1092,15 +1202,20 @@ class FullBookSummaryEngine(
                 Section Tone: ${section.tone}
                 Narrative Voice: ${blueprint.bookDna.narrativeVoice.ifBlank { "engaging third-person literary" }}
 
-                EQUAL PAGE COVERAGE REQUIREMENT:
-                Cover 100% of [Page ${section.startPage}] through [Page ${section.endPage}] (~1/3 early pages, ~1/3 middle pages, ~1/3 final pages through [Page ${section.endPage}]). Do NOT drop or rush the second half!
+                STRICT PAGE BOUNDARY (MANDATORY):
+                Write ONLY events that actually occur inside the provided source text for Page ${section.startPage} through Page ${section.endPage}. NEVER jump ahead to future plot points, climaxes, or endings from later chapters or outside knowledge. If an event has not happened yet in this slice, DO NOT mention it.
+                Ignore publisher acknowledgments, copyright notices, or non-story author afterwords unless part of the final narrative epilogue.
 
-                LOCKED CHARACTER, PLACE & TERM GLOSSARY (USE ONLY THESE EXACT SPELLINGS — ZERO DRIFT):
+                EQUAL PAGE COVERAGE & SCENE DEPTH REQUIREMENT:
+                - Cover 100% of [Page ${section.startPage}] through [Page ${section.endPage}] (~1/3 early pages, ~1/3 middle pages, ~1/3 final pages through [Page ${section.endPage}]). Do NOT drop or rush the second half!
+                - Whenever this slice contains a major romantic, intimate, or wedding-night scene, dedicate AT LEAST 1–2 full, immersive literary paragraphs to it (atmosphere, sensory details, trembling, fear, tenderness, vulnerability, emotional weight). Never rush it in 2–3 brief sentences.
+
+                LOCKED CHARACTER, PLACE & TERM GLOSSARY (USE ONLY THESE EXACT SPELLINGS — ZERO DRIFT, ZERO CHARACTER SWAPS, ZERO STRAY ENGLISH):
                 $glossaryBlock
 
                 $memoryBlock
 
-                MUST-KEEP MOMENTS (EVERY SINGLE ITEM MUST APPEAR IN <story>):
+                MUST-KEEP MOMENTS IN [Page ${section.startPage}]–[Page ${section.endPage}] ONLY (EVERY SINGLE ITEM MUST APPEAR IN <story>):
                 $mustKeepBlock
 
                 ANTI-SPOILER CLUES TO PRESERVE NATURALLY (DO NOT EXPLAIN OR SPOIL):
@@ -1331,23 +1446,40 @@ class FullBookSummaryEngine(
                         sec.copy(
                             sectionId = result.size + 1,
                             startPage = effectiveStart,
-                            endPage = effectiveEnd
+                            endPage = effectiveEnd,
+                            mustKeepMoments = filterMomentsForPageRange(
+                                moments = sec.mustKeepMoments,
+                                startPage = effectiveStart,
+                                endPage = effectiveEnd
+                            )
                         )
                     )
                 } else {
                     // Automatically subdivide oversized sections so every Pass 2 section stays <= 14p (or 16p)
+                    // WITHOUT leaking later pages' mustKeepMoments into earlier subdivided sections!
                     val parts = ((span + maxAllowedSpan - 1) / maxAllowedSpan).coerceAtLeast(2)
+                    val (pagedMoments, unpagedMoments) = sec.mustKeepMoments.partition {
+                        extractReferencedPageRanges(it).isNotEmpty()
+                    }
                     var subStart = effectiveStart
                     for (p in 0 until parts) {
                         val remainingPages = effectiveEnd - subStart + 1
                         val remainingParts = parts - p
                         val partLen = ((remainingPages + remainingParts - 1) / remainingParts).coerceAtLeast(1)
                         val subEnd = minOf(effectiveEnd, subStart + partLen - 1)
+
+                        val subPaged = filterMomentsForPageRange(pagedMoments, subStart, subEnd)
+                        val subUnpaged = unpagedMoments.filterIndexed { idx, _ ->
+                            val assignedPart = ((idx * parts) / unpagedMoments.size.coerceAtLeast(1))
+                                .coerceIn(0, parts - 1)
+                            assignedPart == p
+                        }
                         result.add(
                             sec.copy(
                                 sectionId = result.size + 1,
                                 startPage = subStart,
-                                endPage = subEnd
+                                endPage = subEnd,
+                                mustKeepMoments = subPaged + subUnpaged
                             )
                         )
                         subStart = subEnd + 1

@@ -1420,7 +1420,7 @@ class BoiPokaAiRepository(
         val cfg = byokStore?.currentConfig()
         return when {
             cfg == null || !cfg.isCustomProviderActive -> 55_000
-            cfg.mode == AiProviderMode.GOOGLE_GEMINI -> 180_000
+            cfg.mode == AiProviderMode.GOOGLE_GEMINI -> 450_000
             cfg.mode == AiProviderMode.OPENROUTER -> if (cfg.openRouterModelId.contains("gemini", ignoreCase = true)) 120_000 else 36_000
             else -> 55_000
         }
@@ -1462,7 +1462,8 @@ class BoiPokaAiRepository(
                             systemInstruction = systemInstruction,
                             prompt = prompt,
                             temperature = temperature,
-                            maxOutputTokens = maxOutputTokens
+                            maxOutputTokens = maxOutputTokens,
+                            disableThinking = !preferDeepStandardModel
                         )
                     }
                     AiProviderMode.OPENROUTER -> {

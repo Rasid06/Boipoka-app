@@ -2129,35 +2129,38 @@ class BoiPokaV13RegressionTest {
         assertEquals("অধ্যায় 3 (চলমান)", com.example.data.pdf.BanglaPdfGenerator.formatSummaryPageMarker(3, isContinuation = true, isBanglaTarget = true))
         assertEquals("অধ্যায় 3  •  পাতা 7", com.example.data.pdf.BanglaPdfGenerator.formatSummaryPageFooter(3, 7, isBanglaTarget = true))
 
-        // 5. v2 Cache Versioning invalidates legacy v1 cached blueprints & summaries automatically
+        // 5. v3 Cache Versioning invalidates legacy v1 & v2 cached blueprints & summaries automatically
         val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
         val storage = com.example.data.summary.SummaryStorage(ctx)
-        assertEquals(2, com.example.data.summary.SummaryStorage.CURRENT_SCHEMA_VERSION)
-        assertTrue(com.example.data.summary.SummaryStorage.buildSummaryKey("bk_atss_253", "bn", com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION).endsWith("::v2"))
+        assertEquals(3, com.example.data.summary.SummaryStorage.CURRENT_SCHEMA_VERSION)
+        assertTrue(com.example.data.summary.SummaryStorage.buildSummaryKey("bk_atss_253", "bn", com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION).endsWith("::v3"))
 
-        // Plant a legacy v1 blueprint file directly on disk and confirm loadBlueprint / hasBlueprint reject & clean it
+        // Plant legacy v1 & v2 blueprint files directly on disk and confirm loadBlueprint / hasBlueprint reject & clean them
         val legacyDir = java.io.File(ctx.filesDir, "full_book_summary_store/fullBookBlueprints").apply { mkdirs() }
         val v1KeyHash = java.security.MessageDigest.getInstance("SHA-256")
             .digest("bk_legacy_v1".toByteArray(Charsets.UTF_8))
             .take(16).joinToString("") { "%02x".format(it) }
         val legacyBpFile = java.io.File(legacyDir, "bp_$v1KeyHash.json")
+        val legacyV2BpFile = java.io.File(legacyDir, "bp_v2_$v1KeyHash.json")
         legacyBpFile.writeText("""{"bookId":"bk_legacy_v1","totalPages":253,"sections":[]}""", Charsets.UTF_8)
+        legacyV2BpFile.writeText("""{"schemaVersion":2,"bookId":"bk_legacy_v1","totalPages":253,"sections":[]}""", Charsets.UTF_8)
         assertFalse(storage.hasBlueprint("bk_legacy_v1"))
         assertNull(storage.loadBlueprint("bk_legacy_v1"))
         assertFalse(legacyBpFile.exists())
+        assertFalse(legacyV2BpFile.exists())
 
-        // Plant a legacy v1 summary JSON inside fullBookSummaries and confirm listAllSummaries ignores & deletes it
+        // Plant a legacy v2 summary JSON inside fullBookSummaries and confirm listAllSummaries ignores & deletes it
         val sumDir = java.io.File(ctx.filesDir, "full_book_summary_store/fullBookSummaries").apply { mkdirs() }
-        val legacySumFile = java.io.File(sumDir, "sum_legacy_v1_test.json")
-        legacySumFile.writeText("""{"schemaVersion":1,"summaryKey":"bk_legacy_v1::bn::novel","bookId":"bk_legacy_v1","bookTitle":"Old Truncated","totalPages":253,"sections":[]}""", Charsets.UTF_8)
+        val legacySumFile = java.io.File(sumDir, "sum_legacy_v2_test.json")
+        legacySumFile.writeText("""{"schemaVersion":2,"summaryKey":"bk_legacy_v1::bn::novel::v2","bookId":"bk_legacy_v1","bookTitle":"Old V2","totalPages":253,"sections":[]}""", Charsets.UTF_8)
         assertTrue(storage.listAllSummaries().none { it.bookId == "bk_legacy_v1" })
         assertFalse(legacySumFile.exists())
 
-        // Verify v2 blueprint with locked glossary round-trips cleanly
+        // Verify v3 blueprint with locked glossary round-trips cleanly
         storage.saveBlueprint(bp)
         val reloaded = storage.loadBlueprint("bk_atss_253")
         assertNotNull(reloaded)
-        assertEquals(2, reloaded!!.schemaVersion)
+        assertEquals(3, reloaded!!.schemaVersion)
         assertEquals("মরিয়ম", reloaded.glossaryFor("bn")["Mariam"])
         assertEquals("ফারসি", reloaded.glossaryFor("bn")["Farsi"])
     }
@@ -2165,6 +2168,7 @@ class BoiPokaV13RegressionTest {
     @Test
     fun v14_1_fullBookSummaryEngine_pass1TenPageBatchesAndMaxTokensDetection() {
         assertEquals(10, com.example.data.summary.FullBookSummaryEngine.PASS1_BEAT_BATCH_PAGES)
+        assertEquals(3, com.example.data.summary.FullBookSummaryEngine.PASS1_PARALLEL_CONCURRENCY)
         assertTrue(com.example.data.summary.FullBookSummaryEngine.PASS1_BEAT_MAX_OUTPUT_TOKENS >= 4096)
 
         val repo = BoiPokaAiRepository()
@@ -2172,6 +2176,126 @@ class BoiPokaV13RegressionTest {
         assertTrue(repo.isMaxTokensError(RuntimeException("Finish reason: max_tokens")))
         assertFalse(repo.isMaxTokensError(IllegalStateException("HTTP 429 Too Many Requests")))
         assertFalse(repo.isMaxTokensError(IllegalStateException("Connection timed out")))
+    }
+
+    @Test
+    fun v14_1_1_strictPageBoundaryIsolation_intimacyAndGlossaryRules_andSubdivisionSafety() {
+        // 1. Subdividing an oversized late-book block (Pages 165..253) must NEVER leak pages 217..253 climaxes into earlier sections!
+        val rawOversized = listOf(
+            com.example.data.summary.BlueprintSection(
+                sectionId = 1,
+                startPage = 1,
+                endPage = 164,
+                importanceWeight = 4,
+                tone = "dramatic",
+                mustKeepMoments = listOf("[Page 38] Mariam's wedding night", "[Page 124] Laila & Tariq afternoon")
+            ),
+            com.example.data.summary.BlueprintSection(
+                sectionId = 2,
+                startPage = 165,
+                endPage = 253,
+                importanceWeight = 5,
+                tone = "climactic",
+                mustKeepMoments = listOf(
+                    "[Page 170] Taliban decree closes women's hospital",
+                    "[Page 192] Zalmai is born in harsh conditions",
+                    "[Page 225] Rasheed's murder in the courtyard",
+                    "[Page 241] Mariam's execution in Ghazi Stadium",
+                    "[Page 250] Jalil's letter and Laila's return to Kabul"
+                )
+            )
+        )
+        val normalized = com.example.data.summary.FullBookSummaryEngine.normalizeContiguousSections(
+            rawSections = rawOversized,
+            totalPages = 253,
+            fallbackChunkSize = 12
+        )
+        val earlyLateSection = normalized.first { it.startPage >= 165 && it.endPage <= 185 }
+        assertTrue(earlyLateSection.mustKeepMoments.any { it.contains("Taliban decree") })
+        assertFalse(earlyLateSection.mustKeepMoments.any { it.contains("Rasheed's murder") })
+        assertFalse(earlyLateSection.mustKeepMoments.any { it.contains("Mariam's execution") })
+        assertFalse(earlyLateSection.mustKeepMoments.any { it.contains("Jalil's letter") })
+
+        val finalSection = normalized.last()
+        assertEquals(253, finalSection.endPage)
+        assertTrue(finalSection.mustKeepMoments.any { it.contains("Jalil's letter") })
+
+        // 2. Pass 2 prompt strictly isolates section-scoped beats & excludes future twists + trims previous ending to 1-2 sentences
+        val futureTwists = listOf(
+            com.example.data.summary.MajorTwistClue(
+                revealPage = 241,
+                cluePages = listOf(225),
+                clueToPreserve = "FUTURE_CLUE_SHOVEL_IN_SHED"
+            ),
+            com.example.data.summary.MajorTwistClue(
+                revealPage = 250,
+                cluePages = listOf(170),
+                clueToPreserve = "IN_RANGE_CLUE_JALIL_VISIT"
+            ),
+            com.example.data.summary.MajorTwistClue(
+                revealPage = 175,
+                cluePages = listOf(170),
+                clueToPreserve = "ALREADY_REVEALED_CLUE_SHOULD_NOT_SHOW"
+            )
+        )
+        val bp = com.example.data.summary.BookBlueprint(
+            bookId = "bk_atss_v3",
+            bookTitle = "A Thousand Splendid Suns",
+            totalPages = 253,
+            sourceLanguage = "en",
+            bookDna = com.example.data.summary.BookDna(
+                primaryGenre = com.example.data.summary.BookPrimaryGenre.LITERARY_DRAMA,
+                emotionalPalette = listOf("endurance", "heartbreak"),
+                narrativeVoice = "third-person",
+                pacingStyle = "measured"
+            ),
+            majorTwists = futureTwists,
+            sections = normalized
+        )
+        // Intentionally mix a future-page moment into the section to verify Pass 2 double-filters it out
+        val contaminatedSection = earlyLateSection.copy(
+            mustKeepMoments = earlyLateSection.mustKeepMoments + "[Page 241] FUTURE_SPOILER_MARIAM_EXECUTION"
+        )
+        val bnProfile = com.example.data.summary.SummaryLanguageConfig.scriptProfileFor("bn")
+        val prompt = com.example.data.summary.FullBookSummaryEngine.buildPass2SectionPrompt(
+            bookTitle = bp.bookTitle,
+            author = "Khaled Hosseini",
+            blueprint = bp,
+            section = contaminatedSection,
+            sectionNumber = 15,
+            totalSections = normalized.size,
+            targetUnits = 450,
+            profile = bnProfile,
+            targetLanguage = "bn",
+            rollingMemory = "Old sentence one. Old sentence two. Laila puts Aziza to sleep. Mariam watches the snow fall outside the window.",
+            activeClues = futureTwists,
+            lockedGlossary = mapOf("Rasheed" to "রশিদ", "Tariq" to "তারিক", "Fariba" to "ফারিবা"),
+            sectionRawText = "[Page ${earlyLateSection.startPage}]\nStory slice text."
+        )
+        assertTrue(prompt.contains("Taliban decree"))
+        assertFalse(prompt.contains("FUTURE_SPOILER_MARIAM_EXECUTION"))
+        assertFalse(prompt.contains("FUTURE_CLUE_SHOVEL_IN_SHED"))
+        assertFalse(prompt.contains("ALREADY_REVEALED_CLUE_SHOULD_NOT_SHOW"))
+        assertTrue(prompt.contains("IN_RANGE_CLUE_JALIL_VISIT"))
+        assertTrue(prompt.contains("STRICT PAGE BOUNDARY"))
+        assertTrue(prompt.contains("AT LEAST 1–2 full, immersive literary paragraphs"))
+        assertTrue(prompt.contains("PREVIOUS SECTION ENDING"))
+        assertFalse(prompt.contains("Old sentence one."))
+        assertTrue(prompt.contains("Mariam watches the snow fall outside the window."))
+
+        // 3. System prompt enforces strict page boundary, intimacy depth, back-matter exclusion & Bengali glossary/pure-language rules
+        val sysPrompt = com.example.data.summary.FullBookSummaryEngine.buildPass2SystemPrompt(
+            genre = com.example.data.summary.BookPrimaryGenre.LITERARY_DRAMA,
+            targetLanguage = "bn",
+            profile = bnProfile
+        )
+        assertTrue(sysPrompt.contains("STRICT PAGE BOUNDARY"))
+        assertTrue(sysPrompt.contains("EXCLUDE BACK-MATTER / ACKNOWLEDGMENTS"))
+        assertTrue(sysPrompt.contains("at least 1–2 full, immersive literary paragraphs"))
+        assertTrue(sysPrompt.contains("রশিদ"))
+        assertTrue(sysPrompt.contains("তারিক"))
+        assertTrue(sysPrompt.contains("ডালিম গাছ"))
+        assertTrue(sysPrompt.contains("ফারিবা"))
     }
 
     @Test

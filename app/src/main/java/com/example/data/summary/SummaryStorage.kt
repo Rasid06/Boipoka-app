@@ -133,11 +133,12 @@ class SummaryStorage(context: Context) {
     companion object {
         /**
          * Schema version for Full Book Summary Blueprint & Summary cache files.
-         * v2 introduces zero-truncation full-page coverage, compact 12-16p sections,
-         * locked target-language glossaries, and faithful emotional/intimate prose —
-         * automatically invalidating legacy v1 truncated cache entries.
+         * v3 introduces strict Pass 2 page-range isolation (eliminating premature spoilers and
+         * timeline repetition), 1–2 paragraph romantic/intimate scene depth, back-matter exclusion,
+         * and strict locked-glossary pure-language enforcement — automatically invalidating
+         * legacy v1/v2 cache entries.
          */
-        const val CURRENT_SCHEMA_VERSION = 2
+        const val CURRENT_SCHEMA_VERSION = 3
 
         fun buildSummaryKey(bookId: String, targetLangCode: String, depth: SummaryDepthPreset): String {
             return "${bookId.trim()}::${targetLangCode.trim().lowercase()}::${depth.id}::v$CURRENT_SCHEMA_VERSION"
@@ -151,7 +152,13 @@ class SummaryStorage(context: Context) {
 
     private fun blueprintFile(bookId: String): File = File(blueprintsDir, "bp_v${CURRENT_SCHEMA_VERSION}_${hashKey(bookId.trim())}.json")
 
-    private fun legacyBlueprintFile(bookId: String): File = File(blueprintsDir, "bp_${hashKey(bookId.trim())}.json")
+    private fun legacyBlueprintFiles(bookId: String): List<File> {
+        val h = hashKey(bookId.trim())
+        return listOf(
+            File(blueprintsDir, "bp_$h.json"),
+            File(blueprintsDir, "bp_v2_$h.json")
+        )
+    }
 
     private fun summaryFile(summaryKey: String): File = File(summariesDir, "sum_${hashKey(summaryKey)}.json")
 
@@ -159,13 +166,17 @@ class SummaryStorage(context: Context) {
         val versioned = blueprint.copy(schemaVersion = CURRENT_SCHEMA_VERSION)
         val json = serializeBlueprint(versioned)
         writeAtomic(blueprintFile(versioned.bookId), json)
-        // Clean up any legacy v1 blueprint file for this book
-        runCatching { legacyBlueprintFile(versioned.bookId).takeIf { it.exists() }?.delete() }
+        // Clean up any legacy v1/v2 blueprint files for this book
+        legacyBlueprintFiles(versioned.bookId).forEach { legacy ->
+            runCatching { legacy.takeIf { it.exists() }?.delete() }
+        }
     }
 
     suspend fun loadBlueprint(bookId: String): BookBlueprint? = withContext(Dispatchers.IO) {
-        // Automatically invalidate any legacy v1 blueprint file
-        runCatching { legacyBlueprintFile(bookId).takeIf { it.exists() }?.delete() }
+        // Automatically invalidate any legacy v1/v2 blueprint files
+        legacyBlueprintFiles(bookId).forEach { legacy ->
+            runCatching { legacy.takeIf { it.exists() }?.delete() }
+        }
         val file = blueprintFile(bookId)
         if (!file.exists()) return@withContext null
         runCatching {
@@ -185,7 +196,9 @@ class SummaryStorage(context: Context) {
 
     suspend fun deleteBlueprint(bookId: String) = withContext(Dispatchers.IO) {
         runCatching { blueprintFile(bookId).delete() }
-        runCatching { legacyBlueprintFile(bookId).delete() }
+        legacyBlueprintFiles(bookId).forEach { legacy ->
+            runCatching { legacy.delete() }
+        }
     }
 
     suspend fun saveSummary(summary: SavedFullBookSummary) = withContext(Dispatchers.IO) {
