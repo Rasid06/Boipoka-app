@@ -1,6 +1,7 @@
 package com.example.data.ai
 
 import android.graphics.Bitmap
+import android.util.Base64
 import android.util.Log
 import com.example.data.language.LanguageRegistry
 import com.example.data.local.GlossaryEntity
@@ -48,6 +49,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -776,6 +778,9 @@ class BoiPokaAiRepository(
                 "Gemini Free Tier daily quota reached. Please try again later, or tap \"Switch to Instant\" for instant translation."
             )
         }
+        if (isFirebaseAppCheckOrInitError(e)) {
+            return Exception(unconfiguredFirebaseAiMessage())
+        }
         val raw = e.localizedMessage?.trim().orEmpty()
         return Exception(if (raw.isNotBlank() && raw.length <= 220) raw else defaultMsg)
     }
@@ -821,42 +826,217 @@ class BoiPokaAiRepository(
         false
     }
 
+    private fun isFirebaseAppCheckOrInitError(e: Throwable): Boolean {
+        val msg = generateSequence(e) { it.cause }
+            .mapNotNull { it.message }
+            .joinToString(" ")
+            .lowercase()
+        return msg.contains("app check") ||
+            msg.contains("appcheck") ||
+            msg.contains("firebaseapp is not initialized") ||
+            msg.contains("recaptcha") ||
+            msg.contains("attestation")
+    }
+
     private fun unconfiguredFirebaseAiMessage(): String =
-        "এই APK বিল্ডে Built-in Firebase AI কনফিগার করা নেই। এখনই চালাতে Settings → AI থেকে ফ্রি Gemini বা OpenRouter API Key (BYOK) যোগ করুন, অথবা GitHub Secrets-এ GOOGLE_SERVICES_JSON_BASE64 দিয়ে রিবিল্ড করুন।"
+        "এই Release APK-তে Built-in Firebase App Check অনুমোদিত নয়। Settings → AI থেকে আপনার ফ্রি Google Gemini বা OpenRouter API Key (BYOK) সেভ ও সিলেক্ট করুন—সব AI ফিচার সাথে সাথেই কাজ করবে।"
+
+    private fun encodeBitmapToJpegBase64(bitmap: Bitmap, quality: Int = 82): String {
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+
+    internal fun extractCleanJsonObject(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) return trimmed
+        val fenceStripped = trimmed
+            .replace(Regex("^```(?:json|JSON)?\\s*"), "")
+            .replace(Regex("\\s*```$"), "")
+            .trim()
+        if (fenceStripped.startsWith("{") && fenceStripped.endsWith("}")) return fenceStripped
+        val start = fenceStripped.indexOf('{')
+        val end = fenceStripped.lastIndexOf('}')
+        return if (start >= 0 && end > start) {
+            fenceStripped.substring(start, end + 1)
+        } else {
+            fenceStripped
+        }
+    }
+
+    private suspend fun trySavedByokFallbackOrNull(
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float,
+        maxOutputTokens: Int,
+        expectJson: Boolean = false,
+        imageBitmap: Bitmap? = null,
+        disableThinking: Boolean = false
+    ): String? {
+        val store = byokStore ?: return null
+        val cfg = store.currentConfig()
+        val imageB64 = imageBitmap?.let { encodeBitmapToJpegBase64(it) }
+        val geminiKey = store.getDecryptedGeminiKey().trim()
+        if (geminiKey.isNotBlank()) {
+            return ByokRestClient.generateWithGoogleGemini(
+                apiKey = geminiKey,
+                modelId = cfg.geminiModelId,
+                systemInstruction = systemInstruction,
+                prompt = prompt,
+                temperature = temperature,
+                maxOutputTokens = maxOutputTokens,
+                disableThinking = disableThinking,
+                expectJson = expectJson,
+                imageJpegBase64 = imageB64
+            )
+        }
+        val openRouterKey = store.getDecryptedOpenRouterKey().trim()
+        if (openRouterKey.isNotBlank()) {
+            return ByokRestClient.generateWithOpenRouter(
+                apiKey = openRouterKey,
+                modelId = cfg.openRouterModelId,
+                systemInstruction = systemInstruction,
+                prompt = prompt,
+                temperature = temperature,
+                maxOutputTokens = maxOutputTokens.coerceAtMost(8192),
+                expectJson = expectJson,
+                imageJpegBase64 = imageB64
+            )
+        }
+        return null
+    }
 
     private suspend fun trySavedByokFallbackOrThrow(
         systemInstruction: String,
         prompt: String,
         temperature: Float,
-        maxOutputTokens: Int
+        maxOutputTokens: Int,
+        expectJson: Boolean = false,
+        imageBitmap: Bitmap? = null,
+        disableThinking: Boolean = false
+    ): String {
+        return trySavedByokFallbackOrNull(
+            systemInstruction = systemInstruction,
+            prompt = prompt,
+            temperature = temperature,
+            maxOutputTokens = maxOutputTokens,
+            expectJson = expectJson,
+            imageBitmap = imageBitmap,
+            disableThinking = disableThinking
+        ) ?: throw IllegalStateException(unconfiguredFirebaseAiMessage())
+    }
+
+    /**
+     * Universal AI provider router for all translation, lookup, summary, scanner, chat, recap, and quiz features.
+     * - When BYOK (Google Gemini or OpenRouter) is active, routes directly to BYOK without touching Firebase App Check.
+     * - When Built-in Firebase AI is active and hits uninitialized Firebase or invalid App Check on a sideloaded APK,
+     *   automatically fails over to any saved BYOK key if present.
+     */
+    private suspend fun runViaActiveProvider(
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float,
+        maxOutputTokens: Int,
+        expectJson: Boolean = false,
+        imageBitmap: Bitmap? = null,
+        disableThinking: Boolean = false,
+        builtInBlock: suspend () -> String
     ): String {
         val store = byokStore
         val cfg = store?.currentConfig()
-        if (store != null && cfg != null) {
-            val geminiKey = store.getDecryptedGeminiKey().trim()
-            if (geminiKey.isNotBlank()) {
-                return ByokRestClient.generateWithGoogleGemini(
-                    apiKey = geminiKey,
-                    modelId = cfg.geminiModelId,
-                    systemInstruction = systemInstruction,
-                    prompt = prompt,
-                    temperature = temperature,
-                    maxOutputTokens = maxOutputTokens
-                )
+        if (store != null && cfg != null && cfg.isCustomProviderActive) {
+            val imageB64 = imageBitmap?.let { encodeBitmapToJpegBase64(it) }
+            val byokError: Exception = try {
+                return when (cfg.mode) {
+                    AiProviderMode.GOOGLE_GEMINI -> {
+                        val key = store.getDecryptedGeminiKey().trim()
+                        if (key.isBlank()) throw IllegalStateException("Google Gemini BYOK key missing.")
+                        ByokRestClient.generateWithGoogleGemini(
+                            apiKey = key,
+                            modelId = cfg.geminiModelId,
+                            systemInstruction = systemInstruction,
+                            prompt = prompt,
+                            temperature = temperature,
+                            maxOutputTokens = maxOutputTokens,
+                            disableThinking = disableThinking,
+                            expectJson = expectJson,
+                            imageJpegBase64 = imageB64
+                        )
+                    }
+                    AiProviderMode.OPENROUTER -> {
+                        val key = store.getDecryptedOpenRouterKey().trim()
+                        if (key.isBlank()) throw IllegalStateException("OpenRouter BYOK key missing.")
+                        ByokRestClient.generateWithOpenRouter(
+                            apiKey = key,
+                            modelId = cfg.openRouterModelId,
+                            systemInstruction = systemInstruction,
+                            prompt = prompt,
+                            temperature = temperature,
+                            maxOutputTokens = maxOutputTokens.coerceAtMost(8192),
+                            expectJson = expectJson,
+                            imageJpegBase64 = imageB64
+                        )
+                    }
+                    AiProviderMode.BUILT_IN -> error("Unreachable")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e
             }
-            val openRouterKey = store.getDecryptedOpenRouterKey().trim()
-            if (openRouterKey.isNotBlank()) {
-                return ByokRestClient.generateWithOpenRouter(
-                    apiKey = openRouterKey,
-                    modelId = cfg.openRouterModelId,
-                    systemInstruction = systemInstruction,
-                    prompt = prompt,
-                    temperature = temperature,
-                    maxOutputTokens = maxOutputTokens.coerceAtMost(8192)
-                )
+
+            val isPermanentByokError = (byokError is ByokApiException && byokError.httpStatusCode in listOf(401, 402, 403, 404)) ||
+                !isRetryableRateLimitOrTransient(byokError)
+            if (isPermanentByokError && cfg.autoFallbackToBuiltIn && isFirebaseInitialized()) {
+                Log.w(TAG, "BYOK ${cfg.mode.id} failed; trying Built-in AI fallback", byokError)
+                return try {
+                    builtInBlock()
+                } catch (builtInErr: CancellationException) {
+                    throw builtInErr
+                } catch (builtInErr: Exception) {
+                    if (isFirebaseAppCheckOrInitError(builtInErr)) {
+                        throw byokError
+                    }
+                    throw builtInErr
+                }
             }
+            throw byokError
         }
-        throw IllegalStateException(unconfiguredFirebaseAiMessage())
+
+        if (!isFirebaseInitialized()) {
+            return trySavedByokFallbackOrThrow(
+                systemInstruction = systemInstruction,
+                prompt = prompt,
+                temperature = temperature,
+                maxOutputTokens = maxOutputTokens,
+                expectJson = expectJson,
+                imageBitmap = imageBitmap,
+                disableThinking = disableThinking
+            )
+        }
+
+        return try {
+            builtInBlock()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isFirebaseAppCheckOrInitError(e)) {
+                val savedFallback = trySavedByokFallbackOrNull(
+                    systemInstruction = systemInstruction,
+                    prompt = prompt,
+                    temperature = temperature,
+                    maxOutputTokens = maxOutputTokens,
+                    expectJson = expectJson,
+                    imageBitmap = imageBitmap,
+                    disableThinking = disableThinking
+                )
+                if (savedFallback != null) {
+                    Log.w(TAG, "Built-in Firebase App Check failed; seamlessly succeeded via saved BYOK key.")
+                    return savedFallback
+                }
+            }
+            throw e
+        }
     }
 
     private suspend fun <T> executeWithModelFallback(
@@ -1188,16 +1368,30 @@ class BoiPokaAiRepository(
             )
         }
 
-        return executeWithModelFallback(
-            preferLite = !preferDeepStandardModel,
-            standardModel = bookGradePdfModelStandard,
-            liteModel = bookGradePdfModelLite
-        ) { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                buffer.append(chunk.text.orEmpty())
+        return try {
+            executeWithModelFallback(
+                preferLite = !preferDeepStandardModel,
+                standardModel = bookGradePdfModelStandard,
+                liteModel = bookGradePdfModelLite
+            ) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString()
             }
-            buffer.toString()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isFirebaseAppCheckOrInitError(e)) {
+                trySavedByokFallbackOrNull(
+                    systemInstruction = systemInstructionOverride,
+                    prompt = prompt,
+                    temperature = 0.28f,
+                    maxOutputTokens = 8192
+                )?.let { return it }
+            }
+            throw e
         }
     }
 
@@ -1311,7 +1505,22 @@ class BoiPokaAiRepository(
                 maxOutputTokens = maxOutputTokens
             )
         } else {
-            runBuiltInSummaryModelCall(systemInstruction, prompt, preferDeepStandardModel, temperature, maxOutputTokens)
+            try {
+                runBuiltInSummaryModelCall(systemInstruction, prompt, preferDeepStandardModel, temperature, maxOutputTokens)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isFirebaseAppCheckOrInitError(e)) {
+                    trySavedByokFallbackOrNull(
+                        systemInstruction = systemInstruction,
+                        prompt = prompt,
+                        temperature = temperature,
+                        maxOutputTokens = maxOutputTokens
+                    ) ?: throw e
+                } else {
+                    throw e
+                }
+            }
         }
 
         val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
@@ -1596,25 +1805,37 @@ class BoiPokaAiRepository(
         val preferLite = aiSpeed == "fast"
 
         return try {
-            val rawJson = executeWithModelFallback(
-                preferLite = preferLite,
-                standardModel = translationModelStandard,
-                liteModel = translationModelLite
-            ) { model ->
-                val buffer = StringBuilder()
-                model.generateContentStream(
-                    content {
-                        image(scaledBitmap)
-                        text(prompt)
+            val byokSystem = buildLiterarySystemInstruction() +
+                "\nReturn ONLY valid JSON with keys: englishExcerpt (string), banglaTranslation (string), literaryNotes (string), keyVocabulary (array of {word, partOfSpeech, banglaMeaning, literaryNote, contextSentence, pronunciation})."
+            val rawJson = runViaActiveProvider(
+                systemInstruction = byokSystem,
+                prompt = prompt,
+                temperature = 0.25f,
+                maxOutputTokens = 8192,
+                expectJson = true,
+                imageBitmap = scaledBitmap,
+                disableThinking = preferLite
+            ) {
+                executeWithModelFallback(
+                    preferLite = preferLite,
+                    standardModel = translationModelStandard,
+                    liteModel = translationModelLite
+                ) { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(
+                        content {
+                            image(scaledBitmap)
+                            text(prompt)
+                        }
+                    ).collect { chunk ->
+                        buffer.append(chunk.text.orEmpty())
                     }
-                ).collect { chunk ->
-                    buffer.append(chunk.text.orEmpty())
+                    buffer.toString()
                 }
-                buffer.toString()
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             if (rawJson.isBlank()) throw IllegalStateException("Gemini returned an empty translation response.")
-            val json = JSONObject(rawJson)
+            val json = JSONObject(extractCleanJsonObject(rawJson))
             val vocabArray = json.optJSONArray("keyVocabulary") ?: JSONArray()
             val words = buildList {
                 for (i in 0 until vocabArray.length()) {
@@ -1701,21 +1922,33 @@ class BoiPokaAiRepository(
         val preferLite = aiSpeed == "fast"
 
         return try {
-            val response = executeWithModelFallback(
-                preferLite = preferLite,
-                standardModel = summaryModelStandard,
-                liteModel = summaryModelLite
-            ) { model ->
-                model.generateContent(
-                    content {
-                        image(scaledBitmap)
-                        text(prompt)
-                    }
-                )
+            val byokSystem = "You are BoiPoka Studio's literary reading companion. Return ONLY valid JSON with keys: headlineBangla (string), mood (string), summaryBangla (string), keyPointsBangla (array of strings), keyConcepts (array of strings), englishTakeaway (string)."
+            val rawJson = runViaActiveProvider(
+                systemInstruction = byokSystem,
+                prompt = prompt,
+                temperature = 0.3f,
+                maxOutputTokens = 4096,
+                expectJson = true,
+                imageBitmap = scaledBitmap,
+                disableThinking = preferLite
+            ) {
+                val response = executeWithModelFallback(
+                    preferLite = preferLite,
+                    standardModel = summaryModelStandard,
+                    liteModel = summaryModelLite
+                ) { model ->
+                    model.generateContent(
+                        content {
+                            image(scaledBitmap)
+                            text(prompt)
+                        }
+                    )
+                }
+                response.text.orEmpty()
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-            val rawJson = response.text ?: throw IllegalStateException("Gemini returned an empty summary response.")
-            val json = JSONObject(rawJson)
+            if (rawJson.isBlank()) throw IllegalStateException("Gemini returned an empty summary response.")
+            val json = JSONObject(extractCleanJsonObject(rawJson))
             val pointsArray = json.optJSONArray("keyPointsBangla") ?: JSONArray()
             val points = (0 until pointsArray.length())
                 .mapNotNull { pointsArray.optString(it).trim().takeIf(String::isNotBlank) }
@@ -1814,20 +2047,31 @@ class BoiPokaAiRepository(
         val preferLite = aiSpeed != "deep"
 
         return try {
-            val rawJson = executeWithModelFallback(
-                preferLite = preferLite,
-                standardModel = textTranslationModelStandard,
-                liteModel = textTranslationModelLite
-            ) { model ->
-                val buffer = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    buffer.append(chunk.text.orEmpty())
+            val byokSystem = buildLiterarySystemInstruction() +
+                "\nReturn ONLY valid JSON with keys: banglaTranslation (string), literaryNotes (string), keyVocabulary (array of {word, partOfSpeech, banglaMeaning, literaryNote, contextSentence, pronunciation})."
+            val rawJson = runViaActiveProvider(
+                systemInstruction = byokSystem,
+                prompt = prompt,
+                temperature = 0.25f,
+                maxOutputTokens = 8192,
+                expectJson = true,
+                disableThinking = preferLite
+            ) {
+                executeWithModelFallback(
+                    preferLite = preferLite,
+                    standardModel = textTranslationModelStandard,
+                    liteModel = textTranslationModelLite
+                ) { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(prompt).collect { chunk ->
+                        buffer.append(chunk.text.orEmpty())
+                    }
+                    buffer.toString()
                 }
-                buffer.toString()
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             if (rawJson.isBlank()) throw IllegalStateException("Gemini returned an empty translation response.")
-            val json = JSONObject(rawJson)
+            val json = JSONObject(extractCleanJsonObject(rawJson))
             val vocabArray = json.optJSONArray("keyVocabulary") ?: JSONArray()
             val words = buildList {
                 for (i in 0 until vocabArray.length()) {
@@ -2186,32 +2430,54 @@ class BoiPokaAiRepository(
 
         return try {
             val emittedSentences = mutableListOf<String>()
-            val fullTranslation = executeWithModelFallback(
-                preferLite = true,
-                standardModel = passageStreamModelStandard,
-                liteModel = passageStreamModelLite
-            ) { model ->
-                emittedSentences.clear()
-                val fullBuffer = StringBuilder()
-                val pending = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        fullBuffer.append(delta)
-                        pending.append(delta)
-                        val readyList = drainCompleteAudiobookSentences(pending)
-                        for (sentence in readyList) {
-                            emittedSentences.add(sentence)
-                            onSentenceReady(sentence)
+            val fullTranslation = runViaActiveProvider(
+                systemInstruction = buildLiterarySystemInstruction(),
+                prompt = prompt,
+                temperature = 0.25f,
+                maxOutputTokens = 4096,
+                expectJson = false,
+                disableThinking = true
+            ) {
+                executeWithModelFallback(
+                    preferLite = true,
+                    standardModel = passageStreamModelStandard,
+                    liteModel = passageStreamModelLite
+                ) { model ->
+                    emittedSentences.clear()
+                    val fullBuffer = StringBuilder()
+                    val pending = StringBuilder()
+                    model.generateContentStream(prompt).collect { chunk ->
+                        val delta = chunk.text
+                        if (!delta.isNullOrEmpty()) {
+                            fullBuffer.append(delta)
+                            pending.append(delta)
+                            val readyList = drainCompleteAudiobookSentences(pending)
+                            for (sentence in readyList) {
+                                emittedSentences.add(sentence)
+                                onSentenceReady(sentence)
+                            }
                         }
                     }
+                    val tail = pending.toString().trim()
+                    if (tail.isNotBlank()) {
+                        emittedSentences.add(tail)
+                        onSentenceReady(tail)
+                    }
+                    fullBuffer.toString().trim()
+                }
+            }
+
+            if (emittedSentences.isEmpty() && fullTranslation.isNotBlank()) {
+                val pending = StringBuilder(fullTranslation)
+                for (sentence in drainCompleteAudiobookSentences(pending)) {
+                    emittedSentences.add(sentence)
+                    onSentenceReady(sentence)
                 }
                 val tail = pending.toString().trim()
                 if (tail.isNotBlank()) {
                     emittedSentences.add(tail)
                     onSentenceReady(tail)
                 }
-                fullBuffer.toString().trim()
             }
 
             if (fullTranslation.isBlank()) {
@@ -2298,24 +2564,49 @@ class BoiPokaAiRepository(
 
         return try {
             val alignedPairs = mutableListOf<Pair<Int, String>>()
-            val fullClean = executeWithModelFallback(
-                preferLite = true,
-                standardModel = passageStreamModelStandard,
-                liteModel = passageStreamModelLite
-            ) { model ->
-                alignedPairs.clear()
-                val pending = StringBuilder()
-                val cursor = IntArray(1) { 0 }
-                model.generateContentStream(prompt).collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        pending.append(delta)
-                        val ready = drainCompleteAlignedAudiobookLines(pending, orderedIds, cursor)
-                        for ((pdfId, translatedLine) in ready) {
+            val rawOrClean = runViaActiveProvider(
+                systemInstruction = buildLiterarySystemInstruction(),
+                prompt = prompt,
+                temperature = 0.2f,
+                maxOutputTokens = 4096,
+                expectJson = false,
+                disableThinking = true
+            ) {
+                executeWithModelFallback(
+                    preferLite = true,
+                    standardModel = passageStreamModelStandard,
+                    liteModel = passageStreamModelLite
+                ) { model ->
+                    alignedPairs.clear()
+                    val pending = StringBuilder()
+                    val cursor = IntArray(1) { 0 }
+                    model.generateContentStream(prompt).collect { chunk ->
+                        val delta = chunk.text
+                        if (!delta.isNullOrEmpty()) {
+                            pending.append(delta)
+                            val ready = drainCompleteAlignedAudiobookLines(pending, orderedIds, cursor)
+                            for ((pdfId, translatedLine) in ready) {
+                                alignedPairs.add(pdfId to translatedLine)
+                                onAlignedSentenceReady(pdfId, translatedLine)
+                            }
+                        }
+                    }
+                    val tail = pending.toString().trim()
+                    if (tail.isNotBlank()) {
+                        parseAlignedAudiobookLine(tail, orderedIds, cursor)?.let { (pdfId, translatedLine) ->
                             alignedPairs.add(pdfId to translatedLine)
                             onAlignedSentenceReady(pdfId, translatedLine)
                         }
                     }
+                    alignedPairs.joinToString(" ") { it.second }.trim()
+                }
+            }
+            val fullClean = if (alignedPairs.isEmpty() && rawOrClean.isNotBlank()) {
+                val pending = StringBuilder(rawOrClean)
+                val cursor = IntArray(1) { 0 }
+                for ((pdfId, translatedLine) in drainCompleteAlignedAudiobookLines(pending, orderedIds, cursor)) {
+                    alignedPairs.add(pdfId to translatedLine)
+                    onAlignedSentenceReady(pdfId, translatedLine)
                 }
                 val tail = pending.toString().trim()
                 if (tail.isNotBlank()) {
@@ -2325,6 +2616,8 @@ class BoiPokaAiRepository(
                     }
                 }
                 alignedPairs.joinToString(" ") { it.second }.trim()
+            } else {
+                rawOrClean
             }
 
             if (fullClean.isBlank() || alignedPairs.isEmpty()) {
@@ -2386,16 +2679,27 @@ class BoiPokaAiRepository(
         val preferLite = aiSpeed != "deep"
 
         return try {
-            val response = executeWithModelFallback(
-                preferLite = preferLite,
-                standardModel = summaryModelStandard,
-                liteModel = summaryModelLite
-            ) { model ->
-                model.generateContent(prompt)
+            val byokSystem = "You are BoiPoka Studio's literary reading companion. Return ONLY valid JSON with keys: headlineBangla (string), mood (string), summaryBangla (string), keyPointsBangla (array of strings), keyConcepts (array of strings), englishTakeaway (string)."
+            val rawJson = runViaActiveProvider(
+                systemInstruction = byokSystem,
+                prompt = prompt,
+                temperature = 0.3f,
+                maxOutputTokens = 4096,
+                expectJson = true,
+                disableThinking = preferLite
+            ) {
+                val response = executeWithModelFallback(
+                    preferLite = preferLite,
+                    standardModel = summaryModelStandard,
+                    liteModel = summaryModelLite
+                ) { model ->
+                    model.generateContent(prompt)
+                }
+                response.text.orEmpty()
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-            val rawJson = response.text ?: throw IllegalStateException("Gemini returned an empty summary response.")
-            val json = JSONObject(rawJson)
+            if (rawJson.isBlank()) throw IllegalStateException("Gemini returned an empty summary response.")
+            val json = JSONObject(extractCleanJsonObject(rawJson))
             val pointsArray = json.optJSONArray("keyPointsBangla") ?: JSONArray()
             val points = (0 until pointsArray.length())
                 .mapNotNull { pointsArray.optString(it).trim().takeIf(String::isNotBlank) }
@@ -2591,23 +2895,40 @@ class BoiPokaAiRepository(
             )
             val preferLite = aiSpeed != "deep"
             return try {
-                val rawAccumulated = executeWithModelFallback(
-                    preferLite = preferLite,
-                    standardModel = passageStreamModelStandard,
-                    liteModel = passageStreamModelLite
-                ) { model ->
-                    val sb = StringBuilder()
-                    model.generateContentStream(streamPrompt).collect { chunk ->
-                        val piece = chunk.text
-                        if (!piece.isNullOrEmpty()) {
-                            sb.append(piece)
-                            val liveDisplay = extractStreamingTranslationDisplay(sb.toString())
-                            if (liveDisplay.isNotBlank()) {
-                                onStreamPartial(liveDisplay)
+                var streamedAny = false
+                val rawAccumulated = runViaActiveProvider(
+                    systemInstruction = buildLiterarySystemInstruction(),
+                    prompt = streamPrompt,
+                    temperature = 0.25f,
+                    maxOutputTokens = 4096,
+                    expectJson = false,
+                    disableThinking = preferLite
+                ) {
+                    executeWithModelFallback(
+                        preferLite = preferLite,
+                        standardModel = passageStreamModelStandard,
+                        liteModel = passageStreamModelLite
+                    ) { model ->
+                        val sb = StringBuilder()
+                        model.generateContentStream(streamPrompt).collect { chunk ->
+                            val piece = chunk.text
+                            if (!piece.isNullOrEmpty()) {
+                                sb.append(piece)
+                                val liveDisplay = extractStreamingTranslationDisplay(sb.toString())
+                                if (liveDisplay.isNotBlank()) {
+                                    streamedAny = true
+                                    onStreamPartial(liveDisplay)
+                                }
                             }
                         }
+                        sb.toString()
                     }
-                    sb.toString()
+                }
+                if (!streamedAny && rawAccumulated.isNotBlank()) {
+                    val liveDisplay = extractStreamingTranslationDisplay(rawAccumulated)
+                    if (liveDisplay.isNotBlank()) {
+                        onStreamPartial(liveDisplay)
+                    }
                 }
                 val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                 val (finalTranslation, finalNote) = parseStreamingPassageResponse(rawAccumulated)
@@ -2667,16 +2988,28 @@ class BoiPokaAiRepository(
         val preferLite = aiSpeed != "deep"
 
         return try {
-            val response = executeWithModelFallback(
-                preferLite = preferLite,
-                standardModel = lookupModelStandard,
-                liteModel = lookupModelLite
-            ) { model ->
-                model.generateContent(prompt)
+            val byokSystem = buildLiterarySystemInstruction() +
+                "\nReturn ONLY valid JSON with keys: word (string), partOfSpeech (string), translatedText (string), coreMeanings (array of strings), literaryNote (string), contextSentence (string), pronunciation (string)."
+            val rawJson = runViaActiveProvider(
+                systemInstruction = byokSystem,
+                prompt = prompt,
+                temperature = 0.2f,
+                maxOutputTokens = 2048,
+                expectJson = true,
+                disableThinking = preferLite
+            ) {
+                val response = executeWithModelFallback(
+                    preferLite = preferLite,
+                    standardModel = lookupModelStandard,
+                    liteModel = lookupModelLite
+                ) { model ->
+                    model.generateContent(prompt)
+                }
+                response.text.orEmpty()
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-            val rawJson = response.text ?: throw IllegalStateException("Gemini returned an empty lookup response.")
-            val json = JSONObject(rawJson)
+            if (rawJson.isBlank()) throw IllegalStateException("Gemini returned an empty lookup response.")
+            val json = JSONObject(extractCleanJsonObject(rawJson))
             val meaningsArr = json.optJSONArray("coreMeanings") ?: JSONArray()
             val meanings = (0 until meaningsArr.length())
                 .mapNotNull { meaningsArr.optString(it).trim().takeIf(String::isNotBlank) }
@@ -2755,16 +3088,27 @@ class BoiPokaAiRepository(
         """.trimIndent()
 
         return try {
-            val response = executeWithModelFallback(
-                preferLite = true,
-                standardModel = tqcModelStandard,
-                liteModel = tqcModelLite
-            ) { model ->
-                model.generateContent(prompt)
+            val byokSystem = "You are BoiPoka Studio's Translation Quality Control (TQC) Auditor. Return ONLY valid JSON with keys: meaningAccuracy (int -1..100), contextualAccuracy (int -1..100), grammarFluency (int -1..100), terminologyConsistency (int -1..100), completeness (int -1..100), uncertain (boolean), hasGenuineError (boolean), needsHumanReview (boolean), correctionType (string), reviewedTranslation (string), notes (array of strings)."
+            val rawJson = runViaActiveProvider(
+                systemInstruction = byokSystem,
+                prompt = prompt,
+                temperature = 0.1f,
+                maxOutputTokens = 2048,
+                expectJson = true,
+                disableThinking = true
+            ) {
+                val response = executeWithModelFallback(
+                    preferLite = true,
+                    standardModel = tqcModelStandard,
+                    liteModel = tqcModelLite
+                ) { model ->
+                    model.generateContent(prompt)
+                }
+                response.text.orEmpty()
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-            val rawJson = response.text ?: throw IllegalStateException("Empty TQC review response.")
-            val json = JSONObject(rawJson)
+            if (rawJson.isBlank()) throw IllegalStateException("Empty TQC review response.")
+            val json = JSONObject(extractCleanJsonObject(rawJson))
 
             fun optScore(key: String): Int? {
                 if (!json.has(key) || json.isNull(key)) return null
@@ -3287,16 +3631,27 @@ class BoiPokaAiRepository(
         """.trimIndent()
 
         return try {
-            val response = executeWithModelFallback(
-                preferLite = aiSpeed == "fast",
-                standardModel = askBookModelStandard,
-                liteModel = askBookModelLite
-            ) { model ->
-                model.generateContent(prompt)
+            val byokSystem = "You are BoiPoka Studio's interactive Book Reading Companion. Return ONLY valid JSON with keys: answer (string with [Page N] citations), referencedPages (array of 1-based integers), followUpSuggestions (array of 2-3 short question strings)."
+            val rawJson = runViaActiveProvider(
+                systemInstruction = byokSystem,
+                prompt = prompt,
+                temperature = 0.25f,
+                maxOutputTokens = 4096,
+                expectJson = true,
+                disableThinking = aiSpeed == "fast"
+            ) {
+                val response = executeWithModelFallback(
+                    preferLite = aiSpeed == "fast",
+                    standardModel = askBookModelStandard,
+                    liteModel = askBookModelLite
+                ) { model ->
+                    model.generateContent(prompt)
+                }
+                response.text.orEmpty()
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-            val rawJson = response.text ?: throw IllegalStateException("Empty Ask Your Book response.")
-            val json = JSONObject(rawJson)
+            if (rawJson.isBlank()) throw IllegalStateException("Empty Ask Your Book response.")
+            val json = JSONObject(extractCleanJsonObject(rawJson))
 
             val answer = json.optString("answer").trim()
                 .ifBlank { throw IllegalStateException("Empty answer from Gemini.") }
@@ -3442,16 +3797,27 @@ class BoiPokaAiRepository(
 
         val preferLite = aiSpeed == "fast"
         return try {
-            val response = executeWithModelFallback(
-                preferLite = preferLite,
-                standardModel = storyRecapModelStandard,
-                liteModel = storyRecapModelLite
-            ) { model ->
-                model.generateContent(prompt)
+            val byokSystem = "You are BoiPoka Studio's spoiler-free literary companion. Summarize ONLY events up to the reader's current page with ZERO spoilers. Return ONLY valid JSON with keys: summaryBangla (string), keyEventsBangla (array of strings), characters (array of {name, roleBangla, descriptionBangla})."
+            val rawJson = runViaActiveProvider(
+                systemInstruction = byokSystem,
+                prompt = prompt,
+                temperature = 0.25f,
+                maxOutputTokens = 4096,
+                expectJson = true,
+                disableThinking = preferLite
+            ) {
+                val response = executeWithModelFallback(
+                    preferLite = preferLite,
+                    standardModel = storyRecapModelStandard,
+                    liteModel = storyRecapModelLite
+                ) { model ->
+                    model.generateContent(prompt)
+                }
+                response.text.orEmpty()
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-            val rawJson = response.text ?: throw IllegalStateException("Gemini returned an empty recap response.")
-            val json = JSONObject(rawJson)
+            if (rawJson.isBlank()) throw IllegalStateException("Gemini returned an empty recap response.")
+            val json = JSONObject(extractCleanJsonObject(rawJson))
 
             val summary = json.optString("summaryBangla").trim()
                 .ifBlank { throw IllegalStateException("Empty recap summary from Gemini.") }
@@ -3528,25 +3894,37 @@ class BoiPokaAiRepository(
         """.trimIndent()
 
         return try {
-            val rawJson = executeWithModelFallback(
-                preferLite = false,
-                standardModel = translationModelStandard,
-                liteModel = translationModelLite
-            ) { model ->
-                val buffer = StringBuilder()
-                model.generateContentStream(
-                    content {
-                        image(scaled)
-                        text(prompt)
+            val byokSystem = buildLiterarySystemInstruction() +
+                "\nReturn ONLY valid JSON with keys: englishExcerpt (string), banglaTranslation (string), literaryNotes (string), keyVocabulary (array of {word, partOfSpeech, banglaMeaning, literaryNote, contextSentence, pronunciation})."
+            val rawJson = runViaActiveProvider(
+                systemInstruction = byokSystem,
+                prompt = prompt,
+                temperature = 0.25f,
+                maxOutputTokens = 8192,
+                expectJson = true,
+                imageBitmap = scaled,
+                disableThinking = false
+            ) {
+                executeWithModelFallback(
+                    preferLite = false,
+                    standardModel = translationModelStandard,
+                    liteModel = translationModelLite
+                ) { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(
+                        content {
+                            image(scaled)
+                            text(prompt)
+                        }
+                    ).collect { chunk ->
+                        buffer.append(chunk.text.orEmpty())
                     }
-                ).collect { chunk ->
-                    buffer.append(chunk.text.orEmpty())
+                    buffer.toString()
                 }
-                buffer.toString()
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             if (rawJson.isBlank()) throw IllegalStateException("Could not read text from the photo.")
-            val json = JSONObject(rawJson)
+            val json = JSONObject(extractCleanJsonObject(rawJson))
             val vocabArray = json.optJSONArray("keyVocabulary") ?: JSONArray()
             val words = buildList {
                 for (i in 0 until vocabArray.length()) {
@@ -3696,20 +4074,30 @@ class BoiPokaAiRepository(
         """.trimIndent()
 
         return try {
-            val rawJson = executeWithModelFallback(
-                preferLite = aiSpeed != "deep",
-                standardModel = quizModelStandard,
-                liteModel = quizModelLite
-            ) { model ->
-                val buffer = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    buffer.append(chunk.text.orEmpty())
+            val byokSystem = "You are BoiPoka Studio's reading comprehension quiz master. Return ONLY valid JSON with keys: titleBangla (string), mcqs (array of {question, options (4 strings), correctIndex (0..3), explanationBangla}), shortQuestions (array of {question, modelAnswerBangla})."
+            val rawJson = runViaActiveProvider(
+                systemInstruction = byokSystem,
+                prompt = prompt,
+                temperature = 0.3f,
+                maxOutputTokens = 8192,
+                expectJson = true,
+                disableThinking = aiSpeed != "deep"
+            ) {
+                executeWithModelFallback(
+                    preferLite = aiSpeed != "deep",
+                    standardModel = quizModelStandard,
+                    liteModel = quizModelLite
+                ) { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(prompt).collect { chunk ->
+                        buffer.append(chunk.text.orEmpty())
+                    }
+                    buffer.toString()
                 }
-                buffer.toString()
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             if (rawJson.isBlank()) throw IllegalStateException("Gemini returned an empty quiz response.")
-            val json = JSONObject(rawJson)
+            val json = JSONObject(extractCleanJsonObject(rawJson))
 
             val mcqsArr = json.optJSONArray("mcqs") ?: JSONArray()
             val mcqs = buildList {

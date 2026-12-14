@@ -64,7 +64,9 @@ object ByokRestClient {
         prompt: String,
         temperature: Float = 0.28f,
         maxOutputTokens: Int = 8192,
-        disableThinking: Boolean = false
+        disableThinking: Boolean = false,
+        expectJson: Boolean = false,
+        imageJpegBase64: String? = null
     ): String = withContext(Dispatchers.IO) {
         generateWithGoogleGeminiInternal(
             apiKey = apiKey,
@@ -74,6 +76,8 @@ object ByokRestClient {
             temperature = temperature,
             maxOutputTokens = maxOutputTokens,
             disableThinking = disableThinking,
+            expectJson = expectJson,
+            imageJpegBase64 = imageJpegBase64,
             postExecutor = ::executePostJson
         )
     }
@@ -86,6 +90,8 @@ object ByokRestClient {
         temperature: Float = 0.28f,
         maxOutputTokens: Int = 8192,
         disableThinking: Boolean = false,
+        expectJson: Boolean = false,
+        imageJpegBase64: String? = null,
         postExecutor: (URL, Map<String, String>, String, Int) -> Pair<Int, String>
     ): String {
         val cleanKey = apiKey.trim()
@@ -116,18 +122,22 @@ object ByokRestClient {
                 prompt = prompt,
                 temperature = temperature,
                 maxOutputTokens = maxOutputTokens,
-                thinkingLevel = thinkingLevel
+                thinkingLevel = thinkingLevel,
+                expectJson = expectJson,
+                imageJpegBase64 = imageJpegBase64
             )
             var (status, body) = postExecutor(endpoint, headers, payload.toString(), MAX_RESPONSE_BYTES)
 
-            // If a model rejects thinkingConfig with HTTP 400, retry cleanly without thinkingConfig.
-            if (status == 400 && includeThinkingInitially) {
+            // If a model rejects thinkingConfig or responseMimeType with HTTP 400, retry cleanly without them.
+            if (status == 400 && (includeThinkingInitially || expectJson)) {
                 payload = buildGeminiGeneratePayload(
                     systemInstruction = systemInstruction,
                     prompt = prompt,
                     temperature = temperature,
                     maxOutputTokens = maxOutputTokens,
-                    thinkingLevel = null
+                    thinkingLevel = null,
+                    expectJson = false,
+                    imageJpegBase64 = imageJpegBase64
                 )
                 val retryRes = postExecutor(endpoint, headers, payload.toString(), MAX_RESPONSE_BYTES)
                 status = retryRes.first
@@ -183,7 +193,9 @@ object ByokRestClient {
         prompt: String,
         temperature: Float,
         maxOutputTokens: Int,
-        thinkingLevel: String?
+        thinkingLevel: String?,
+        expectJson: Boolean = false,
+        imageJpegBase64: String? = null
     ): JSONObject = JSONObject().apply {
         if (systemInstruction.isNotBlank()) {
             put(
@@ -194,12 +206,26 @@ object ByokRestClient {
                 )
             )
         }
+        val userParts = JSONArray().apply {
+            if (!imageJpegBase64.isNullOrBlank()) {
+                put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject().apply {
+                            put("mimeType", "image/jpeg")
+                            put("data", imageJpegBase64)
+                        }
+                    )
+                )
+            }
+            put(JSONObject().put("text", prompt))
+        }
         put(
             "contents",
             JSONArray().put(
                 JSONObject().apply {
                     put("role", "user")
-                    put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                    put("parts", userParts)
                 }
             )
         )
@@ -208,6 +234,9 @@ object ByokRestClient {
             JSONObject().apply {
                 put("temperature", temperature.toDouble())
                 put("maxOutputTokens", maxOutputTokens)
+                if (expectJson) {
+                    put("responseMimeType", "application/json")
+                }
                 if (!thinkingLevel.isNullOrBlank()) {
                     put("thinkingConfig", JSONObject().put("thinkingLevel", thinkingLevel))
                 }
@@ -221,26 +250,60 @@ object ByokRestClient {
         systemInstruction: String,
         prompt: String,
         temperature: Float = 0.28f,
-        maxOutputTokens: Int = 4096
+        maxOutputTokens: Int = 4096,
+        expectJson: Boolean = false,
+        imageJpegBase64: String? = null
     ): String = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotEmpty()) { "OpenRouter API key is empty." }
         val migrated = ByokProviderStore.migrateRetiredModelId(modelId, AiProviderMode.OPENROUTER)
         val safeModel = ByokProviderStore.sanitizeModelId(migrated, ByokProviderStore.DEFAULT_OPENROUTER_BYOK_MODEL)
 
+        val effectiveSystem = if (expectJson) {
+            listOf(
+                systemInstruction.trim(),
+                "STRICT OUTPUT RULE: Return ONLY a single valid JSON object matching the exact requested field names, with no markdown code fences and no extra commentary."
+            ).filter { it.isNotBlank() }.joinToString("\n\n")
+        } else {
+            systemInstruction
+        }
+
         val messages = JSONArray().apply {
-            if (systemInstruction.isNotBlank()) {
+            if (effectiveSystem.isNotBlank()) {
                 put(
                     JSONObject().apply {
                         put("role", "system")
-                        put("content", systemInstruction)
+                        put("content", effectiveSystem)
                     }
                 )
             }
             put(
                 JSONObject().apply {
                     put("role", "user")
-                    put("content", prompt)
+                    if (!imageJpegBase64.isNullOrBlank()) {
+                        put(
+                            "content",
+                            JSONArray().apply {
+                                put(
+                                    JSONObject().apply {
+                                        put("type", "image_url")
+                                        put(
+                                            "image_url",
+                                            JSONObject().put("url", "data:image/jpeg;base64,$imageJpegBase64")
+                                        )
+                                    }
+                                )
+                                put(
+                                    JSONObject().apply {
+                                        put("type", "text")
+                                        put("text", prompt)
+                                    }
+                                )
+                            }
+                        )
+                    } else {
+                        put("content", prompt)
+                    }
                 }
             )
         }
