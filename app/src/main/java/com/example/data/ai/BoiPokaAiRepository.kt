@@ -10,6 +10,7 @@ import com.example.data.quality.QualityEngine
 import com.example.data.quality.QualityScoreResult
 import com.example.data.quality.QualitySubscores
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.InlineDataPart
@@ -813,6 +814,51 @@ class BoiPokaAiRepository(
         5. Always honor any Mandatory Document Glossary terms verbatim.
     """.trimIndent()
 
+    private fun isFirebaseInitialized(): Boolean = try {
+        FirebaseApp.getInstance()
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun unconfiguredFirebaseAiMessage(): String =
+        "এই APK বিল্ডে Built-in Firebase AI কনফিগার করা নেই। এখনই চালাতে Settings → AI থেকে ফ্রি Gemini বা OpenRouter API Key (BYOK) যোগ করুন, অথবা GitHub Secrets-এ GOOGLE_SERVICES_JSON_BASE64 দিয়ে রিবিল্ড করুন।"
+
+    private suspend fun trySavedByokFallbackOrThrow(
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float,
+        maxOutputTokens: Int
+    ): String {
+        val store = byokStore
+        val cfg = store?.currentConfig()
+        if (store != null && cfg != null) {
+            val geminiKey = store.getDecryptedGeminiKey().trim()
+            if (geminiKey.isNotBlank()) {
+                return ByokRestClient.generateWithGoogleGemini(
+                    apiKey = geminiKey,
+                    modelId = cfg.geminiModelId,
+                    systemInstruction = systemInstruction,
+                    prompt = prompt,
+                    temperature = temperature,
+                    maxOutputTokens = maxOutputTokens
+                )
+            }
+            val openRouterKey = store.getDecryptedOpenRouterKey().trim()
+            if (openRouterKey.isNotBlank()) {
+                return ByokRestClient.generateWithOpenRouter(
+                    apiKey = openRouterKey,
+                    modelId = cfg.openRouterModelId,
+                    systemInstruction = systemInstruction,
+                    prompt = prompt,
+                    temperature = temperature,
+                    maxOutputTokens = maxOutputTokens.coerceAtMost(8192)
+                )
+            }
+        }
+        throw IllegalStateException(unconfiguredFirebaseAiMessage())
+    }
+
     private suspend fun <T> executeWithModelFallback(
         preferLite: Boolean,
         standardModel: GenerativeModel,
@@ -821,6 +867,9 @@ class BoiPokaAiRepository(
         fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
         block: suspend (GenerativeModel) -> T
     ): T {
+        if (!isFirebaseInitialized()) {
+            throw IllegalStateException(unconfiguredFirebaseAiMessage())
+        }
         val order = if (preferLite) {
             listOf(MODEL_LITE to liteModel, MODEL_STANDARD to standardModel)
         } else {
@@ -1116,18 +1165,27 @@ class BoiPokaAiRepository(
                 throw e
             } catch (e: ByokApiException) {
                 val isPermanentByokError = e.httpStatusCode in listOf(401, 402, 403, 404)
-                if (isPermanentByokError && cfg.autoFallbackToBuiltIn) {
+                if (isPermanentByokError && cfg.autoFallbackToBuiltIn && isFirebaseInitialized()) {
                     Log.w(TAG, "BYOK ${cfg.mode.id} returned HTTP ${e.httpStatusCode}; falling back to Built-in AI")
                 } else {
                     throw e
                 }
             } catch (e: Exception) {
-                if (!isRetryableRateLimitOrTransient(e) && cfg.autoFallbackToBuiltIn) {
+                if (!isRetryableRateLimitOrTransient(e) && cfg.autoFallbackToBuiltIn && isFirebaseInitialized()) {
                     Log.w(TAG, "BYOK ${cfg.mode.id} non-retryable error; falling back to Built-in AI", e)
                 } else {
                     throw e
                 }
             }
+        }
+
+        if (!isFirebaseInitialized()) {
+            return trySavedByokFallbackOrThrow(
+                systemInstruction = systemInstructionOverride,
+                prompt = prompt,
+                temperature = 0.28f,
+                maxOutputTokens = 8192
+            )
         }
 
         return executeWithModelFallback(
@@ -1231,20 +1289,27 @@ class BoiPokaAiRepository(
                 throw e
             } catch (e: ByokApiException) {
                 val isPermanentByokError = e.httpStatusCode in listOf(401, 402, 403, 404)
-                if (isPermanentByokError && cfg.autoFallbackToBuiltIn) {
+                if (isPermanentByokError && cfg.autoFallbackToBuiltIn && isFirebaseInitialized()) {
                     Log.w(TAG, "Summary BYOK ${cfg.mode.id} HTTP ${e.httpStatusCode}; falling back to Built-in AI")
                     runBuiltInSummaryModelCall(systemInstruction, prompt, preferDeepStandardModel, temperature, maxOutputTokens)
                 } else {
                     throw e
                 }
             } catch (e: Exception) {
-                if (!isRetryableRateLimitOrTransient(e) && cfg.autoFallbackToBuiltIn) {
+                if (!isRetryableRateLimitOrTransient(e) && cfg.autoFallbackToBuiltIn && isFirebaseInitialized()) {
                     Log.w(TAG, "Summary BYOK ${cfg.mode.id} non-retryable error; falling back to Built-in AI", e)
                     runBuiltInSummaryModelCall(systemInstruction, prompt, preferDeepStandardModel, temperature, maxOutputTokens)
                 } else {
                     throw e
                 }
             }
+        } else if (!isFirebaseInitialized()) {
+            trySavedByokFallbackOrThrow(
+                systemInstruction = systemInstruction,
+                prompt = prompt,
+                temperature = temperature,
+                maxOutputTokens = maxOutputTokens
+            )
         } else {
             runBuiltInSummaryModelCall(systemInstruction, prompt, preferDeepStandardModel, temperature, maxOutputTokens)
         }
@@ -1266,6 +1331,14 @@ class BoiPokaAiRepository(
         temperature: Float,
         maxOutputTokens: Int
     ): String {
+        if (!isFirebaseInitialized()) {
+            return trySavedByokFallbackOrThrow(
+                systemInstruction = systemInstruction,
+                prompt = prompt,
+                temperature = temperature,
+                maxOutputTokens = maxOutputTokens
+            )
+        }
         val initialBudget = maxOutputTokens.coerceIn(1024, 16384)
         val expectsJson = systemInstruction.contains("JSON", ignoreCase = true)
         val sysContent = systemInstruction.trim().takeIf { it.isNotBlank() }?.let { sys ->
