@@ -675,7 +675,7 @@ class FullBookSummaryEngine(
             // Commit any chapters that were parked by a previous run and are now contiguous.
             commitMutex.withLock { commitReadySections() }
 
-            val pendingIndices = (nextToCommit until totalSections).filter { it !in completedByIndex }
+            val pendingIndices = (nextToCommit until totalSections).filter { !completedByIndex.containsKey(it) }
             val pass2Failure = runAdaptiveParallel(
                 indices = pendingIndices,
                 controller = pass2Controller,
