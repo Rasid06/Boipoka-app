@@ -60,7 +60,6 @@ import com.example.data.local.UserStudyPreferences
 import com.example.ui.theme.BanglaCaptionStyle
 import com.example.viewmodel.LibraryDashboardState
 import com.example.viewmodel.LibraryViewModel
-import java.util.Locale
 
 private const val CREATOR_EMAIL_V13 = "mohammadrasid2006@gmail.com"
 
@@ -93,7 +92,7 @@ internal fun ReadingHabitsSectionContent(
 
     SettingsSliderRow(
         title = "Auto-Scroll Speed (অটো-স্ক্রল গতি)",
-        valueLabel = "${String.format(Locale.US, "%.1f", prefs.autoScrollSpeed)}x",
+        valueLabel = formatSpeedLabel(prefs.autoScrollSpeed),
         value = prefs.autoScrollSpeed,
         valueRange = 0.5f..3.0f,
         steps = 9,
@@ -204,7 +203,7 @@ internal fun ReadingStatisticsSectionContent(
             SettingsMetricRow("Books Completed", "$completedBooksCount / ${dashboard.books.size}")
             SettingsMetricRow("30-Day Reading Activity", "$monthlyReadingMinutes min • $monthlyPagesRead pages")
             SettingsMetricRow("Saved Wordbook & Due Cards", "${dashboard.totalWords} words • ${dashboard.dueFlashcards} due")
-            SettingsMetricRow("Active Reading Streak", "${prefs.studyStreakDays} days")
+            SettingsMetricRow("Active Reading Streak", formatDaysLabel(prefs.studyStreakDays))
         }
     }
 

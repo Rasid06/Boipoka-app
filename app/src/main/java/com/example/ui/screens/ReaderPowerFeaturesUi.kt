@@ -958,8 +958,11 @@ fun ReadingInsightsCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(Icons.Default.Insights, contentDescription = null, tint = primaryColor)
-                Column {
-                    Text("Reading Insights & Weekly Chart", style = MaterialTheme.typography.titleLarge)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Reading Insights & Weekly Chart",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                    )
                     Text(
                         text = "দৈনিক পড়ার সময়, পাতা ও সাপ্তাহিক অভ্যাস",
                         style = BanglaCaptionStyle,

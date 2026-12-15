@@ -460,7 +460,7 @@ fun ProfileSyncScreen(
                     SettingsSectionCard(
                         categoryId = SettingsCategoryId.READING_STATS,
                         icon = iconForCategory(SettingsCategoryId.READING_STATS),
-                        badgeText = "${prefs.studyStreakDays}d streak",
+                        badgeText = formatStreakBadge(prefs.studyStreakDays),
                         highlighted = highlightedCategory == SettingsCategoryId.READING_STATS
                     ) {
                         ReadingStatisticsSectionContent(dashboard = dashboard, viewModel = viewModel)

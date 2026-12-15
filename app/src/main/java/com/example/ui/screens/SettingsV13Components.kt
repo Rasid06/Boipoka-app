@@ -299,7 +299,10 @@ fun SettingsSliderRow(
             Text(
                 text = title,
                 style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp)
             )
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
@@ -310,6 +313,8 @@ fun SettingsSliderRow(
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    softWrap = false,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                 )
             }
@@ -329,7 +334,10 @@ fun SettingsSliderRow(
             colors = SliderDefaults.colors(
                 thumbColor = MaterialTheme.colorScheme.primary,
                 activeTrackColor = MaterialTheme.colorScheme.primary,
-                inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                // Hide the cluttered step dots; the value badge already shows the exact value.
+                activeTickColor = Color.Transparent,
+                inactiveTickColor = Color.Transparent
             ),
             modifier = Modifier
                 .fillMaxWidth()
@@ -403,6 +411,18 @@ fun <T> SettingsChipGroup(
             }
         }
     }
+}
+
+/** "1 day" / "5 days" — avoids "1 days". */
+internal fun formatDaysLabel(days: Int): String = if (days == 1) "1 day" else "$days days"
+
+/** Compact badge text for the streak, e.g. "1-day streak". */
+internal fun formatStreakBadge(days: Int): String = "$days-day streak"
+
+/** Formats a speed multiplier without losing precision: 1.0x, 1.25x, 1.5x. */
+internal fun formatSpeedLabel(speed: Float): String {
+    val text = String.format(java.util.Locale.US, "%.2f", speed).trimEnd('0').trimEnd('.')
+    return "${if (text.contains('.')) text else "$text.0"}x"
 }
 
 @Composable

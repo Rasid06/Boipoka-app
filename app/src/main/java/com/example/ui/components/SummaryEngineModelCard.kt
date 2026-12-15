@@ -145,13 +145,18 @@ fun SummaryEngineModelCard(
                     .fillMaxWidth()
                     .testTag("summary_custom_model_field")
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 OutlinedButton(
                     onClick = {
                         val ok = prefs.setCustomModelSlug(customDraft)
                         customError = if (ok) null else "Model ID সঠিক নয় (যেমন: google/gemini-2.5-flash)"
                     },
-                    modifier = Modifier.heightIn(min = 44.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
                 ) { Text("প্রয়োগ করুন") }
                 Button(
                     onClick = {
@@ -177,6 +182,7 @@ fun SummaryEngineModelCard(
                     },
                     enabled = !syncing,
                     modifier = Modifier
+                        .fillMaxWidth()
                         .heightIn(min = 44.dp)
                         .testTag("summary_sync_openrouter_models")
                 ) { Text(if (syncing) "সিঙ্ক হচ্ছে..." else "Sync OpenRouter Models") }
