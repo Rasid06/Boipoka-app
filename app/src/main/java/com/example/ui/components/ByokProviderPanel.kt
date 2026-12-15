@@ -577,7 +577,7 @@ fun ByokProviderConfigPanel(
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
                         )
                         Text(
-                            text = "নিজের কী-তে কোটা শেষ হলে বা এরর হলে অটোমেটিক বিল্ট-ইন AI ব্যবহার করবে",
+                            text = "নিজের কী-তে কোটা (HTTP 429) শেষ হলে বা এরর হলে অটোমেটিক ফ্রি বিল্ট-ইন AI (gemini-4-hydrogen) ব্যবহার করবে",
                             style = BanglaCaptionStyle,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -609,13 +609,19 @@ fun ByokProviderConfigPanel(
                         },
                         enabled = keyDraft.isNotBlank(),
                         shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         modifier = Modifier
                             .weight(1f)
                             .testTag("byok_save_key_button")
                     ) {
                         Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("কী সেভ করুন", maxLines = 1, softWrap = false)
+                        Text(
+                            text = "সেভ করুন",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
 
                     FilledTonalButton(
@@ -624,6 +630,7 @@ fun ByokProviderConfigPanel(
                         },
                         enabled = !testing && (keyDraft.isNotBlank() || hasKey),
                         shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         modifier = Modifier
                             .weight(1f)
                             .testTag("byok_test_key_button")
@@ -634,11 +641,21 @@ fun ByokProviderConfigPanel(
                                 strokeWidth = 2.dp
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text("টেস্ট হচ্ছে...", maxLines = 1, softWrap = false)
+                            Text(
+                                text = "টেস্ট হচ্ছে...",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         } else {
                             Icon(Icons.Default.NetworkCheck, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Test Key", maxLines = 1, softWrap = false)
+                            Text(
+                                text = "Test Key",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }

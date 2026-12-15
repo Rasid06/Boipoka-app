@@ -2306,7 +2306,7 @@ class BoiPokaV13RegressionTest {
         // 1. Active Gemini & OpenRouter presets + transparent migration of retired model IDs
         assertEquals("gemini-3.8-flash", com.example.data.ai.ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL)
         assertEquals(
-            listOf("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"),
+            listOf("gemini-3.8-flash", "gemini-3.5-flash-lite"),
             com.example.data.ai.ByokProviderStore.GEMINI_MODEL_PRESETS.map { it.id }
         )
         assertEquals("openrouter/free", com.example.data.ai.ByokProviderStore.OPENROUTER_FREE_MODEL_PRESETS.first().id)
@@ -2372,8 +2372,9 @@ class BoiPokaV13RegressionTest {
             }
         """.trimIndent()
         val parsedGeminiModels = com.example.data.ai.ByokRestClient.parseGeminiModelsList(geminiModelsJson)
+        // gemini-4-hydrogen is filtered out of the BYOK list (0 AI Studio free quota -> served via Firebase only)
         assertEquals(
-            listOf("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"),
+            listOf("gemini-3.8-flash", "gemini-3.5-flash-lite"),
             parsedGeminiModels.map { it.id }
         )
 

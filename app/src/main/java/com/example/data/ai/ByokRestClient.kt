@@ -628,18 +628,24 @@ object ByokRestClient {
                 messageBangla = "আগে একটি বৈধ API Key লিখুন।"
             )
         }
-        val start = System.currentTimeMillis()
-        return try {
-            val reply = when (mode) {
-                AiProviderMode.GOOGLE_GEMINI -> generateWithGoogleGemini(
+        if (mode == AiProviderMode.GOOGLE_GEMINI) {
+            // Never test against gemini-4-hydrogen: it has 0 free-tier quota on AI Studio (false HTTP 429).
+            return testGoogleKeyOnFreeModels { testModel ->
+                generateWithGoogleGemini(
                     apiKey = trimmed,
-                    modelId = modelId,
+                    modelId = testModel,
                     systemInstruction = "Reply concisely.",
                     prompt = "Reply with only: OK",
                     temperature = 0f,
                     maxOutputTokens = 128,
                     disableThinking = true
                 )
+            }
+        }
+        val start = System.currentTimeMillis()
+        return try {
+            val reply = when (mode) {
+                AiProviderMode.GOOGLE_GEMINI -> error("Handled above")
                 AiProviderMode.OPENROUTER -> generateWithOpenRouter(
                     apiKey = trimmed,
                     modelId = modelId,
@@ -663,6 +669,49 @@ object ByokRestClient {
                 latencyMs = elapsed,
                 messageBangla = "✗ ${e.message ?: "সংযোগ ব্যর্থ হয়েছে। কী ও ইন্টারনেট যাচাই করুন।"}"
             )
+        }
+    }
+
+    /**
+     * Validates a Google AI Studio key on the free-tier models only (`gemini-3.8-flash`, then
+     * `gemini-3.5-flash-lite`) via [SmartTaskRouter]'s KEY_TEST pipeline. [generate] performs one tiny call
+     * for the given model id and returns the reply text. The first working model makes the test succeed.
+     */
+    internal suspend fun testGoogleKeyOnFreeModels(generate: suspend (modelId: String) -> String): ByokTestResult {
+        val start = System.currentTimeMillis()
+        val pipeline = SmartTaskRouter.resolveFreePipeline(
+            task = SmartTask.KEY_TEST,
+            hasByokGeminiKey = true,
+            allowBuiltInFallback = false,
+            firebaseAvailable = false
+        )
+        return try {
+            val result = SmartTaskRouter.executeFreeWithFallback(pipeline) { route ->
+                val reply = generate(route.modelId)
+                if (reply.isBlank()) throw IllegalStateException("Empty response from ${route.modelId}")
+                reply
+            }
+            val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            val usedLite = result.route.modelId == AiModelConstants.BYOK_FREE_FLASH_LITE
+            ByokTestResult(
+                success = true,
+                latencyMs = elapsed,
+                messageBangla = if (usedLite) {
+                    "✓ কী সঠিক! ${AiModelConstants.BYOK_FREE_FLASH_LITE} (ফ্রি টিয়ার) কাজ করছে (${elapsed}ms)। " +
+                        "${AiModelConstants.BYOK_FREE_FLASH} এখন ব্যস্ত থাকলেও স্বয়ংক্রিয় ফলব্যাক চলবে।"
+                } else {
+                    "✓ কী সঠিক! ${AiModelConstants.BYOK_FREE_FLASH} (ফ্রি টিয়ার) কাজ করছে (${elapsed}ms)।"
+                }
+            )
+        } catch (e: Exception) {
+            val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            val msg = if (SmartTaskRouter.isRateLimitError(e)) {
+                "✗ কী সঠিক, কিন্তু ফ্রি টিয়ারের রিকোয়েস্ট লিমিট এখন শেষ (HTTP 429)। কিছুক্ষণ পর আবার চেষ্টা করুন—" +
+                    "অ্যাপ অটোমেটিক Built-in AI-তে ফলব্যাক করবে।"
+            } else {
+                "✗ ${e.message ?: "সংযোগ ব্যর্থ হয়েছে। কী ও ইন্টারনেট যাচাই করুন।"}"
+            }
+            ByokTestResult(success = false, latencyMs = elapsed, messageBangla = msg)
         }
     }
 
@@ -765,6 +814,8 @@ object ByokRestClient {
 
                 val lower = safeId.lowercase()
                 if (!lower.startsWith("gemini")) continue
+                // Hydrogen has 0 AI Studio free-tier quota (served free via Firebase Built-in AI only).
+                if (lower == AiModelConstants.FIREBASE_HYDROGEN_4) continue
                 val excluded = lower.contains("embedding") ||
                     lower.contains("imagen") ||
                     lower.contains("aqa") ||

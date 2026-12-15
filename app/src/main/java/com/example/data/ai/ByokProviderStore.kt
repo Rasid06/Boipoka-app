@@ -368,10 +368,11 @@ class ByokProviderStore(context: Context) {
 
         private val SAFE_MODEL_ID_REGEX = Regex("^[a-zA-Z0-9._:/-]{2,120}$")
 
+        // gemini-4-hydrogen is intentionally NOT offered here: it has 0 free-tier quota on Google AI Studio
+        // (HTTP 429). It is served for free through Firebase Built-in AI instead (see SmartTaskRouter).
         val GEMINI_MODEL_PRESETS = listOf(
-            ByokModelPreset(AiModelConstants.MODEL_GEMINI_STANDARD, "Gemini 4 Hydrogen", "Book-Grade"),
-            ByokModelPreset(AiModelConstants.MODEL_GEMINI_FLASH, "Gemini 3.8 Flash", "Free Tier"),
-            ByokModelPreset(AiModelConstants.MODEL_GEMINI_LITE, "Gemini 3.5 Flash-Lite", "Ultra Fast")
+            ByokModelPreset(AiModelConstants.BYOK_FREE_FLASH, "Gemini 3.8 Flash", "Free Tier"),
+            ByokModelPreset(AiModelConstants.BYOK_FREE_FLASH_LITE, "Gemini 3.5 Flash-Lite", "Ultra Fast")
         )
 
         val OPENROUTER_FREE_MODEL_PRESETS = listOf(
@@ -398,7 +399,9 @@ class ByokProviderStore(context: Context) {
                 AiProviderMode.GOOGLE_GEMINI -> {
                     val bare = lower.removePrefix("models/")
                     when {
-                        bare.startsWith("gemini-2.5-flash-lite") -> AiModelConstants.MODEL_GEMINI_LITE
+                        bare.startsWith("gemini-2.5-flash-lite") -> AiModelConstants.BYOK_FREE_FLASH_LITE
+                        // Hydrogen has no AI Studio free quota -> always use free Flash on a BYOK key.
+                        bare == AiModelConstants.FIREBASE_HYDROGEN_4 -> DEFAULT_GEMINI_BYOK_MODEL
                         bare.startsWith("gemini-2.0") ||
                             bare.startsWith("gemini-2.5") ||
                             bare.startsWith("gemini-1.5") ||

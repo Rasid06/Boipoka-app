@@ -1043,16 +1043,20 @@ class BoiPokaAiRepository(
     }
 
     /**
-     * Task-based automatic routing (Summary / Translation / PDF Converter / General).
+     * Free-tier task routing (Summary / Translation / PDF Converter / General) via [SmartTaskRouter].
      *
-     * Looks at which keys are saved and walks [AiTaskRouter.plan] in order, moving to the next model (and to the
-     * other provider when both keys exist) whenever a route fails with quota / auth / 404 / 5xx / timeout.
-     * Only when every route failed does it use [builtInBlock] (Firebase AI) as the last resort.
+     * Only Firebase Built-in AI (`gemini-4-hydrogen`) and the user's Google AI Studio key
+     * (`gemini-3.8-flash` -> `gemini-3.5-flash-lite`) are ever called; no paid / OpenRouter model is used here.
+     *  - SUMMARY:                 Firebase hydrogen first, then BYOK Flash -> Flash-Lite.
+     *  - TRANSLATION / PDF / GEN: BYOK Flash -> Flash-Lite first, then Firebase hydrogen (only when the
+     *                             "Smart Auto-Fallback (Built-in AI)" toggle is ON).
+     * Any HTTP 429 / quota / network / model error moves silently on to the next route.
      *
-     * @return the model text, or null when auto routing is OFF or no key is saved (caller keeps the legacy path).
+     * @return the model text, or null when auto routing is OFF or no BYOK Google key is saved
+     *   (the caller then keeps the legacy single-provider path, which is Built-in Firebase AI by default).
      */
     private suspend fun runTaskRoutesOrNull(
-        task: AiTask,
+        task: SmartTask,
         systemInstruction: String,
         prompt: String,
         temperature: Float,
@@ -1060,95 +1064,59 @@ class BoiPokaAiRepository(
         expectJson: Boolean = false,
         imageBitmap: Bitmap? = null,
         disableThinking: Boolean = false,
-        preferredSummarySlug: String? = null,
-        preferFast: Boolean = false,
-        cacheStaticPrefix: Boolean = false,
-        lowReasoning: Boolean = false,
-        openRouterMaxTokensCap: Int = 8192,
         builtInBlock: (suspend () -> String)? = null
     ): String? {
         val store = byokStore ?: return null
         val cfg = store.currentConfig()
         if (!cfg.autoTaskRouting) return null
         val geminiKey = store.getDecryptedGeminiKey().trim()
-        val orKey = store.getDecryptedOpenRouterKey().trim()
-        val planned = AiTaskRouter.plan(
+        if (geminiKey.isBlank()) return null
+
+        val pipeline = SmartTaskRouter.resolveFreePipeline(
             task = task,
-            hasGeminiKey = geminiKey.isNotBlank(),
-            hasOpenRouterKey = orKey.isNotBlank(),
-            preferredSummarySlug = preferredSummarySlug,
-            preferFast = preferFast
+            hasByokGeminiKey = true,
+            allowBuiltInFallback = cfg.autoFallbackToBuiltIn,
+            firebaseAvailable = builtInBlock != null && isFirebaseInitialized()
         )
-        if (planned.isEmpty()) return null
+        if (pipeline.isEmpty()) return null
 
-        val nowMs = System.currentTimeMillis()
-        // Stable sort: routes that just hit a quota cooldown go to the back, order otherwise preserved.
-        val routes = planned.sortedBy { if (isTextModelOnCooldown(it.label, nowMs)) 1 else 0 }
         val imageB64 = imageBitmap?.let { encodeBitmapToJpegBase64(it) }
-        var lastError: Exception? = null
-
-        for ((index, route) in routes.withIndex()) {
-            try {
-                val text = when (route.provider) {
-                    AiRouteProvider.GOOGLE_GEMINI_DIRECT -> ByokRestClient.generateWithGoogleGemini(
-                        apiKey = geminiKey,
-                        modelId = route.modelId,
-                        systemInstruction = systemInstruction,
-                        prompt = prompt,
-                        temperature = temperature,
-                        maxOutputTokens = maxOutputTokens,
-                        disableThinking = disableThinking,
-                        expectJson = expectJson,
-                        imageJpegBase64 = imageB64
-                    )
-                    AiRouteProvider.OPENROUTER -> ByokRestClient.generateWithOpenRouter(
-                        apiKey = orKey,
-                        modelId = route.modelId,
-                        systemInstruction = systemInstruction,
-                        prompt = prompt,
-                        temperature = temperature,
-                        maxOutputTokens = maxOutputTokens.coerceAtMost(openRouterMaxTokensCap),
-                        expectJson = expectJson,
-                        imageJpegBase64 = imageB64,
-                        cacheSystemPrefix = cacheStaticPrefix,
-                        lowReasoning = lowReasoning
-                    )
-                }
-                clearTextModelCooldown(route.label)
-                _providerFallbackStatus.value = if (index == 0) {
-                    null
-                } else {
-                    "প্রধান মডেল ব্যস্ত — স্বয়ংক্রিয়ভাবে ${route.label}-এ সুইচ করা হয়েছে।"
-                }
-                return text
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastError = e
+        val result = SmartTaskRouter.executeFreeWithFallback(
+            pipeline = pipeline,
+            isCoolingDown = { isTextModelOnCooldown(it.label) },
+            onRouteFailed = { route, e ->
                 if (isQuotaError(e)) {
                     recordTextModelQuotaCooldown(route.label, isDailyQuotaExhaustedError(e))
                 }
                 val status = (e as? ByokApiException)?.httpStatusCode
-                Log.w(TAG, "Task route ${task.name} via ${route.label} failed (HTTP ${status ?: "-"}): ${e.message}")
-                if (!AiTaskRouter.shouldTryNextRoute(status, e.message) && !isRetryableRateLimitOrTransient(e)) {
-                    break
-                }
+                Log.w(TAG, "Free route ${task.name} via ${route.label} failed (HTTP ${status ?: "-"}): ${e.message}")
             }
-        }
-
-        if (builtInBlock != null && cfg.autoFallbackToBuiltIn && isFirebaseInitialized()) {
-            try {
-                val res = builtInBlock()
-                _providerFallbackStatus.value = "সেভ করা API Key-র মডেলগুলো ব্যর্থ — Built-in AI ব্যবহার করা হয়েছে।"
-                return res
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (isFirebaseAppCheckOrInitError(e)) throw (lastError ?: e)
-                throw e
+        ) { route ->
+            val text = when (route.provider) {
+                SmartProvider.GOOGLE_AI_STUDIO_BYOK -> ByokRestClient.generateWithGoogleGemini(
+                    apiKey = geminiKey,
+                    modelId = route.modelId,
+                    systemInstruction = systemInstruction,
+                    prompt = prompt,
+                    temperature = temperature,
+                    maxOutputTokens = maxOutputTokens,
+                    disableThinking = disableThinking,
+                    expectJson = expectJson,
+                    imageJpegBase64 = imageB64
+                )
+                SmartProvider.FIREBASE_BUILT_IN -> builtInBlock?.invoke()
+                    ?: throw IllegalStateException("Built-in AI is not available.")
             }
+            if (text.isBlank()) throw IllegalStateException("Empty response from ${route.label}")
+            clearTextModelCooldown(route.label)
+            text
         }
-        throw lastError ?: IllegalStateException("AI request failed on all available models.")
+        _providerFallbackStatus.value = if (result.failures.isEmpty()) {
+            null
+        } else {
+            "প্রধান মডেল ব্যস্ত (কোটা/এরর) — স্বয়ংক্রিয়ভাবে ${result.route.label}-এ সুইচ করা হয়েছে।"
+        }
+        return result.value
     }
 
     /**
@@ -1165,7 +1133,7 @@ class BoiPokaAiRepository(
         expectJson: Boolean = false,
         imageBitmap: Bitmap? = null,
         disableThinking: Boolean = false,
-        task: AiTask = AiTask.GENERAL,
+        task: SmartTask = SmartTask.GENERAL,
         builtInBlock: suspend () -> String
     ): String {
         runTaskRoutesOrNull(
@@ -1610,7 +1578,7 @@ class BoiPokaAiRepository(
     ): String {
         if (!forceBuiltInFallback) {
             runTaskRoutesOrNull(
-                task = AiTask.PDF_CONVERT,
+                task = SmartTask.PDF_CONVERTER,
                 systemInstruction = systemInstructionOverride,
                 prompt = prompt,
                 temperature = 0.28f,
@@ -1734,14 +1702,17 @@ class BoiPokaAiRepository(
     }
 
     /**
-     * General-purpose long-form AI call for the 2-Pass Full Book Summary Engine.
-     * Routes cleanly through the user's active BYOK provider (Google Gemini / OpenRouter)
-     * or Built-in Firebase AI Logic with automatic fallback.
+     * Paid OpenRouter summary-model routing was removed (100% free-tier policy), so the paid-model selector
+     * and cost estimate in the Summary UI are always hidden.
      */
-    /** True when an OpenRouter BYOK key is saved, i.e. the v15.1 Summary Engine model selector can route. */
-    fun hasOpenRouterKeyForSummary(): Boolean =
-        byokStore?.getDecryptedOpenRouterKey()?.trim()?.isNotBlank() == true
+    fun hasOpenRouterKeyForSummary(): Boolean = false
 
+    /**
+     * Free-tier long-form AI call for the 2-Pass Full Book Summary Engine.
+     * Primary: Firebase Built-in AI `gemini-4-hydrogen`. Fallback (Firebase failed / rate-limited): the user's
+     * BYOK Gemini key via `gemini-3.8-flash` -> `gemini-3.5-flash-lite` (see [SmartTaskRouter]).
+     * [options] is accepted for source compatibility but ignored (it only carried OpenRouter slugs).
+     */
     suspend fun generateFullBookSummaryCall(
         systemInstruction: String,
         prompt: String,
@@ -1754,20 +1725,14 @@ class BoiPokaAiRepository(
         val store = byokStore
         val cfg = store?.currentConfig()
 
-        // Task routing for the Summary Engine: OpenRouter key -> selected model (default Claude Sonnet 5.5),
-        // Google key only -> Gemini 4 Hydrogen, both keys -> best model first then cross-provider failover.
+        // Free-tier Summary pipeline: Firebase gemini-4-hydrogen first, then BYOK Flash -> Flash-Lite.
         runTaskRoutesOrNull(
-            task = AiTask.SUMMARY,
+            task = SmartTask.SUMMARY,
             systemInstruction = systemInstruction,
             prompt = prompt,
             temperature = temperature,
             maxOutputTokens = maxOutputTokens,
             disableThinking = !preferDeepStandardModel,
-            preferredSummarySlug = options?.modelSlug,
-            preferFast = !preferDeepStandardModel,
-            cacheStaticPrefix = options?.cacheStaticPrefix == true,
-            lowReasoning = options?.fastThinking ?: false,
-            openRouterMaxTokensCap = 16384,
             builtInBlock = {
                 runBuiltInSummaryModelCall(systemInstruction, prompt, preferDeepStandardModel, temperature, maxOutputTokens)
             }
@@ -1782,33 +1747,7 @@ class BoiPokaAiRepository(
             return routed
         }
 
-        // v15.1: Summary Engine Model Selector — route through the active OpenRouter key with the exact
-        // selected slug, optional prompt-cache marker on the static system prefix, and low-reasoning mode.
-        // Errors (429/5xx/400/404) propagate so the engine's chapter-level backoff retries only that call.
-        if (options != null && store != null) {
-            val orKey = store.getDecryptedOpenRouterKey().trim()
-            if (orKey.isNotBlank()) {
-                val routed = ByokRestClient.generateWithOpenRouter(
-                    apiKey = orKey,
-                    modelId = options.modelSlug,
-                    systemInstruction = systemInstruction,
-                    prompt = prompt,
-                    temperature = temperature,
-                    maxOutputTokens = maxOutputTokens.coerceAtMost(16384),
-                    cacheSystemPrefix = options.cacheStaticPrefix,
-                    lowReasoning = options.fastThinking
-                )
-                _providerFallbackStatus.value = null
-                val routedElapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                _perfMetrics.update {
-                    it.copy(
-                        totalAiCalls = it.totalAiCalls + 1,
-                        lastTranslationMs = routedElapsed
-                    )
-                }
-                return routed
-            }
-        }
+        // Legacy path: reached only when auto-routing is OFF or there is no BYOK Gemini key.
         val output: String = if (store != null && cfg != null && cfg.isCustomProviderActive) {
             try {
                 when (cfg.mode) {
@@ -2237,7 +2176,7 @@ class BoiPokaAiRepository(
             val byokSystem = buildLiterarySystemInstruction() +
                 "\nReturn ONLY valid JSON with keys: englishExcerpt (string), banglaTranslation (string), literaryNotes (string), keyVocabulary (array of {word, partOfSpeech, banglaMeaning, literaryNote, contextSentence, pronunciation})."
             val rawJson = runViaActiveProvider(
-                task = AiTask.TRANSLATION,
+                task = SmartTask.TRANSLATION,
                 systemInstruction = byokSystem,
                 prompt = prompt,
                 temperature = 0.25f,
@@ -2480,7 +2419,7 @@ class BoiPokaAiRepository(
             val byokSystem = buildLiterarySystemInstruction() +
                 "\nReturn ONLY valid JSON with keys: banglaTranslation (string), literaryNotes (string), keyVocabulary (array of {word, partOfSpeech, banglaMeaning, literaryNote, contextSentence, pronunciation})."
             val rawJson = runViaActiveProvider(
-                task = AiTask.TRANSLATION,
+                task = SmartTask.TRANSLATION,
                 systemInstruction = byokSystem,
                 prompt = prompt,
                 temperature = 0.25f,
@@ -2862,7 +2801,7 @@ class BoiPokaAiRepository(
         return try {
             val emittedSentences = mutableListOf<String>()
             val fullTranslation = runViaActiveProvider(
-                task = AiTask.TRANSLATION,
+                task = SmartTask.TRANSLATION,
                 systemInstruction = buildLiterarySystemInstruction(),
                 prompt = prompt,
                 temperature = 0.25f,
@@ -2997,7 +2936,7 @@ class BoiPokaAiRepository(
         return try {
             val alignedPairs = mutableListOf<Pair<Int, String>>()
             val rawOrClean = runViaActiveProvider(
-                task = AiTask.TRANSLATION,
+                task = SmartTask.TRANSLATION,
                 systemInstruction = buildLiterarySystemInstruction(),
                 prompt = prompt,
                 temperature = 0.2f,

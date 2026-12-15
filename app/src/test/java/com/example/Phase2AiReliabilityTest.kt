@@ -101,6 +101,7 @@ class Phase2AiReliabilityTest {
         assertTrue(AiModelConstants.GEMINI_BUILT_IN_FALLBACK_CHAIN.contains(AiModelConstants.MODEL_GEMINI_FLASH))
         assertTrue(AiModelConstants.GEMINI_BUILT_IN_FALLBACK_CHAIN.contains(AiModelConstants.MODEL_GEMINI_LITE))
         assertTrue(AiModelConstants.GEMINI_BYOK_404_FALLBACK_MODELS.contains(AiModelConstants.MODEL_GEMINI_LITE))
+        assertFalse(AiModelConstants.GEMINI_BYOK_404_FALLBACK_MODELS.contains(AiModelConstants.FIREBASE_HYDROGEN_4))
 
         assertTrue(repo.isModelUnavailableError(RuntimeException("HTTP 404: models/gemini-4-hydrogen is not found")))
         assertTrue(repo.isModelUnavailableError(RuntimeException("NOT_FOUND: model does not exist")))
