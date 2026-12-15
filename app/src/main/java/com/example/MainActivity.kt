@@ -12,20 +12,29 @@ import androidx.activity.enableEdgeToEdge
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
-import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Style
 import androidx.compose.material.icons.filled.Translate
-import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Style
 import androidx.compose.material.icons.outlined.Translate
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -34,8 +43,10 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -123,8 +134,8 @@ private val topLevelTabs = listOf(
     TopLevelTab(
         route = ROUTE_SYNC,
         labelRes = R.string.nav_sync,
-        selectedIcon = Icons.Default.Cloud,
-        unselectedIcon = Icons.Outlined.Cloud,
+        selectedIcon = Icons.Default.Tune,
+        unselectedIcon = Icons.Outlined.Tune,
         testTag = "nav_tab_sync"
     )
 )
@@ -418,12 +429,13 @@ fun BoiPokaStudioApp(
                         if (showPrimaryChrome && !useNavigationRail) {
                             Column {
                                 HorizontalDivider(
-                                    thickness = 1.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f)
+                                    thickness = 0.8.dp,
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
                                 )
                                 NavigationBar(
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                    tonalElevation = 0.dp
+                                    tonalElevation = 0.dp,
+                                    modifier = Modifier.height(74.dp)
                                 ) {
                                     topLevelTabs.forEach { tab ->
                                         val selected = currentRoute == tab.route
@@ -434,7 +446,7 @@ fun BoiPokaStudioApp(
                                             colors = NavigationBarItemDefaults.colors(
                                                 selectedIconColor = MaterialTheme.colorScheme.primary,
                                                 selectedTextColor = MaterialTheme.colorScheme.primary,
-                                                indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
+                                                indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
                                                 unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
                                             ),
@@ -444,7 +456,15 @@ fun BoiPokaStudioApp(
                                                     contentDescription = tabLabel
                                                 )
                                             },
-                                            label = { Text(tabLabel) },
+                                            label = {
+                                                Text(
+                                                    text = tabLabel,
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                                    ),
+                                                    maxLines = 1
+                                                )
+                                            },
                                             modifier = Modifier.testTag(tab.testTag)
                                         )
                                     }
@@ -459,29 +479,65 @@ fun BoiPokaStudioApp(
                             .padding(innerPadding)
                     ) {
                         if (showPrimaryChrome && useNavigationRail) {
-                            NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
+                            NavigationRail(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                                 topLevelTabs.forEach { tab ->
                                     val selected = currentRoute == tab.route
                                     val tabLabel = tabLabelForRoute(tab.route, tab.labelRes)
                                     NavigationRailItem(
                                         selected = selected,
                                         onClick = { navigateTopLevel(tab.route) },
+                                        colors = NavigationRailItemDefaults.colors(
+                                            selectedIconColor = MaterialTheme.colorScheme.primary,
+                                            selectedTextColor = MaterialTheme.colorScheme.primary,
+                                            indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                        ),
                                         icon = {
                                             Icon(
                                                 imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
                                                 contentDescription = tabLabel
                                             )
                                         },
-                                        label = { Text(tabLabel) },
+                                        label = {
+                                            Text(
+                                                text = tabLabel,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                            )
+                                        },
                                         modifier = Modifier.testTag(tab.testTag)
                                     )
                                 }
                             }
                         }
 
+                    val reduceMotion = prefs.reduceAnimations
                     NavHost(
                         navController = navController,
                         startDestination = ROUTE_LIBRARY,
+                        enterTransition = {
+                            if (reduceMotion) EnterTransition.None
+                            else if (targetState.destination.route == ROUTE_READER) {
+                                fadeIn(tween(240)) + slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 8 }
+                            } else {
+                                fadeIn(tween(180))
+                            }
+                        },
+                        exitTransition = {
+                            if (reduceMotion) ExitTransition.None
+                            else if (initialState.destination.route == ROUTE_READER) {
+                                fadeOut(tween(200)) + slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { it / 8 }
+                            } else {
+                                fadeOut(tween(150))
+                            }
+                        },
+                        popEnterTransition = {
+                            if (reduceMotion) EnterTransition.None else fadeIn(tween(190))
+                        },
+                        popExitTransition = {
+                            if (reduceMotion) ExitTransition.None
+                            else fadeOut(tween(200)) + slideOutHorizontally(tween(230, easing = FastOutSlowInEasing)) { it / 8 }
+                        },
                         modifier = Modifier.weight(1f)
                     ) {
                         composable(ROUTE_LIBRARY) {

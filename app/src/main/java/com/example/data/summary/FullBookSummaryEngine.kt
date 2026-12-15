@@ -648,12 +648,17 @@ class FullBookSummaryEngine(
                         "Chapter ${idx + 1} (Pages ${secSpec.startPage}–${secSpec.endPage})"
                     }
                 )
+                val cappedStory = enforceSectionUnitCap(
+                    story = parsed.story,
+                    targetUnits = targetUnits,
+                    profile = budgetPlan.profile
+                )
                 return SummarySectionOutput(
                     sectionId = secSpec.sectionId,
                     startPage = secSpec.startPage,
                     endPage = secSpec.endPage,
                     title = parsed.title,
-                    story = parsed.story,
+                    story = cappedStory,
                     memory = parsed.memory,
                     importanceWeight = secSpec.importanceWeight
                 )
@@ -698,7 +703,7 @@ class FullBookSummaryEngine(
                 e is ByokApiException && e.httpStatusCode in listOf(400, 404)
             val friendlyMsg = when {
                 isModelSlugIssue ->
-                    "নির্বাচিত Summary মডেলের ID OpenRouter-এ পাওয়া যায়নি (HTTP ${(e as ByokApiException).httpStatusCode})। Account → Summary Engine Model থেকে \"Sync OpenRouter Models\" চাপুন বা Custom Model ID ঠিক করুন। তৈরি হওয়া অধ্যায়গুলো নিরাপদ আছে।"
+                    "নির্বাচিত Summary মডেলের ID OpenRouter-এ পাওয়া যায়নি (HTTP ${e.httpStatusCode})। Account → Summary Engine Model থেকে \"Sync OpenRouter Models\" চাপুন বা Custom Model ID ঠিক করুন। তৈরি হওয়া অধ্যায়গুলো নিরাপদ আছে।"
                 isKeyOrQuotaIssue ->
                     "AI কোটা শেষ বা API Key সমস্যা হয়েছে। আপনার তৈরি হওয়া অধ্যায়গুলো নিরাপদ আছে — Account → BYOK থেকে কী বদলে বা একটু পরে Resume করুন।"
                 rawLocalized.equals("Something unexpected happened.", ignoreCase = true) || rawLocalized.isBlank() ->
@@ -1305,9 +1310,9 @@ class FullBookSummaryEngine(
             val staticToneBlock = bookToneHint.ifBlank { "engaging literary voice matching the source" }
             val culturalRule = SummaryLanguageConfig.nativeCulturalStyleDirective(targetLanguage)
             val unitInstruction = if (profile.unitType == SummaryUnitType.CHARACTERS) {
-                "Strictly honor the requested CHARACTER count budget (excluding spaces), NOT word count."
+                "Strictly honor the requested CHARACTER count budget (excluding spaces) as a HARD UPPER CAP so the entire book summary never exceeds ${SummaryLanguageConfig.MAX_SUMMARY_PAGES} pages."
             } else {
-                "Strictly honor the requested WORD count budget."
+                "Strictly honor the requested WORD count budget as a HARD UPPER CAP so the entire book summary never exceeds ${SummaryLanguageConfig.MAX_SUMMARY_PAGES} pages."
             }
             val banglaPrecisionGuards = if (LanguageRegistry.canonicalize(targetLanguage) == "bn") {
                 """
@@ -1440,7 +1445,7 @@ class FullBookSummaryEngine(
                 Book: "$bookTitle" by $author
                 Section $sectionNumber of $totalSections (Original Pages [Page ${section.startPage}]–[Page ${section.endPage}] of ${blueprint.totalPages})$finalSectionDirective
                 Target Language: $langLabel
-                Target Length: ~$targetUnits $unitLabel (importanceWeight=${section.importanceWeight}/5)
+                Target Length: ~$targetUnits $unitLabel (HARD MAXIMUM CAP: $targetUnits $unitLabel — keep prose tight and NEVER exceed this limit so total book summary stays <= ${SummaryLanguageConfig.MAX_SUMMARY_PAGES} pages; importanceWeight=${section.importanceWeight}/5)
                 Emotional Palette: ${blueprint.bookDna.emotionalPalette.joinToString(", ").ifBlank { "nuanced human drama" }}
                 Section Tone: ${section.tone}
                 Narrative Voice: ${blueprint.bookDna.narrativeVoice.ifBlank { "engaging third-person literary" }}
@@ -1532,6 +1537,53 @@ class FullBookSummaryEngine(
                 story = parsedStory.ifBlank { fallbackTitle },
                 memory = parsedMemory.take(1200)
             )
+        }
+
+        /**
+         * Ensures an individual section's prose never overshoots its allocated unit budget so the
+         * combined full-book summary strictly stays within the 15-page book-wise ceiling.
+         * Trims cleanly at the last complete sentence boundary whenever possible.
+         */
+        internal fun enforceSectionUnitCap(
+            story: String,
+            targetUnits: Int,
+            profile: ScriptBudgetProfile
+        ): String {
+            val clean = story.trim()
+            if (clean.isEmpty() || targetUnits <= 0) return clean
+            val currentUnits = SummaryLanguageConfig.countNarrativeUnits(clean, profile)
+            if (currentUnits <= targetUnits) return clean
+
+            val sentenceEndChars = charArrayOf('।', '.', '!', '?', '。', '！', '？', '؟')
+            val cutCandidate = if (profile.unitType == SummaryUnitType.CHARACTERS) {
+                var nonSpace = 0
+                var cutIdx = clean.length
+                for (i in clean.indices) {
+                    if (!clean[i].isWhitespace()) {
+                        nonSpace++
+                        if (nonSpace > targetUnits) {
+                            cutIdx = i
+                            break
+                        }
+                    }
+                }
+                clean.substring(0, cutIdx)
+            } else {
+                val wordMatches = Regex("\\S+").findAll(clean).toList()
+                if (wordMatches.size <= targetUnits) return clean
+                val cutIdx = wordMatches[targetUnits - 1].range.last + 1
+                clean.substring(0, cutIdx)
+            }
+
+            val minBoundaryFloor = (cutCandidate.length * 0.68).toInt()
+            val lastSentenceEnd = cutCandidate.lastIndexOfAny(sentenceEndChars)
+            return if (lastSentenceEnd >= minBoundaryFloor) {
+                cutCandidate.substring(0, lastSentenceEnd + 1).trim()
+            } else {
+                val trimmed = cutCandidate.trimEnd(',', ';', ':', '—', '-', ' ')
+                val terminal = if (profile.canonicalTag.startsWith("bn") || profile.canonicalTag.startsWith("hi")) "।" else "."
+                if (trimmed.isNotEmpty() && trimmed.last() !in sentenceEndChars) "$trimmed$terminal" else trimmed
+            }
         }
 
         internal fun parseGlossaryMap(obj: JSONObject?): Map<String, String> {

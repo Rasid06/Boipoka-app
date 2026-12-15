@@ -590,7 +590,8 @@ class SummaryStorage(context: Context) {
             requestedTargetLanguage = root.optString("requestedTargetLanguage", SummaryLanguageConfig.DEFAULT_TARGET_LANGUAGE),
             resolvedTargetLanguage = root.optString("resolvedTargetLanguage", SummaryLanguageConfig.DEFAULT_TARGET_LANGUAGE),
             depthPreset = SummaryDepthPreset.fromId(root.optString("depthPreset")),
-            targetPages = root.optInt("targetPages", 10).coerceAtLeast(5),
+            targetPages = root.optInt("targetPages", 10)
+                .coerceIn(SummaryLanguageConfig.MIN_SUMMARY_PAGES, SummaryLanguageConfig.MAX_SUMMARY_PAGES),
             genre = BookPrimaryGenre.fromId(root.optString("genre")),
             emotionalPalette = palette,
             totalSections = root.optInt("totalSections", sections.size).coerceAtLeast(1),

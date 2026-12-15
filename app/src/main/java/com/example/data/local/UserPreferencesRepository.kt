@@ -33,6 +33,7 @@ data class UserStudyPreferences(
     val dailyGoal: Int = 20,
     val lastSyncedAtMillis: Long = 0L,
     val readerPaperMode: String = "night", // "paper" | "sepia" | "night"
+    val pdfPageTurnMode: String = "scroll", // "scroll" (continuous vertical) | "flip" (realistic book page curl)
     // BoiPoka Studio v13 multilingual & AI translation preferences
     val sourceLanguage: String = "auto",
     val sourceVariant: String = "",
@@ -89,6 +90,7 @@ class UserPreferencesRepository(private val context: Context) {
         val DAILY_GOAL = intPreferencesKey("daily_goal")
         val LAST_SYNCED_AT = longPreferencesKey("last_synced_at")
         val READER_PAPER_MODE = stringPreferencesKey("reader_paper_mode")
+        val PDF_PAGE_TURN_MODE = stringPreferencesKey("pdf_page_turn_mode")
         val SOURCE_LANGUAGE = stringPreferencesKey("source_language")
         val SOURCE_VARIANT = stringPreferencesKey("source_variant")
         val TARGET_LANGUAGE = stringPreferencesKey("target_language")
@@ -159,6 +161,9 @@ class UserPreferencesRepository(private val context: Context) {
             dailyGoal = prefs[Keys.DAILY_GOAL] ?: 20,
             lastSyncedAtMillis = prefs[Keys.LAST_SYNCED_AT] ?: 0L,
             readerPaperMode = prefs[Keys.READER_PAPER_MODE] ?: "night",
+            pdfPageTurnMode = (prefs[Keys.PDF_PAGE_TURN_MODE] ?: "scroll").let {
+                if (it in setOf("scroll", "flip")) it else "scroll"
+            },
             sourceLanguage = prefs[Keys.SOURCE_LANGUAGE] ?: "auto",
             sourceVariant = prefs[Keys.SOURCE_VARIANT] ?: "",
             targetLanguage = prefs[Keys.TARGET_LANGUAGE] ?: "bn",
@@ -282,6 +287,11 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setReaderPaperMode(mode: String) {
         context.boipokaDataStore.edit { it[Keys.READER_PAPER_MODE] = mode }
+    }
+
+    suspend fun setPdfPageTurnMode(mode: String) {
+        val normalized = if (mode in setOf("scroll", "flip")) mode else "scroll"
+        context.boipokaDataStore.edit { it[Keys.PDF_PAGE_TURN_MODE] = normalized }
     }
 
     suspend fun setSourceLanguage(langId: String, variant: String = "") {

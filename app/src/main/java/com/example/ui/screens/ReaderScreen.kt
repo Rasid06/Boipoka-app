@@ -6,8 +6,12 @@ import android.content.ContextWrapper
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
@@ -31,10 +35,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
@@ -205,6 +211,26 @@ fun ReaderScreen(
     val bookmarkedPages = book?.bookmarkedPageList().orEmpty()
     val isBookmarked = currentPage in bookmarkedPages
     val totalPages = (pdfSession?.pageCount ?: epubSession?.pageCount ?: book?.totalPages ?: 1).coerceAtLeast(1)
+    val pdfPageTurnMode = preferences.pdfPageTurnMode
+    val isPdfPageFlipMode = epubSession == null && pdfPageTurnMode == "flip"
+    val pagerState = rememberPagerState(
+        initialPage = currentPage.coerceIn(0, (totalPages - 1).coerceAtLeast(0)),
+        pageCount = { totalPages.coerceAtLeast(1) }
+    )
+
+    // Keep Scroll and Page Flip positions seamlessly aligned whenever the user switches mode live
+    LaunchedEffect(isPdfPageFlipMode) {
+        val targetIdx = currentPage.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+        if (isPdfPageFlipMode) {
+            if (pagerState.currentPage != targetIdx) {
+                pagerState.scrollToPage(targetIdx)
+            }
+        } else if (pdfSession != null || epubSession != null) {
+            if (lazyListState.firstVisibleItemIndex != targetIdx) {
+                lazyListState.scrollToItem(targetIdx)
+            }
+        }
+    }
     val resolvedTarget = LanguageRegistry.resolveSelectionTag(targetLanguage, targetVariant)
     val resolvedSource = LanguageRegistry.resolveSelectionTag(sourceLanguage, sourceVariant)
 
@@ -314,15 +340,28 @@ fun ReaderScreen(
         }
     }
 
-    // Scroll LazyColumn whenever goToPage() or initial resume fires
-    LaunchedEffect(scrollToPageEvent, pdfSession, epubSession) {
+    // Scroll LazyColumn or animate Page-Flip Pager whenever goToPage() or initial resume fires
+    LaunchedEffect(scrollToPageEvent, pdfSession, epubSession, isPdfPageFlipMode) {
         val target = scrollToPageEvent?.first ?: return@LaunchedEffect
         if (pdfSession == null && epubSession == null) return@LaunchedEffect
         val clamped = target.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
-        if (abs(lazyListState.firstVisibleItemIndex - clamped) <= 3) {
-            lazyListState.animateScrollToItem(clamped)
+        if (isPdfPageFlipMode) {
+            if (pagerState.currentPage != clamped) {
+                if (abs(pagerState.currentPage - clamped) <= 2 && !preferences.reduceAnimations) {
+                    pagerState.animateScrollToPage(
+                        page = clamped,
+                        animationSpec = tween(durationMillis = 460, easing = FastOutSlowInEasing)
+                    )
+                } else {
+                    pagerState.scrollToPage(clamped)
+                }
+            }
         } else {
-            lazyListState.scrollToItem(clamped)
+            if (abs(lazyListState.firstVisibleItemIndex - clamped) <= 3) {
+                lazyListState.animateScrollToItem(clamped)
+            } else {
+                lazyListState.scrollToItem(clamped)
+            }
         }
     }
 
@@ -409,6 +448,34 @@ fun ReaderScreen(
                                     else -> showTopChrome = !showTopChrome
                                 }
                             },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else if (isPdfPageFlipMode) {
+                        PageFlipPdfCanvas(
+                            session = pdfSession,
+                            totalPages = totalPages,
+                            pagerState = pagerState,
+                            zoomScale = zoomScale,
+                            paperMode = paperMode,
+                            tapTranslateEnabled = tapTranslateEnabled,
+                            activeSelection = activePdfSelection,
+                            savedWordsForBook = savedWords,
+                            activeReadAlongPageIndex = if (readAlongState.active) readAlongState.pageIndex else null,
+                            activeReadAlongSentenceIndex = readAlongState.activePdfSentenceIndex,
+                            onZoomChange = { zoomScale = it },
+                            onVisiblePageChanged = viewModel::onVisiblePageChanged,
+                            onSelectionCommitted = {
+                                showBottomToolsPopover = false
+                                viewModel.onPdfSelectionCommitted(it)
+                            },
+                            onEmptyAreaTapped = {
+                                when {
+                                    showFloatingLookup -> viewModel.dismissFloatingLookup()
+                                    showBottomToolsPopover -> showBottomToolsPopover = false
+                                    else -> showTopChrome = !showTopChrome
+                                }
+                            },
+                            onRenderTimeMs = { /* tracked inside session/manager */ },
                             modifier = Modifier.fillMaxSize()
                         )
                     } else {
@@ -936,6 +1003,33 @@ fun ReaderScreen(
                                     modifier = Modifier.testTag("reader_split_view_button")
                                 )
                             }
+                            if (epubSession == null) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (isPdfPageFlipMode) "Page Mode: ফ্লিপ → স্ক্রল"
+                                            else "Page Mode: স্ক্রল → পেজ ফ্লিপ",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.MenuBook,
+                                            contentDescription = null,
+                                            tint = if (isPdfPageFlipMode) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        val nextMode = if (isPdfPageFlipMode) "scroll" else "flip"
+                                        if (nextMode == "flip") autoScrollEnabled = false
+                                        viewModel.setPdfPageTurnMode(nextMode)
+                                    },
+                                    modifier = Modifier.testTag("reader_page_turn_mode_button")
+                                )
+                            }
                             DropdownMenuItem(
                                 text = {
                                     Text(
@@ -1281,11 +1375,16 @@ fun ReaderScreen(
                     onToggleKeepScreenOn = viewModel::setKeepScreenOn,
                     onToggleAutoPreTranslate = viewModel::setAutoPreTranslateNextPage,
                     autoScrollEnabled = autoScrollEnabled,
-                    onToggleAutoScroll = { enabled ->
+                    onToggleAutoScroll = if (isPdfPageFlipMode) null else { enabled ->
                         autoScrollEnabled = enabled
                         autoScrollPaused = false
                         if (enabled) showComfortSheet = false
-                    }
+                    },
+                    pdfPageTurnMode = pdfPageTurnMode,
+                    onSelectPdfPageTurnMode = if (epubSession == null) { mode ->
+                        if (mode == "flip") autoScrollEnabled = false
+                        viewModel.setPdfPageTurnMode(mode)
+                    } else null
                 )
             }
         }

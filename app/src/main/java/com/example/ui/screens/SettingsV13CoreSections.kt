@@ -891,6 +891,14 @@ internal fun ReadingPreferencesSectionContent(
     )
 
     SettingsChipGroup(
+        title = "PDF Page Turn & Flip Animation (পাতা উল্টানোর ধরন)",
+        options = listOf("scroll" to "Continuous Scroll (স্ক্রল)", "flip" to "Page Flip (পাতা উল্টানো)"),
+        selectedKey = prefs.pdfPageTurnMode,
+        onSelect = viewModel::updatePdfPageTurnMode,
+        testTagPrefix = "pref_page_turn_"
+    )
+
+    SettingsChipGroup(
         title = "Reader Page Background",
         options = listOf("night" to "Night Ink", "sepia" to "Warm Sepia", "paper" to "Ivory Paper"),
         selectedKey = prefs.readerPaperMode,

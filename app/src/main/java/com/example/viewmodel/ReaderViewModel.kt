@@ -673,6 +673,11 @@ class ReaderViewModel(
         setReaderPaperMode(next)
     }
 
+    fun setPdfPageTurnMode(mode: String) {
+        val normalized = if (mode in setOf("scroll", "flip")) mode else "scroll"
+        viewModelScope.launch { preferencesRepository.setPdfPageTurnMode(normalized) }
+    }
+
     fun toggleBookmark() {
         val currentBook = book.value ?: return
         val page = _currentPage.value

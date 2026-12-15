@@ -72,6 +72,8 @@ object SummaryLanguageConfig {
 
     const val DEFAULT_TARGET_LANGUAGE = "bn"
     const val SAME_AS_BOOK = "same_as_book"
+    const val MIN_SUMMARY_PAGES = 3
+    const val MAX_SUMMARY_PAGES = 15
 
     private val CJK_BASE_CODES = setOf("zh", "ja")
     private val KOREAN_BASE_CODES = setOf("ko")
@@ -79,19 +81,26 @@ object SummaryLanguageConfig {
     private val INDIC_BASE_CODES = setOf("bn", "hi", "ta", "te", "mr", "gu", "ne", "pa", "kn", "ml", "or", "as", "si")
 
     /**
-     * Exact proportional target page formula:
-     * `clamp(5, 85, round(0.63 * totalPages^0.7 * depthMultiplier))`
+     * Book-wise capped target page formula (strictly <= [MAX_SUMMARY_PAGES] = 15 pages for ANY book):
+     * Scales smoothly with book length while differentiating Quick, Novel Edition, and Deep presets,
+     * and enforces a hard 15-page ceiling even on 500–2000+ page books.
      *
-     * Verified outputs at Novel Edition (1.0x):
-     * - 100p -> 16p
-     * - 250p -> 30p
-     * - 500p -> 49p
-     * - 800p -> 68p
+     * Verified outputs (Quick / Novel Edition / Deep):
+     * - 10p   -> 3p / 4p / 5p
+     * - 100p  -> 4p / 8p / 11p
+     * - 250p  -> 6p / 12p / 15p
+     * - 500p  -> 9p / 14p / 15p
+     * - 800p+ -> 10p / 14p / 15p (never exceeds 15 pages)
      */
     fun calculateTargetPages(totalPages: Int, depth: SummaryDepthPreset = SummaryDepthPreset.NOVEL_EDITION): Int {
         val safePages = totalPages.coerceAtLeast(1)
-        val raw = 0.63 * safePages.toDouble().pow(0.7) * depth.multiplier
-        return raw.roundToInt().coerceIn(5, 85)
+        val raw = 1.15 * safePages.toDouble().pow(0.42) * depth.multiplier
+        val (minCap, maxCap) = when (depth) {
+            SummaryDepthPreset.QUICK -> MIN_SUMMARY_PAGES to 10
+            SummaryDepthPreset.NOVEL_EDITION -> 4 to 14
+            SummaryDepthPreset.DEEP -> 5 to MAX_SUMMARY_PAGES
+        }
+        return raw.roundToInt().coerceIn(minCap, maxCap).coerceAtMost(MAX_SUMMARY_PAGES)
     }
 
     /**
@@ -211,8 +220,9 @@ object SummaryLanguageConfig {
 
     /**
      * Distributes [totalTargetUnits] proportionally across sections by `importanceWeight` (1..5),
-     * clamping each section cleanly between [ScriptBudgetProfile.minSectionUnits] and
-     * [ScriptBudgetProfile.maxSectionUnits] (320..1100 words, or 570..1950 CJK chars).
+     * guaranteeing the sum across all sections NEVER exceeds the book-wise 15-page unit ceiling
+     * (`MAX_SUMMARY_PAGES * profile.unitsPerPage`) or [totalTargetUnits], even on 500–1000+ page books
+     * with 30–65 sections.
      */
     fun allocateSectionBudgets(
         weights: List<Int>,
@@ -220,12 +230,54 @@ object SummaryLanguageConfig {
         profile: ScriptBudgetProfile
     ): List<Int> {
         if (weights.isEmpty()) return emptyList()
+        val maxBookUnits = MAX_SUMMARY_PAGES * profile.unitsPerPage
+        val effectiveTotal = totalTargetUnits.coerceIn(weights.size * 30, maxBookUnits)
         val clampedWeights = weights.map { it.coerceIn(1, 5) }
         val totalWeight = clampedWeights.sum().coerceAtLeast(1).toDouble()
-        return clampedWeights.map { weight ->
-            val share = (totalTargetUnits.toDouble() * (weight.toDouble() / totalWeight)).roundToInt()
-            share.coerceIn(profile.minSectionUnits, profile.maxSectionUnits)
+
+        val canHonorStandardFloor = weights.size * profile.minSectionUnits <= effectiveTotal
+        val floorUnits = if (canHonorStandardFloor) {
+            profile.minSectionUnits
+        } else {
+            (effectiveTotal / (weights.size * 2)).coerceAtLeast(35)
         }
+        val ceilUnits = profile.maxSectionUnits.coerceAtLeast(floorUnits)
+
+        val budgets = clampedWeights.map { weight ->
+            val share = (effectiveTotal.toDouble() * (weight.toDouble() / totalWeight)).roundToInt()
+            share.coerceIn(floorUnits, ceilUnits)
+        }.toMutableList()
+
+        // If floor/ceiling clamping pushed the sum above effectiveTotal, scale excess down cleanly
+        // so total book output never exceeds the 15-page book-wise cap.
+        val currentSum = budgets.sum()
+        if (currentSum > effectiveTotal) {
+            val excess = currentSum - effectiveTotal
+            val reducible = budgets.sumOf { (it - floorUnits).coerceAtLeast(0) }
+            if (reducible > 0) {
+                var remainingToTrim = excess
+                for (i in budgets.indices) {
+                    val room = (budgets[i] - floorUnits).coerceAtLeast(0)
+                    if (room > 0) {
+                        val cut = ((excess.toDouble() * room.toDouble() / reducible.toDouble()).roundToInt())
+                            .coerceAtMost(room)
+                            .coerceAtMost(remainingToTrim)
+                        budgets[i] -= cut
+                        remainingToTrim -= cut
+                    }
+                }
+                var idx = budgets.lastIndex
+                while (remainingToTrim > 0 && idx >= 0) {
+                    if (budgets[idx] > floorUnits) {
+                        val step = minOf(budgets[idx] - floorUnits, remainingToTrim)
+                        budgets[idx] -= step
+                        remainingToTrim -= step
+                    }
+                    idx--
+                }
+            }
+        }
+        return budgets
     }
 
     fun formatEstimatePreview(
@@ -240,7 +292,7 @@ object SummaryLanguageConfig {
             val entry = LanguageRegistry.getEntry(targetLanguage)
             if (entry?.id == "bn") "বাংলা" else entry?.let { "${it.englishName} (${it.nativeName})" } ?: targetLanguage
         }
-        return "${plan.totalBookPages} পৃষ্ঠার বই → ~${plan.targetPages} পৃষ্ঠার পূর্ণাঙ্গ গল্পের সামারি ($langLabel)"
+        return "${plan.totalBookPages} পৃষ্ঠার বই → ~${plan.targetPages} পৃষ্ঠার পূর্ণাঙ্গ সামারি ($langLabel • সর্বোচ্চ $MAX_SUMMARY_PAGES পৃষ্ঠা)"
     }
 
     fun estimateReadingMinutesForText(text: String, targetLanguage: String): Int {

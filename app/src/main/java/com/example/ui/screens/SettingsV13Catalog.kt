@@ -222,6 +222,13 @@ object SettingsV13Catalog {
             titleBn = "টেক্সট অ্যালাইনমেন্ট, প্রস্থ ও পেপার ব্যাকগ্রাউন্ড",
             keywords = listOf("alignment", "justify", "width", "background", "paper", "অ্যালাইনমেন্ট", "প্রস্থ", "ব্যাকগ্রাউন্ড")
         ),
+        SettingsSearchEntry(
+            id = "pdf_page_flip_animation",
+            categoryId = SettingsCategoryId.READING,
+            titleEn = "PDF Page Flip & Scroll Animation",
+            titleBn = "PDF পাতা উল্টানো (Page Flip) ও স্ক্রল অ্যানিমেশন",
+            keywords = listOf("flip", "page flip", "curl", "scroll", "animation", "page turn", "পাতা উল্টানো", "ফ্লিপ", "স্ক্রল", "অ্যানিমেশন")
+        ),
 
         // E. Audio & Voice
         SettingsSearchEntry(

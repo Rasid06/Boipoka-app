@@ -66,7 +66,8 @@ data class ConvertedPageContent(
 data class SummaryPdfMetadata(
     val totalChapters: Int,
     val originalBookPages: Int,
-    val editionLabel: String = ""
+    val editionLabel: String = "",
+    val maxTotalPages: Int = 15
 )
 
 data class GeneratedBanglaPdfResult(
@@ -198,45 +199,84 @@ object BanglaPdfGenerator {
             mkdirs()
         }
 
-        val batches = pages.chunked(BATCH_SOURCE_PAGES)
+        val batches = if (summaryMetadata != null) listOf(pages) else pages.chunked(BATCH_SOURCE_PAGES)
         val batchFiles = mutableListOf<File>()
         var totalRenderedPages = 0
         var usedNativeSuccessfully = true
 
         try {
-            // For Summary PDF exports, render chapter batches first starting at page 2 so we know the
-            // exact total rendered PDF page count (Y = 1 cover + content pages) before drawing the cover page!
-            var runningOutputPageNumber = if (summaryMetadata != null) 2 else 1
-
-            for ((batchIdx, batchPages) in batches.withIndex()) {
-                coroutineContext.ensureActive()
-                val batchFile = File(tempBatchDir, "batch_${batchIdx.toString().padStart(4, '0')}.pdf")
-                val includeCover = summaryMetadata == null && batchIdx == 0
-                val renderedCount = renderBatchWithAndroidPdfDocument(
-                    context = context,
-                    bookTitle = bookTitle,
-                    author = author,
-                    batchPages = batchPages,
-                    layoutMode = layoutMode,
-                    includeCoverPage = includeCover,
-                    totalSourcePages = pages.size,
-                    startPageOneBased = startPageOneBased,
-                    endPageOneBased = endPageOneBased,
-                    engineSummaryLabel = engineSummaryLabel,
-                    sourceLanguage = sourceCanon,
-                    targetLanguage = targetCanon,
-                    startingOutputPageNumber = runningOutputPageNumber,
-                    targetFile = batchFile,
-                    summaryMetadata = summaryMetadata
-                )
-                if (renderedCount <= 0 || !batchFile.exists() || batchFile.length() < 64L) {
-                    usedNativeSuccessfully = false
-                    break
+            if (summaryMetadata != null) {
+                // Book-wise hard page cap for Summary PDFs: 1 cover page + <= (maxTotalPages - 1) content pages
+                val maxContentPages = (summaryMetadata.maxTotalPages - 1).coerceAtLeast(1)
+                val contentFile = File(tempBatchDir, "summary_content.pdf")
+                val scaleSteps = listOf(1.0f, 0.90f, 0.80f, 0.70f, 0.62f)
+                var chosenCount = 0
+                for ((stepIdx, scale) in scaleSteps.withIndex()) {
+                    coroutineContext.ensureActive()
+                    val isFinalAttempt = stepIdx == scaleSteps.lastIndex
+                    val count = renderBatchWithAndroidPdfDocument(
+                        context = context,
+                        bookTitle = bookTitle,
+                        author = author,
+                        batchPages = pages,
+                        layoutMode = layoutMode,
+                        includeCoverPage = false,
+                        totalSourcePages = pages.size,
+                        startPageOneBased = startPageOneBased,
+                        endPageOneBased = endPageOneBased,
+                        engineSummaryLabel = engineSummaryLabel,
+                        sourceLanguage = sourceCanon,
+                        targetLanguage = targetCanon,
+                        startingOutputPageNumber = 2,
+                        targetFile = contentFile,
+                        summaryMetadata = summaryMetadata,
+                        typographyScale = scale,
+                        hardContentPageCap = if (isFinalAttempt) maxContentPages else null
+                    )
+                    if (count <= 0 || !contentFile.exists() || contentFile.length() < 64L) {
+                        usedNativeSuccessfully = false
+                        break
+                    }
+                    chosenCount = count
+                    if (count <= maxContentPages || isFinalAttempt) break
                 }
-                batchFiles.add(batchFile)
-                totalRenderedPages += renderedCount
-                runningOutputPageNumber += renderedCount
-                onBuildProgress(batchIdx + 1, batches.size)
+                if (usedNativeSuccessfully && chosenCount > 0) {
+                    batchFiles.add(contentFile)
+                    totalRenderedPages = chosenCount
+                    onBuildProgress(1, 1)
+                }
+            } else {
+                var runningOutputPageNumber = 1
+                for ((batchIdx, batchPages) in batches.withIndex()) {
+                    coroutineContext.ensureActive()
+                    val batchFile = File(tempBatchDir, "batch_${batchIdx.toString().padStart(4, '0')}.pdf")
+                    val includeCover = batchIdx == 0
+                    val renderedCount = renderBatchWithAndroidPdfDocument(
+                        context = context,
+                        bookTitle = bookTitle,
+                        author = author,
+                        batchPages = batchPages,
+                        layoutMode = layoutMode,
+                        includeCoverPage = includeCover,
+                        totalSourcePages = pages.size,
+                        startPageOneBased = startPageOneBased,
+                        endPageOneBased = endPageOneBased,
+                        engineSummaryLabel = engineSummaryLabel,
+                        sourceLanguage = sourceCanon,
+                        targetLanguage = targetCanon,
+                        startingOutputPageNumber = runningOutputPageNumber,
+                        targetFile = batchFile,
+                        summaryMetadata = null
+                    )
+                    if (renderedCount <= 0 || !batchFile.exists() || batchFile.length() < 64L) {
+                        usedNativeSuccessfully = false
+                        break
+                    }
+                    batchFiles.add(batchFile)
+                    totalRenderedPages += renderedCount
+                    runningOutputPageNumber += renderedCount
+                    onBuildProgress(batchIdx + 1, batches.size)
+                }
             }
 
             if (usedNativeSuccessfully && batchFiles.isNotEmpty() && summaryMetadata != null) {
@@ -315,7 +355,9 @@ object BanglaPdfGenerator {
         startingOutputPageNumber: Int,
         targetFile: File,
         summaryMetadata: SummaryPdfMetadata? = null,
-        summaryCoverActualTotalPages: Int = 0
+        summaryCoverActualTotalPages: Int = 0,
+        typographyScale: Float = 1.0f,
+        hardContentPageCap: Int? = null
     ): Int {
         var doc: PdfDocument? = null
         return try {
@@ -364,7 +406,7 @@ object BanglaPdfGenerator {
             }
             val sectionBadgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(6, 95, 70)
-                textSize = 11f
+                textSize = 11f * typographyScale
                 typeface = uiBold
             }
             val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -377,17 +419,17 @@ object BanglaPdfGenerator {
             }
             val targetBodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(22, 28, 36)
-                textSize = if (isRtlTarget) 14.2f else 13.5f
+                textSize = (if (isRtlTarget) 14.2f else 13.5f) * typographyScale
                 typeface = bodyTypeface
             }
             val targetHeadingPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(6, 78, 59)
-                textSize = 15.5f
+                textSize = 15.5f * typographyScale
                 typeface = bodyBold
             }
             val sourceTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(71, 85, 105)
-                textSize = 10.5f
+                textSize = 10.5f * typographyScale
                 typeface = sourceTypeface
             }
             val labelPillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -530,9 +572,34 @@ object BanglaPdfGenerator {
                 localPageCount += 1
             }
 
-            // 2. Render each converted source page / summary chapter with automatic multi-page flow (zero text clipping!)
+            // 2. Render each converted source page / summary chapter with automatic multi-page flow.
+            // When summaryMetadata != null, chapters flow continuously across shared pages so the
+            // entire book summary fits cleanly inside <= maxTotalPages (15 pages including cover).
             val shortHeaderTitle = bookTitle.take(44)
+            val continuousSummaryFlow = summaryMetadata != null
+            var sharedPage: PdfDocument.Page? = null
+            var sharedCanvas: android.graphics.Canvas? = null
+            var sharedCursorY = CONTENT_TOP_Y
+            var sharedActiveChapterNum = 1
+            var contentPagesOpened = 0
+            var reachedHardCap = false
+
+            fun finishOpenPage(page: PdfDocument.Page, c: android.graphics.Canvas?, chapterOrSourceNum: Int) {
+                c?.drawLine(MARGIN_X, FOOTER_Y - 16f, PAGE_WIDTH - MARGIN_X, FOOTER_Y - 16f, dividerPaint)
+                val footerText = if (summaryMetadata != null) {
+                    formatSummaryPageFooter(chapterOrSourceNum, pageSeq, isBanglaTarget)
+                } else if (isBanglaTarget) {
+                    "মূল পাতা $chapterOrSourceNum  •  পাতা $pageSeq"
+                } else {
+                    "Source p.$chapterOrSourceNum  •  Page $pageSeq"
+                }
+                c?.drawText(footerText, MARGIN_X, FOOTER_Y, footerPaint)
+                document.finishPage(page)
+                pageSeq += 1
+            }
+
             for (item in batchPages) {
+                if (reachedHardCap) break
                 val blocks = buildPageTextBlocks(
                     item = item,
                     layoutMode = layoutMode,
@@ -542,29 +609,25 @@ object BanglaPdfGenerator {
                 if (blocks.isEmpty()) continue
 
                 var continuationIndex = 0
-                var currentPage: PdfDocument.Page? = null
-                var canvas: android.graphics.Canvas? = null
-                var cursorY = CONTENT_TOP_Y
+                var currentPage: PdfDocument.Page? = if (continuousSummaryFlow) sharedPage else null
+                var canvas: android.graphics.Canvas? = if (continuousSummaryFlow) sharedCanvas else null
+                var cursorY = if (continuousSummaryFlow) sharedCursorY else CONTENT_TOP_Y
+                sharedActiveChapterNum = item.sourcePageNumberOneBased
 
-                fun startNewOutputPage() {
+                fun startNewOutputPage(): Boolean {
+                    if (hardContentPageCap != null && contentPagesOpened >= hardContentPageCap) {
+                        reachedHardCap = true
+                        return false
+                    }
                     currentPage?.let { prev ->
-                        canvas?.drawLine(MARGIN_X, FOOTER_Y - 16f, PAGE_WIDTH - MARGIN_X, FOOTER_Y - 16f, dividerPaint)
-                        val footerText = if (summaryMetadata != null) {
-                            formatSummaryPageFooter(item.sourcePageNumberOneBased, pageSeq, isBanglaTarget)
-                        } else if (isBanglaTarget) {
-                            "মূল পাতা ${item.sourcePageNumberOneBased}  •  পাতা $pageSeq"
-                        } else {
-                            "Source p.${item.sourcePageNumberOneBased}  •  Page $pageSeq"
-                        }
-                        canvas?.drawText(footerText, MARGIN_X, FOOTER_Y, footerPaint)
-                        document.finishPage(prev)
-                        pageSeq += 1
+                        finishOpenPage(prev, canvas, item.sourcePageNumberOneBased)
                     }
                     val pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageSeq).create()
                     val started = document.startPage(pageInfo)
                     currentPage = started
                     canvas = started.canvas
                     localPageCount += 1
+                    contentPagesOpened += 1
 
                     val c = started.canvas
                     c.drawColor(Color.rgb(253, 252, 248))
@@ -588,9 +651,22 @@ object BanglaPdfGenerator {
                     c.drawLine(MARGIN_X, HEADER_TOP_Y + 10f, PAGE_WIDTH - MARGIN_X, HEADER_TOP_Y + 10f, dividerPaint)
                     cursorY = CONTENT_TOP_Y
                     continuationIndex += 1
+                    return true
                 }
 
-                startNewOutputPage()
+                if (!continuousSummaryFlow || currentPage == null) {
+                    if (!startNewOutputPage()) break
+                } else {
+                    val minChapterStartSpace = 96f * typographyScale
+                    if (CONTENT_BOTTOM_Y - cursorY < minChapterStartSpace) {
+                        if (!startNewOutputPage()) break
+                    } else {
+                        cursorY += 12f * typographyScale
+                        canvas?.drawLine(MARGIN_X, cursorY, PAGE_WIDTH - MARGIN_X, cursorY, dividerPaint)
+                        cursorY += 10f * typographyScale
+                        continuationIndex = 1
+                    }
+                }
 
                 // Source page / chapter badge pill at start of each unit
                 canvas?.let { c ->
@@ -604,21 +680,23 @@ object BanglaPdfGenerator {
                             "$pageWord ${item.sourcePageNumberOneBased}"
                         }
                     }
+                    val pillH = 22f * typographyScale
                     val badgeW = (sectionBadgePaint.measureText(badgeText) + 18f).coerceAtMost(contentWidth.toFloat())
                     c.drawRoundRect(
                         MARGIN_X,
                         cursorY,
                         MARGIN_X + badgeW,
-                        cursorY + 22f,
+                        cursorY + pillH,
                         8f,
                         8f,
                         labelPillPaint
                     )
-                    c.drawText(badgeText, MARGIN_X + 9f, cursorY + 15f, sectionBadgePaint)
-                    cursorY += 32f
+                    c.drawText(badgeText, MARGIN_X + 9f, cursorY + 15f * typographyScale, sectionBadgePaint)
+                    cursorY += (30f * typographyScale)
                 }
 
                 for (block in blocks) {
+                    if (reachedHardCap) break
                     val paint = when {
                         block.isEnglishSource -> sourceTextPaint
                         block.isChapterHeading -> targetHeadingPaint
@@ -630,30 +708,30 @@ object BanglaPdfGenerator {
                     } else {
                         TextDirectionHeuristics.FIRSTSTRONG_LTR
                     }
-                    val lineSpacingAdd = when {
+                    val lineSpacingAdd = (when {
                         block.isEnglishSource -> 3.5f
                         block.isChapterHeading -> 4.5f
                         else -> 5.5f
-                    }
+                    }) * typographyScale
                     val lineSpacingMult = when {
                         block.isEnglishSource -> 1.18f
-                        block.isChapterHeading -> 1.22f
-                        else -> 1.28f
+                        block.isChapterHeading -> 1.20f
+                        else -> (1.28f * typographyScale.coerceAtLeast(0.86f))
                     }
 
                     if (block.heading != null) {
-                        if (cursorY + 26f > CONTENT_BOTTOM_Y) {
-                            startNewOutputPage()
+                        if (cursorY + 26f * typographyScale > CONTENT_BOTTOM_Y) {
+                            if (!startNewOutputPage()) break
                         }
-                        canvas?.drawText(block.heading, MARGIN_X, cursorY + 11f, sectionBadgePaint)
-                        cursorY += 18f
+                        canvas?.drawText(block.heading, MARGIN_X, cursorY + 11f * typographyScale, sectionBadgePaint)
+                        cursorY += 18f * typographyScale
                     }
 
                     if (block.isChapterHeading) {
-                        if (cursorY + 42f > CONTENT_BOTTOM_Y) {
-                            startNewOutputPage()
+                        if (cursorY + 42f * typographyScale > CONTENT_BOTTOM_Y) {
+                            if (!startNewOutputPage()) break
                         } else if (cursorY > CONTENT_TOP_Y + 34f) {
-                            cursorY += 8f
+                            cursorY += 6f * typographyScale
                         }
                     }
 
@@ -669,8 +747,8 @@ object BanglaPdfGenerator {
                     val totalLines = fullLayout.lineCount
                     while (lineIdx < totalLines) {
                         val availableHeight = (CONTENT_BOTTOM_Y - cursorY).toInt()
-                        if (availableHeight < 24) {
-                            startNewOutputPage()
+                        if (availableHeight < (24 * typographyScale).toInt().coerceAtLeast(16)) {
+                            if (!startNewOutputPage()) break
                             continue
                         }
                         val sliceStartOffset = fullLayout.getLineStart(lineIdx)
@@ -703,34 +781,35 @@ object BanglaPdfGenerator {
                         }
                         lineIdx = lastFittingLine + 1
                         if (lineIdx < totalLines) {
-                            startNewOutputPage()
+                            if (!startNewOutputPage()) break
                         }
                     }
 
-                    cursorY += when {
+                    cursorY += (when {
                         block.isEnglishSource -> 14f
                         block.isChapterHeading -> 6f
-                        else -> 10f
-                    }
+                        else -> 9f
+                    }) * typographyScale
                     if (block.drawBottomDivider && cursorY + 10f <= CONTENT_BOTTOM_Y) {
                         canvas?.drawLine(MARGIN_X, cursorY - 4f, PAGE_WIDTH - MARGIN_X, cursorY - 4f, dividerPaint)
-                        cursorY += 6f
+                        cursorY += 6f * typographyScale
                     }
                 }
 
-                // Finish final output page for this source page / summary chapter
-                currentPage?.let { lastPage ->
-                    canvas?.drawLine(MARGIN_X, FOOTER_Y - 16f, PAGE_WIDTH - MARGIN_X, FOOTER_Y - 16f, dividerPaint)
-                    val footerText = if (summaryMetadata != null) {
-                        formatSummaryPageFooter(item.sourcePageNumberOneBased, pageSeq, isBanglaTarget)
-                    } else if (isBanglaTarget) {
-                        "মূল পাতা ${item.sourcePageNumberOneBased}  •  পাতা $pageSeq"
-                    } else {
-                        "Source p.${item.sourcePageNumberOneBased}  •  Page $pageSeq"
+                if (continuousSummaryFlow) {
+                    sharedPage = currentPage
+                    sharedCanvas = canvas
+                    sharedCursorY = cursorY
+                } else {
+                    currentPage?.let { lastPage ->
+                        finishOpenPage(lastPage, canvas, item.sourcePageNumberOneBased)
                     }
-                    canvas?.drawText(footerText, MARGIN_X, FOOTER_Y, footerPaint)
-                    document.finishPage(lastPage)
-                    pageSeq += 1
+                }
+            }
+
+            if (continuousSummaryFlow) {
+                sharedPage?.let { lastPage ->
+                    finishOpenPage(lastPage, sharedCanvas, sharedActiveChapterNum)
                 }
             }
 
@@ -933,7 +1012,12 @@ object BanglaPdfGenerator {
                     "${layoutMode.titleBangla} [$targetName] (${pages.size} pages)"
                 }
             }
-            for (pageItem in pages) {
+            val effectiveFallbackPages = if (summaryMetadata != null) {
+                pages.take(summaryMetadata.maxTotalPages.coerceAtLeast(1))
+            } else {
+                pages
+            }
+            for (pageItem in effectiveFallbackPages) {
                 val page = PDPage(PDRectangle.A4)
                 doc.addPage(page)
                 PDPageContentStream(doc, page).use { cs ->
@@ -947,8 +1031,8 @@ object BanglaPdfGenerator {
                 }
             }
             doc.save(outputFile)
+            return effectiveFallbackPages.size
         }
-        return pages.size
     }
 
     /**

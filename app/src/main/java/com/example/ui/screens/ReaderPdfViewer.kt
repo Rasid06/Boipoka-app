@@ -42,6 +42,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -89,6 +91,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -97,6 +100,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -120,13 +126,16 @@ import com.example.data.pdf.PdfBookSession
 import com.example.data.pdf.PdfPageTextLayout
 import com.example.data.pdf.PdfWordBox
 import com.example.ui.theme.HindSiliguriFontFamily
+import com.example.ui.theme.LocalReduceAnimations
 import com.example.ui.theme.ReaderNightCanvas
 import com.example.ui.theme.ReaderSepiaCanvas
 import com.example.viewmodel.ActivePdfSelection
 import com.example.viewmodel.AiTaskState
 import com.example.viewmodel.LookupCardItem
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.sin
 
 private val PopoverSurfaceObsidian = Color(0xF710161E)
 private val PopoverBorderObsidian = Color(0xFF243242)
@@ -143,6 +152,39 @@ fun resolveHighlightColorPalette(colorKey: String): Pair<Color, Color> = when (c
     "sky" -> Color(0xFF0EA5E9).copy(alpha = 0.28f) to Color(0xFF38BDF8).copy(alpha = 0.92f)
     "rose" -> Color(0xFFF43F5E).copy(alpha = 0.28f) to Color(0xFFFB7185).copy(alpha = 0.92f)
     else -> Color(0xFF10B981).copy(alpha = 0.28f) to Color(0xFF34D399).copy(alpha = 0.90f)
+}
+
+private fun resolvePdfCanvasBg(paperMode: String): Color = when (paperMode) {
+    "sepia" -> ReaderSepiaCanvas
+    "night" -> ReaderNightCanvas
+    else -> Color(0xFFE7E2D8)
+}
+
+@Composable
+private fun rememberPdfColorFilter(paperMode: String): ColorFilter? = remember(paperMode) {
+    when (paperMode) {
+        "sepia" -> ColorFilter.colorMatrix(
+            ColorMatrix(
+                floatArrayOf(
+                    0.95f, 0f, 0f, 0f, 0f,
+                    0f, 0.90f, 0f, 0f, 0f,
+                    0f, 0f, 0.80f, 0f, 0f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+        )
+        "night" -> ColorFilter.colorMatrix(
+            ColorMatrix(
+                floatArrayOf(
+                    -0.84f, 0f, 0f, 0f, 232f,
+                    0f, -0.83f, 0f, 0f, 234f,
+                    0f, 0f, -0.82f, 0f, 236f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+        )
+        else -> null
+    }
 }
 
 @Composable
@@ -164,39 +206,8 @@ fun ContinuousPdfCanvas(
     activeReadAlongPageIndex: Int? = null,
     activeReadAlongSentenceIndex: Int? = null
 ) {
-    val canvasBg = when (paperMode) {
-        "sepia" -> ReaderSepiaCanvas
-        "night" -> ReaderNightCanvas
-        else -> Color(0xFFE7E2D8)
-    }
-
-    // Tuned ColorMatrix so Night mode maps white PDF background seamlessly to Obsidian (#141920)
-    // with warm ivory typography matching BoiPoka Web App.
-    val colorFilter = remember(paperMode) {
-        when (paperMode) {
-            "sepia" -> ColorFilter.colorMatrix(
-                ColorMatrix(
-                    floatArrayOf(
-                        0.95f, 0f, 0f, 0f, 0f,
-                        0f, 0.90f, 0f, 0f, 0f,
-                        0f, 0f, 0.80f, 0f, 0f,
-                        0f, 0f, 0f, 1f, 0f
-                    )
-                )
-            )
-            "night" -> ColorFilter.colorMatrix(
-                ColorMatrix(
-                    floatArrayOf(
-                        -0.84f, 0f, 0f, 0f, 232f,
-                        0f, -0.83f, 0f, 0f, 234f,
-                        0f, 0f, -0.82f, 0f, 236f,
-                        0f, 0f, 0f, 1f, 0f
-                    )
-                )
-            )
-            else -> null
-        }
-    }
+    val canvasBg = resolvePdfCanvasBg(paperMode)
+    val colorFilter = rememberPdfColorFilter(paperMode)
 
     LaunchedEffect(listState) {
         snapshotFlow {
@@ -328,6 +339,309 @@ fun ContinuousPdfCanvas(
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Realistic Book Page-Flip / Page-Curl PDF Reader Mode.
+ *
+ * Uses [HorizontalPager] with counter-translated stacked pages and a dynamic paper-curl
+ * cylinder shader/clip (`drawWithContent`) that renders:
+ * - The lifting top leaf clipped along the moving curl line,
+ * - A 3D folded back-of-page paper flap with specular ridge & crease shadow matched to Paper/Sepia/Night stock,
+ * - A soft cast shadow swept across the revealed page underneath, and
+ * - A subtle bound book-spine gutter crease on the left edge.
+ *
+ * Reuses [PdfInteractivePageItem] directly so word tap-to-translate, double-tap sentence lookup,
+ * long-press multi-word drag selection, multi-color highlights, notes, and Read-Along sentence tracking
+ * all work identically to Continuous Scroll mode.
+ */
+@Composable
+fun PageFlipPdfCanvas(
+    session: PdfBookSession?,
+    totalPages: Int,
+    pagerState: PagerState,
+    zoomScale: Float,
+    paperMode: String,
+    tapTranslateEnabled: Boolean,
+    activeSelection: ActivePdfSelection?,
+    onZoomChange: (Float) -> Unit,
+    onVisiblePageChanged: (Int) -> Unit,
+    onSelectionCommitted: (ActivePdfSelection) -> Unit,
+    onEmptyAreaTapped: () -> Unit,
+    onRenderTimeMs: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+    savedWordsForBook: List<WordEntryEntity> = emptyList(),
+    activeReadAlongPageIndex: Int? = null,
+    activeReadAlongSentenceIndex: Int? = null
+) {
+    val canvasBg = resolvePdfCanvasBg(paperMode)
+    val colorFilter = rememberPdfColorFilter(paperMode)
+    val reduceAnimations = LocalReduceAnimations.current
+    val latestZoom by rememberUpdatedState(zoomScale)
+
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.settledPage }
+            .distinctUntilChanged()
+            .collect { pageIdx ->
+                onVisiblePageChanged(pageIdx)
+            }
+    }
+
+    // Paper back-flap palette for the curled leaf
+    val (flapEdgeColor, flapRidgeColor, flapCreaseColor) = remember(paperMode) {
+        when (paperMode) {
+            "sepia" -> Triple(Color(0xFFE6DAC0), Color(0xFFFBF4E4), Color(0xFFC2B190))
+            "night" -> Triple(Color(0xFF1A222E), Color(0xFF2B3748), Color(0xFF0B0F15))
+            else -> Triple(Color(0xFFEDE8DD), Color(0xFFFFFEFA), Color(0xFFCFC8B8))
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxSize()
+            .background(canvasBg)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var currentZoom = latestZoom
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount >= 2) {
+                            val zoomChange = event.calculateZoom()
+                            if (abs(zoomChange - 1f) > 0.005f) {
+                                currentZoom = (currentZoom * zoomChange).coerceIn(1f, 3.0f)
+                                onZoomChange(currentZoom)
+                                event.changes.forEach { it.consume() }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+    ) {
+        val viewportWidth = maxWidth
+        val viewportHeight = maxHeight
+
+        if (session == null || totalPages <= 0) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(
+                    modifier = Modifier.padding(28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = PopoverEmeraldAccent,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(30.dp)
+                    )
+                    Text(
+                        text = "Opening your book...",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = "Swipe horizontally to flip pages, or tap any word to translate.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else {
+            val highlightsByPage = remember(savedWordsForBook) {
+                savedWordsForBook.filter { it.hasHighlight }.groupBy { it.pageNumber }
+            }
+
+            HorizontalPager(
+                state = pagerState,
+                beyondViewportPageCount = 1,
+                userScrollEnabled = zoomScale <= 1.02f,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("pdf_page_flip_pager")
+            ) { pageIndex ->
+                val rawOffset = (pagerState.currentPage - pageIndex) + pagerState.currentPageOffsetFraction
+                val isUpperTurningLeaf = rawOffset >= 0f
+                val pageAspect = remember(session, pageIndex) {
+                    session.getAspectRatio(pageIndex).coerceIn(0.45f, 1.8f)
+                }
+
+                // Fit page cleanly inside viewport at 1x zoom; expand smoothly when pinched > 1x
+                val safeAvailHeight = (viewportHeight - 24.dp).coerceAtLeast(160.dp)
+                val fittedBaseWidth = minOf(viewportWidth, safeAvailHeight * pageAspect)
+                val zoomedWidth = fittedBaseWidth * zoomScale.coerceIn(1f, 3.0f)
+                val hScroll = rememberScrollState()
+                val vScroll = rememberScrollState()
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(if (isUpperTurningLeaf) 1f else 0f)
+                        .graphicsLayer {
+                            if (!reduceAnimations && abs(rawOffset) <= 1.05f) {
+                                // Anchor both outgoing top leaf and incoming bottom leaf onto the same book frame
+                                translationX = rawOffset * size.width
+                            }
+                        }
+                        .drawWithContent {
+                            if (reduceAnimations || abs(rawOffset) < 0.001f) {
+                                drawContent()
+                                // Subtle bound book-spine crease on the left margin
+                                val spineW = (size.width * 0.035f).coerceIn(8f, 22f)
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        colors = listOf(
+                                            Color.Black.copy(alpha = if (paperMode == "night") 0.34f else 0.14f),
+                                            Color.Transparent
+                                        ),
+                                        startX = 0f,
+                                        endX = spineW
+                                    ),
+                                    topLeft = Offset.Zero,
+                                    size = Size(spineW, size.height)
+                                )
+                            } else if (rawOffset > 0f && rawOffset <= 1f) {
+                                // UPPER LEAF peeling from right edge (p=0) toward left spine (p=1)
+                                val p = rawOffset.coerceIn(0f, 1f)
+                                val curlX = (size.width * (1f - p)).coerceIn(0f, size.width)
+                                val sinWave = sin(p * PI).toFloat()
+                                val flapWidth = (size.width * 0.14f * sinWave).coerceIn(0f, curlX)
+
+                                // 1. Visible flat portion of the upper page [0 .. curlX]
+                                if (curlX > 0.5f) {
+                                    clipRect(left = 0f, top = 0f, right = curlX, bottom = size.height) {
+                                        this@drawWithContent.drawContent()
+                                    }
+                                    // Spine gutter shadow at left edge
+                                    val spineW = (size.width * 0.035f).coerceIn(8f, 22f).coerceAtMost(curlX)
+                                    drawRect(
+                                        brush = Brush.horizontalGradient(
+                                            colors = listOf(
+                                                Color.Black.copy(alpha = if (paperMode == "night") 0.36f else 0.16f),
+                                                Color.Transparent
+                                            ),
+                                            startX = 0f,
+                                            endX = spineW
+                                        ),
+                                        topLeft = Offset.Zero,
+                                        size = Size(spineW, size.height)
+                                    )
+                                    // Pre-curl upward bend shading just left of the folded flap
+                                    val bendStart = (curlX - flapWidth - size.width * 0.05f).coerceAtLeast(0f)
+                                    val bendEnd = (curlX - flapWidth).coerceAtLeast(bendStart + 1f)
+                                    drawRect(
+                                        brush = Brush.horizontalGradient(
+                                            colors = listOf(
+                                                Color.Transparent,
+                                                Color.Black.copy(alpha = 0.15f * sinWave)
+                                            ),
+                                            startX = bendStart,
+                                            endX = bendEnd
+                                        ),
+                                        topLeft = Offset(bendStart, 0f),
+                                        size = Size(bendEnd - bendStart, size.height)
+                                    )
+                                }
+
+                                // 2. Curled 3D back-of-page cylinder flap [curlX - flapWidth .. curlX]
+                                if (flapWidth > 1.5f) {
+                                    val flapLeft = (curlX - flapWidth).coerceAtLeast(0f)
+                                    // Soft shadow cast back onto the upper page by the folded flap lip
+                                    val backShadowW = (flapWidth * 0.45f).coerceIn(4f, 26f)
+                                    val bsLeft = (flapLeft - backShadowW).coerceAtLeast(0f)
+                                    if (flapLeft > bsLeft) {
+                                        drawRect(
+                                            brush = Brush.horizontalGradient(
+                                                colors = listOf(
+                                                    Color.Transparent,
+                                                    Color.Black.copy(alpha = 0.24f * sinWave)
+                                                ),
+                                                startX = bsLeft,
+                                                endX = flapLeft
+                                            ),
+                                            topLeft = Offset(bsLeft, 0f),
+                                            size = Size(flapLeft - bsLeft, size.height)
+                                        )
+                                    }
+                                    // Folded paper back surface with cylindrical specular highlight ridge
+                                    drawRect(
+                                        brush = Brush.horizontalGradient(
+                                            0.0f to flapCreaseColor,
+                                            0.32f to flapRidgeColor,
+                                            0.78f to flapEdgeColor,
+                                            1.0f to flapCreaseColor,
+                                            startX = flapLeft,
+                                            endX = curlX
+                                        ),
+                                        topLeft = Offset(flapLeft, 0f),
+                                        size = Size(curlX - flapLeft, size.height)
+                                    )
+                                }
+                            } else if (rawOffset < 0f && rawOffset >= -1f) {
+                                // LOWER REVEALED LEAF sitting underneath the curling upper leaf
+                                drawContent()
+                                val upperProgress = (1f + rawOffset).coerceIn(0f, 1f)
+                                val curlX = (size.width * (1f - upperProgress)).coerceIn(0f, size.width)
+                                val sinWave = sin(upperProgress * PI).toFloat()
+
+                                // Ambient shade under the still-covered left portion
+                                if (curlX > 0.5f) {
+                                    drawRect(
+                                        color = Color.Black.copy(alpha = 0.16f * (1f - upperProgress)),
+                                        topLeft = Offset.Zero,
+                                        size = Size(curlX, size.height)
+                                    )
+                                }
+                                // Deep cast shadow sweeping right from curlX onto the newly revealed page
+                                val castShadowW = (size.width * 0.16f * sinWave + 14f)
+                                    .coerceAtMost((size.width - curlX).coerceAtLeast(0f))
+                                if (castShadowW > 1f) {
+                                    drawRect(
+                                        brush = Brush.horizontalGradient(
+                                            colors = listOf(
+                                                Color.Black.copy(alpha = (0.42f * sinWave + 0.08f).coerceAtMost(0.48f)),
+                                                Color.Black.copy(alpha = 0.12f * sinWave),
+                                                Color.Transparent
+                                            ),
+                                            startX = curlX,
+                                            endX = curlX + castShadowW
+                                        ),
+                                        topLeft = Offset(curlX, 0f),
+                                        size = Size(castShadowW, size.height)
+                                    )
+                                }
+                            } else {
+                                drawContent()
+                            }
+                        }
+                        .then(
+                            if (zoomScale > 1.02f) {
+                                Modifier
+                                    .horizontalScroll(hScroll)
+                                    .verticalScroll(vScroll)
+                            } else {
+                                Modifier
+                            }
+                        )
+                ) {
+                    PdfInteractivePageItem(
+                        session = session,
+                        pageIndex = pageIndex,
+                        totalPages = totalPages,
+                        colorFilter = colorFilter,
+                        paperMode = paperMode,
+                        tapTranslateEnabled = tapTranslateEnabled,
+                        activeSelection = activeSelection?.takeIf { it.pageIndex == pageIndex },
+                        savedHighlightsForPage = highlightsByPage[pageIndex].orEmpty(),
+                        activeReadAlongSentenceIndex = if (activeReadAlongPageIndex == pageIndex) activeReadAlongSentenceIndex else null,
+                        onSelectionCommitted = onSelectionCommitted,
+                        onEmptyAreaTapped = onEmptyAreaTapped,
+                        onRenderTimeMs = onRenderTimeMs,
+                        modifier = Modifier.width(zoomedWidth)
+                    )
                 }
             }
         }

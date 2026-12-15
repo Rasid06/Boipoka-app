@@ -77,9 +77,9 @@ class BoiPokaV13RegressionTest {
     val composeTestRule = createComposeRule()
 
     @Test
-    fun `V14 app metadata matches required package, versionName 14_1_0 and versionCode 15`() {
+    fun `V14 app metadata matches required package, versionName 15_1_0 and versionCode 15`() {
         assertEquals("com.aistudio.boipoka.vxkrmq", BuildConfig.APPLICATION_ID)
-        assertEquals("14.1.0", BuildConfig.VERSION_NAME)
+        assertEquals("15.1.0", BuildConfig.VERSION_NAME)
         assertEquals(15, BuildConfig.VERSION_CODE)
     }
 
@@ -1575,15 +1575,21 @@ class BoiPokaV13RegressionTest {
 
     @Test
     fun v14_fullBookSummaryEngine_scalingFormulaScriptProfilesAndBudgetAllocation() {
-        // Exact target page formula at Novel Edition (1.0x)
-        assertEquals(16, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(100, com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION))
-        assertEquals(30, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(250, com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION))
-        assertEquals(49, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(500, com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION))
-        assertEquals(68, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(800, com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION))
+        // Book-wise capped target page formula (strictly <= 15 pages for ANY book size & depth)
+        assertEquals(8, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(100, com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION))
+        assertEquals(12, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(250, com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION))
+        assertEquals(14, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(500, com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION))
+        assertEquals(14, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(800, com.example.data.summary.SummaryDepthPreset.NOVEL_EDITION))
 
-        // Clamp bounds [5, 85] and Quick / Deep multipliers
-        assertEquals(5, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(10, com.example.data.summary.SummaryDepthPreset.QUICK))
-        assertEquals(85, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(2000, com.example.data.summary.SummaryDepthPreset.DEEP))
+        // Hard book-wise ceiling <= 15 pages across all presets and book lengths
+        assertEquals(3, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(10, com.example.data.summary.SummaryDepthPreset.QUICK))
+        assertEquals(15, com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(2000, com.example.data.summary.SummaryDepthPreset.DEEP))
+        for (pages in listOf(1, 25, 100, 250, 500, 1000, 2500)) {
+            for (preset in com.example.data.summary.SummaryDepthPreset.entries) {
+                val tp = com.example.data.summary.SummaryLanguageConfig.calculateTargetPages(pages, preset)
+                assertTrue("Expected <= 15 pages for ${pages}p/$preset, got $tp", tp <= com.example.data.summary.SummaryLanguageConfig.MAX_SUMMARY_PAGES)
+            }
+        }
         assertEquals(12, com.example.data.summary.SummaryLanguageConfig.calculateChunkSizePages(150))
         assertEquals(12, com.example.data.summary.SummaryLanguageConfig.calculateChunkSizePages(253))
         assertEquals(12, com.example.data.summary.SummaryLanguageConfig.calculateChunkSizePages(300))

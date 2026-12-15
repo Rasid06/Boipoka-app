@@ -45,8 +45,8 @@ class BoiPokaV11Phase1UiTest {
     val composeTestRule = createComposeRule()
 
     @Test
-    fun `versionName is 14_1_0 and all 5 eye comfort themes render without mid-word wrapping on 360dp width`() {
-        assertEquals("14.1.0", BuildConfig.VERSION_NAME)
+    fun `versionName is 15_1_0 and all 5 eye comfort themes render without mid-word wrapping on 360dp width`() {
+        assertEquals("15.1.0", BuildConfig.VERSION_NAME)
 
         val themes = listOf(
             "system" to "System",

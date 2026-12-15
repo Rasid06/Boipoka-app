@@ -739,6 +739,8 @@ fun ReaderComfortControlsSheet(
     onToggleAutoPreTranslate: (Boolean) -> Unit,
     autoScrollEnabled: Boolean = false,
     onToggleAutoScroll: ((Boolean) -> Unit)? = null,
+    pdfPageTurnMode: String = "scroll",
+    onSelectPdfPageTurnMode: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -771,6 +773,26 @@ fun ReaderComfortControlsSheet(
                         label = { Text(label) },
                         modifier = Modifier.testTag("comfort_paper_$key")
                     )
+                }
+            }
+        }
+
+        // PDF Page Turn & Flip Animation Mode chips
+        if (onSelectPdfPageTurnMode != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("PDF পাতা উল্টানোর অ্যানিমেশন (Page Mode)", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        "scroll" to "স্ক্রল (Scroll)",
+                        "flip" to "পাতা উল্টানো (Page Flip)"
+                    ).forEach { (key, label) ->
+                        FilterChip(
+                            selected = pdfPageTurnMode == key,
+                            onClick = { onSelectPdfPageTurnMode(key) },
+                            label = { Text(label) },
+                            modifier = Modifier.testTag("comfort_page_mode_$key")
+                        )
+                    }
                 }
             }
         }

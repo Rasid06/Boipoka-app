@@ -968,6 +968,10 @@ class LibraryViewModel(
         viewModelScope.launch { preferencesRepository.setReaderPaperMode(mode) }
     }
 
+    fun updatePdfPageTurnMode(mode: String) {
+        viewModelScope.launch { preferencesRepository.setPdfPageTurnMode(mode) }
+    }
+
     fun updateBnAutoPlay(autoPlay: Boolean) {
         viewModelScope.launch { preferencesRepository.setBnAutoPlay(autoPlay) }
     }

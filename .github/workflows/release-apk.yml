@@ -138,13 +138,13 @@ jobs:
       - name: Prepare release metadata and artifacts
         run: |
           mkdir -p release-artifacts
-          RELEASE_APK_NAME="BoiPoka-Studio-v14.1.0-release-build-${GITHUB_RUN_NUMBER}.apk"
-          DEBUG_APK_NAME="BoiPoka-Studio-v14.1.0-debug-build-${GITHUB_RUN_NUMBER}.apk"
+          RELEASE_APK_NAME="BoiPoka-Studio-v15.1.0-release-build-${GITHUB_RUN_NUMBER}.apk"
+          DEBUG_APK_NAME="BoiPoka-Studio-v15.1.0-debug-build-${GITHUB_RUN_NUMBER}.apk"
           cp app/build/outputs/apk/release/app-release.apk "release-artifacts/${RELEASE_APK_NAME}"
           cp app/build/outputs/apk/debug/app-debug.apk "release-artifacts/${DEBUG_APK_NAME}"
 
           if [ -f app/build/outputs/bundle/release/app-release.aab ]; then
-            AAB_NAME="BoiPoka-Studio-v14.1.0-release-build-${GITHUB_RUN_NUMBER}.aab"
+            AAB_NAME="BoiPoka-Studio-v15.1.0-release-build-${GITHUB_RUN_NUMBER}.aab"
             cp app/build/outputs/bundle/release/app-release.aab "release-artifacts/${AAB_NAME}"
           fi
 
@@ -154,8 +154,8 @@ jobs:
             echo "RELEASE_TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
             echo "RELEASE_NAME=BoiPoka Studio ${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
           else
-            echo "RELEASE_TAG=v14.1.0-build-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
-            echo "RELEASE_NAME=BoiPoka Studio v14.1.0 (Build ${GITHUB_RUN_NUMBER})" >> "$GITHUB_ENV"
+            echo "RELEASE_TAG=v15.1.0-build-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+            echo "RELEASE_NAME=BoiPoka Studio v15.1.0 (Build ${GITHUB_RUN_NUMBER})" >> "$GITHUB_ENV"
           fi
 
           if [ "${SIGNING_MODE}" = "permanent" ]; then
@@ -167,7 +167,7 @@ jobs:
       - name: Upload Release & Debug artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BoiPoka-Studio-v14.1.0-APKs
+          name: BoiPoka-Studio-v15.1.0-APKs
           path: release-artifacts/*
           retention-days: 30
 
@@ -177,7 +177,7 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_NAME }}
           body: |
-            BoiPoka Studio v14.1.0 — Android Release & Debug APKs
+            BoiPoka Studio v15.1.0 — Android Release & Debug APKs
             - **`*-release-build-*.apk`** — Smaller, R8-optimized Release APK (works across all AI features with BYOK Gemini / OpenRouter API Key).
             - **`*-debug-build-*.apk`** — Debug APK with the **Firebase App Check Debug Token (Debug Build Only)** card so you can allowlist your phone in Firebase Console and use Built-in Firebase AI directly.
 
