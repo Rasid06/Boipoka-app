@@ -1,0 +1,34 @@
+<resources>
+    <string name="app_name">BoiPoka Studio</string>
+    <string name="nav_library">Library</string>
+    <string name="nav_wordbook">Wordbook</string>
+    <string name="nav_flashcards">Flashcards</string>
+    <string name="nav_sync">Account</string>
+    <string name="import_pdf">Import PDF</string>
+    <string name="continue_reading">Continue Reading</string>
+    <string name="guest_mode_badge">Local-First Mode</string>
+    <string name="cloud_synced_badge">Cloud Synced</string>
+    <string name="sign_in_with_google">Sign in with Google</string>
+    <string name="sign_out">Sign Out</string>
+    <string name="sync_now">Sync Now</string>
+    <string name="translate_page">Translate to Bangla</string>
+    <string name="summarize_page">Summarize Page</string>
+    <string name="listen_bangla">Listen in Bangla</string>
+    <string name="stop_audio">Stop Audio</string>
+    <string name="save_to_wordbook">Save Word</string>
+    <string name="saved_offline">Cached Offline</string>
+    <string name="add_word">Add Word</string>
+    <string name="ai_define_word">Define with AI</string>
+    <string name="tap_to_reveal">Tap card to reveal Bangla meaning</string>
+    <string name="session_complete">Study Session Complete</string>
+    <string name="cd_library_hero">Warm literary reading desk illustration</string>
+    <string name="cd_flashcard_hero">Literary study flashcards illustration</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_bookmark">Toggle page bookmark</string>
+    <string name="cd_reader_theme">Cycle reader paper theme</string>
+    <string name="cd_play_audio">Play Bangla audio</string>
+    <string name="cd_stop_audio">Stop audio playback</string>
+    <string name="cd_star_word">Toggle favorite word</string>
+    <string name="cd_delete_item">Delete item</string>
+    <string name="widget_boipoka_description">Continue reading and learn Word of the Day right from your home screen.</string>
+</resources>

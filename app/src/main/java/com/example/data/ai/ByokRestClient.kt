@@ -1,0 +1,1009 @@
+package com.example.data.ai
+
+import com.example.data.summary.ModelPricing
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+data class ByokTestResult(
+    val success: Boolean,
+    val latencyMs: Long,
+    val messageBangla: String
+)
+
+class ByokApiException(
+    val httpStatusCode: Int,
+    val provider: AiProviderMode,
+    message: String
+) : Exception(message)
+
+/**
+ * Lightweight, zero-dependency HTTPS REST client for optional user-supplied BYOK keys
+ * (Google Gemini API and OpenRouter API).
+ *
+ * Security safeguards:
+ * - Hardcoded fixed HTTPS endpoints only (no user-controllable base URL / zero SSRF risk).
+ * - API keys sent strictly in HTTP headers (`x-goog-api-key` / `Authorization: Bearer`), NEVER in URLs or logs.
+ * - Strict model ID sanitization prevents path traversal on the Gemini model path.
+ * - Bounded response body reads (512 KB text, 2 MB model catalog, 4 MB neural audio) + explicit timeouts.
+ */
+object ByokRestClient {
+
+    private const val GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
+    private const val GEMINI_MODELS_LIST_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+    private const val OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+    private const val OPENROUTER_MODELS_LIST_URL = "https://openrouter.ai/api/v1/models"
+    private const val CONNECT_TIMEOUT_MS = 15_000
+    private const val READ_TIMEOUT_MS = 50_000
+    private const val MAX_RESPONSE_BYTES = 512 * 1024
+    private const val MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
+    internal const val MAX_AUDIO_RESPONSE_BYTES = 4 * 1024 * 1024
+
+    internal val GEMINI_404_FALLBACK_MODELS = AiModelConstants.GEMINI_BYOK_404_FALLBACK_MODELS
+
+    internal val GEMINI_BYOK_TTS_MODELS = AiModelConstants.GEMINI_TTS_FALLBACK_CHAIN
+
+    suspend fun generateWithGoogleGemini(
+        apiKey: String,
+        modelId: String,
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float = 0.28f,
+        maxOutputTokens: Int = 8192,
+        disableThinking: Boolean = false,
+        expectJson: Boolean = false,
+        imageJpegBase64: String? = null
+    ): String = withContext(Dispatchers.IO) {
+        generateWithGoogleGeminiInternal(
+            apiKey = apiKey,
+            modelId = modelId,
+            systemInstruction = systemInstruction,
+            prompt = prompt,
+            temperature = temperature,
+            maxOutputTokens = maxOutputTokens,
+            disableThinking = disableThinking,
+            expectJson = expectJson,
+            imageJpegBase64 = imageJpegBase64,
+            postExecutor = ::executePostJson
+        )
+    }
+
+    internal fun generateWithGoogleGeminiInternal(
+        apiKey: String,
+        modelId: String,
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float = 0.28f,
+        maxOutputTokens: Int = 8192,
+        disableThinking: Boolean = false,
+        expectJson: Boolean = false,
+        imageJpegBase64: String? = null,
+        postExecutor: (URL, Map<String, String>, String, Int) -> Pair<Int, String>
+    ): String {
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotEmpty()) { "Google Gemini API key is empty." }
+        val migrated = ByokProviderStore.migrateRetiredModelId(modelId, AiProviderMode.GOOGLE_GEMINI)
+        val primaryModel = ByokProviderStore.sanitizeModelId(migrated, ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL)
+            .substringAfterLast('/')
+
+        val modelsToTry = buildList {
+            add(primaryModel)
+            GEMINI_404_FALLBACK_MODELS.forEach { fallback ->
+                if (!fallback.equals(primaryModel, ignoreCase = true)) {
+                    add(fallback)
+                }
+            }
+        }
+
+        val headers = mapOf("x-goog-api-key" to cleanKey)
+        var lastException: ByokApiException? = null
+
+        for ((index, candidateModel) in modelsToTry.withIndex()) {
+            val endpoint = URL("$GEMINI_API_BASE$candidateModel:generateContent")
+            val thinkingLevel = resolveGeminiThinkingLevel(candidateModel, disableThinking)
+            val includeThinkingInitially = thinkingLevel != null
+
+            var payload = buildGeminiGeneratePayload(
+                systemInstruction = systemInstruction,
+                prompt = prompt,
+                temperature = temperature,
+                maxOutputTokens = maxOutputTokens,
+                thinkingLevel = thinkingLevel,
+                expectJson = expectJson,
+                imageJpegBase64 = imageJpegBase64
+            )
+            var (status, body) = postExecutor(endpoint, headers, payload.toString(), MAX_RESPONSE_BYTES)
+
+            // If a model rejects thinkingConfig or responseMimeType with HTTP 400, retry cleanly without them.
+            if (status == 400 && (includeThinkingInitially || expectJson)) {
+                payload = buildGeminiGeneratePayload(
+                    systemInstruction = systemInstruction,
+                    prompt = prompt,
+                    temperature = temperature,
+                    maxOutputTokens = maxOutputTokens,
+                    thinkingLevel = null,
+                    expectJson = false,
+                    imageJpegBase64 = imageJpegBase64
+                )
+                val retryRes = postExecutor(endpoint, headers, payload.toString(), MAX_RESPONSE_BYTES)
+                status = retryRes.first
+                body = retryRes.second
+            }
+
+            if (status in 200..299) {
+                val text = parseGeminiGenerateContentResponse(body)
+                if (text.isBlank()) {
+                    throw ByokApiException(
+                        httpStatusCode = 200,
+                        provider = AiProviderMode.GOOGLE_GEMINI,
+                        message = "Gemini API returned an empty response."
+                    )
+                }
+                return text
+            }
+
+            val detail = extractApiErrorMessage(body)
+            val apiError = ByokApiException(
+                httpStatusCode = status,
+                provider = AiProviderMode.GOOGLE_GEMINI,
+                message = formatHttpError(AiProviderMode.GOOGLE_GEMINI, status, detail)
+            )
+            lastException = apiError
+
+            // Auto-fallback across active Gemini models ONLY when the selected model is 404 (deprecated/retired)
+            if (status == 404 && index < modelsToTry.lastIndex) {
+                continue
+            }
+            throw apiError
+        }
+
+        throw lastException ?: ByokApiException(
+            httpStatusCode = 404,
+            provider = AiProviderMode.GOOGLE_GEMINI,
+            message = formatHttpError(AiProviderMode.GOOGLE_GEMINI, 404, "")
+        )
+    }
+
+    private fun resolveGeminiThinkingLevel(modelId: String, disableThinking: Boolean): String? {
+        if (!disableThinking) return null
+        val lower = modelId.lowercase()
+        return when {
+            lower.contains("3.5-flash-lite") -> "MINIMAL"
+            lower.startsWith("gemini-4") || lower.startsWith("gemini-3.8") -> "LOW"
+            else -> null
+        }
+    }
+
+    private fun buildGeminiGeneratePayload(
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float,
+        maxOutputTokens: Int,
+        thinkingLevel: String?,
+        expectJson: Boolean = false,
+        imageJpegBase64: String? = null
+    ): JSONObject = JSONObject().apply {
+        if (systemInstruction.isNotBlank()) {
+            put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", systemInstruction))
+                )
+            )
+        }
+        val userParts = JSONArray().apply {
+            if (!imageJpegBase64.isNullOrBlank()) {
+                put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject().apply {
+                            put("mimeType", "image/jpeg")
+                            put("data", imageJpegBase64)
+                        }
+                    )
+                )
+            }
+            put(JSONObject().put("text", prompt))
+        }
+        put(
+            "contents",
+            JSONArray().put(
+                JSONObject().apply {
+                    put("role", "user")
+                    put("parts", userParts)
+                }
+            )
+        )
+        put(
+            "generationConfig",
+            JSONObject().apply {
+                put("temperature", temperature.toDouble())
+                put("maxOutputTokens", maxOutputTokens)
+                if (expectJson) {
+                    put("responseMimeType", "application/json")
+                }
+                if (!thinkingLevel.isNullOrBlank()) {
+                    put("thinkingConfig", JSONObject().put("thinkingLevel", thinkingLevel))
+                }
+            }
+        )
+    }
+
+    suspend fun generateWithOpenRouter(
+        apiKey: String,
+        modelId: String,
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float = 0.28f,
+        maxOutputTokens: Int = 4096,
+        expectJson: Boolean = false,
+        imageJpegBase64: String? = null,
+        cacheSystemPrefix: Boolean = false,
+        lowReasoning: Boolean = false
+    ): String = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotEmpty()) { "OpenRouter API key is empty." }
+        val migrated = ByokProviderStore.migrateRetiredModelId(modelId, AiProviderMode.OPENROUTER)
+        val safeModel = ByokProviderStore.sanitizeModelId(migrated, ByokProviderStore.DEFAULT_OPENROUTER_BYOK_MODEL)
+
+        val payload = buildOpenRouterRequestPayload(
+            modelId = safeModel,
+            systemInstruction = systemInstruction,
+            prompt = prompt,
+            temperature = temperature,
+            maxOutputTokens = maxOutputTokens,
+            expectJson = expectJson,
+            imageJpegBase64 = imageJpegBase64,
+            cacheSystemPrefix = cacheSystemPrefix,
+            lowReasoning = lowReasoning
+        )
+
+        val (status, body) = executePostJson(
+            url = URL(OPENROUTER_API_URL),
+            headers = mapOf(
+                "Authorization" to "Bearer $cleanKey",
+                "HTTP-Referer" to "https://github.com/boipoka-studio",
+                "X-Title" to "BoiPoka Studio"
+            ),
+            jsonBody = payload.toString(),
+            maxResponseBytes = MAX_RESPONSE_BYTES
+        )
+        if (status !in 200..299) {
+            val detail = extractApiErrorMessage(body)
+            throw ByokApiException(
+                httpStatusCode = status,
+                provider = AiProviderMode.OPENROUTER,
+                message = formatHttpError(AiProviderMode.OPENROUTER, status, detail)
+            )
+        }
+
+        val text = parseOpenRouterChatResponse(body)
+        if (text.isBlank()) {
+            throw ByokApiException(
+                httpStatusCode = 200,
+                provider = AiProviderMode.OPENROUTER,
+                message = "OpenRouter returned an empty response."
+            )
+        }
+        text
+    }
+
+    /**
+     * Builds the OpenRouter chat-completions request body.
+     *
+     * - [cacheSystemPrefix]: the system message is sent as a content-block array whose text block carries
+     *   `cache_control: { "type": "ephemeral" }` (OpenRouter prompt caching for Claude & Gemini).
+     * - [lowReasoning] (Fast Summary Mode): minimizes hidden reasoning tokens with
+     *   `reasoning: { effort: "low", exclude: true }`. Anthropic models only think when reasoning is
+     *   explicitly requested, so the field is intentionally omitted for Anthropic-prefixed slugs.
+     */
+    internal fun buildOpenRouterRequestPayload(
+        modelId: String,
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float,
+        maxOutputTokens: Int,
+        expectJson: Boolean = false,
+        imageJpegBase64: String? = null,
+        cacheSystemPrefix: Boolean = false,
+        lowReasoning: Boolean = false
+    ): JSONObject {
+        val effectiveSystem = if (expectJson) {
+            listOf(
+                systemInstruction.trim(),
+                "STRICT OUTPUT RULE: Return ONLY a single valid JSON object matching the exact requested field names, with no markdown code fences and no extra commentary."
+            ).filter { it.isNotBlank() }.joinToString("\n\n")
+        } else {
+            systemInstruction
+        }
+
+        val messages = JSONArray().apply {
+            if (effectiveSystem.isNotBlank()) {
+                put(
+                    JSONObject().apply {
+                        put("role", "system")
+                        if (cacheSystemPrefix) {
+                            put(
+                                "content",
+                                JSONArray().put(
+                                    JSONObject().apply {
+                                        put("type", "text")
+                                        put("text", effectiveSystem)
+                                        put("cache_control", JSONObject().put("type", "ephemeral"))
+                                    }
+                                )
+                            )
+                        } else {
+                            put("content", effectiveSystem)
+                        }
+                    }
+                )
+            }
+            put(
+                JSONObject().apply {
+                    put("role", "user")
+                    if (!imageJpegBase64.isNullOrBlank()) {
+                        put(
+                            "content",
+                            JSONArray().apply {
+                                put(
+                                    JSONObject().apply {
+                                        put("type", "image_url")
+                                        put(
+                                            "image_url",
+                                            JSONObject().put("url", "data:image/jpeg;base64,$imageJpegBase64")
+                                        )
+                                    }
+                                )
+                                put(
+                                    JSONObject().apply {
+                                        put("type", "text")
+                                        put("text", prompt)
+                                    }
+                                )
+                            }
+                        )
+                    } else {
+                        put("content", prompt)
+                    }
+                }
+            )
+        }
+        return JSONObject().apply {
+            put("model", modelId)
+            put("messages", messages)
+            put("temperature", temperature.toDouble())
+            put("max_tokens", maxOutputTokens)
+            if (lowReasoning && !modelId.trim().lowercase().startsWith("anthropic/")) {
+                put(
+                    "reasoning",
+                    JSONObject().apply {
+                        put("effort", "low")
+                        put("exclude", true)
+                    }
+                )
+            }
+        }
+    }
+
+    /** Parses `GET /api/v1/models` into slug -> USD per 1M tokens (input/output). */
+    internal fun parseOpenRouterPricing(body: String): Map<String, ModelPricing> {
+        val out = linkedMapOf<String, ModelPricing>()
+        val data = JSONObject(body).optJSONArray("data") ?: return out
+        for (i in 0 until data.length()) {
+            val m = data.optJSONObject(i) ?: continue
+            val id = m.optString("id").trim()
+            val pricing = m.optJSONObject("pricing") ?: continue
+            val prompt = pricing.optString("prompt").toDoubleOrNull() ?: continue
+            val completion = pricing.optString("completion").toDoubleOrNull() ?: continue
+            if (id.isBlank() || prompt < 0.0 || completion < 0.0) continue
+            out[id] = ModelPricing(prompt * 1_000_000.0, completion * 1_000_000.0)
+        }
+        return out
+    }
+
+    /** Live slug + per-token pricing from OpenRouter (public endpoint, no key required). */
+    suspend fun fetchOpenRouterModelPricing(): Map<String, ModelPricing> = withContext(Dispatchers.IO) {
+        val (status, body) = executeGetJson(
+            url = URL(OPENROUTER_MODELS_LIST_URL),
+            headers = mapOf(
+                "HTTP-Referer" to "https://github.com/boipoka-studio",
+                "X-Title" to "BoiPoka Studio"
+            ),
+            maxResponseBytes = MAX_MODELS_RESPONSE_BYTES
+        )
+        if (status !in 200..299) {
+            throw ByokApiException(
+                httpStatusCode = status,
+                provider = AiProviderMode.OPENROUTER,
+                message = formatHttpError(AiProviderMode.OPENROUTER, status, extractApiErrorMessage(body))
+            )
+        }
+        parseOpenRouterPricing(body)
+    }
+
+    /**
+     * Fetches currently supported live models directly from Google Gemini or OpenRouter
+     * so BYOK presets never go stale when providers retire older models.
+     */
+    suspend fun fetchAvailableModels(
+        mode: AiProviderMode,
+        apiKey: String
+    ): List<ByokModelPreset> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        when (mode) {
+            AiProviderMode.GOOGLE_GEMINI -> {
+                if (cleanKey.isEmpty()) {
+                    throw ByokApiException(
+                        httpStatusCode = 401,
+                        provider = AiProviderMode.GOOGLE_GEMINI,
+                        message = "লাইভ Gemini মডেল দেখতে আগে একটি বৈধ Gemini API Key লিখুন বা সেভ করুন।"
+                    )
+                }
+                val (status, body) = executeGetJson(
+                    url = URL(GEMINI_MODELS_LIST_URL),
+                    headers = mapOf("x-goog-api-key" to cleanKey),
+                    maxResponseBytes = MAX_MODELS_RESPONSE_BYTES
+                )
+                if (status !in 200..299) {
+                    val detail = extractApiErrorMessage(body)
+                    throw ByokApiException(
+                        httpStatusCode = status,
+                        provider = AiProviderMode.GOOGLE_GEMINI,
+                        message = formatHttpError(AiProviderMode.GOOGLE_GEMINI, status, detail)
+                    )
+                }
+                parseGeminiModelsList(body)
+            }
+            AiProviderMode.OPENROUTER -> {
+                val headers = buildMap {
+                    if (cleanKey.isNotEmpty()) {
+                        put("Authorization", "Bearer $cleanKey")
+                    }
+                    put("HTTP-Referer", "https://github.com/boipoka-studio")
+                    put("X-Title", "BoiPoka Studio")
+                }
+                val (status, body) = executeGetJson(
+                    url = URL(OPENROUTER_MODELS_LIST_URL),
+                    headers = headers,
+                    maxResponseBytes = MAX_MODELS_RESPONSE_BYTES
+                )
+                if (status !in 200..299) {
+                    val detail = extractApiErrorMessage(body)
+                    throw ByokApiException(
+                        httpStatusCode = status,
+                        provider = AiProviderMode.OPENROUTER,
+                        message = formatHttpError(AiProviderMode.OPENROUTER, status, detail)
+                    )
+                }
+                parseOpenRouterFreeModelsList(body)
+            }
+            AiProviderMode.BUILT_IN -> emptyList()
+        }
+    }
+
+    /**
+     * Synthesizes human-grade neural speech via the user's own Google Gemini API key
+     * using `responseModalities: ["AUDIO"]` and `speechConfig.voiceConfig.prebuiltVoiceConfig`
+     * with a 4 MB response cap so 24 kHz PCM base64 audio payloads are never truncated.
+     */
+    suspend fun synthesizeSpeechWithGoogleGemini(
+        apiKey: String,
+        text: String,
+        voiceName: String = "Sulafat",
+        languageCode: String = "bn-BD",
+        styleDirective: String = "",
+        preferLiteModel: Boolean = false
+    ): SynthesizedSpeechAudio = withContext(Dispatchers.IO) {
+        synthesizeSpeechWithGoogleGeminiInternal(
+            apiKey = apiKey,
+            text = text,
+            voiceName = voiceName,
+            languageCode = languageCode,
+            styleDirective = styleDirective,
+            preferLiteModel = preferLiteModel,
+            postExecutor = ::executePostJson
+        )
+    }
+
+    internal fun synthesizeSpeechWithGoogleGeminiInternal(
+        apiKey: String,
+        text: String,
+        voiceName: String = "Sulafat",
+        languageCode: String = "bn-BD",
+        styleDirective: String = "",
+        preferLiteModel: Boolean = false,
+        postExecutor: (URL, Map<String, String>, String, Int) -> Pair<Int, String>
+    ): SynthesizedSpeechAudio {
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotEmpty()) { "Google Gemini API key is empty." }
+        val cleanText = text.trim()
+        require(cleanText.isNotEmpty()) { "Speech text is empty." }
+
+        val candidateModels = (if (preferLiteModel) {
+            listOf(MODEL_TTS_LITE, MODEL_TTS, MODEL_TTS_PREVIEW_FALLBACK)
+        } else {
+            listOf(MODEL_TTS, MODEL_TTS_LITE, MODEL_TTS_PREVIEW_FALLBACK)
+        }).distinct()
+
+        val headers = mapOf("x-goog-api-key" to cleanKey)
+        val startMs = System.currentTimeMillis()
+        var lastError: Exception = ByokApiException(
+            httpStatusCode = 500,
+            provider = AiProviderMode.GOOGLE_GEMINI,
+            message = "Gemini BYOK TTS failed to synthesize audio."
+        )
+
+        for (modelName in candidateModels) {
+            val endpoint = URL("$GEMINI_API_BASE$modelName:generateContent")
+            val promptText = if (styleDirective.isNotBlank() && modelName != MODEL_TTS_PREVIEW_FALLBACK) {
+                "$styleDirective:\n$cleanText"
+            } else {
+                cleanText
+            }
+            val payload = JSONObject().apply {
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().put(JSONObject().put("text", promptText)))
+                        }
+                    )
+                )
+                put(
+                    "generationConfig",
+                    JSONObject().apply {
+                        put("responseModalities", JSONArray().put("AUDIO"))
+                        put(
+                            "speechConfig",
+                            JSONObject().apply {
+                                put(
+                                    "voiceConfig",
+                                    JSONObject().put(
+                                        "prebuiltVoiceConfig",
+                                        JSONObject().put("voiceName", voiceName)
+                                    )
+                                )
+                            }
+                        )
+                    }
+                )
+            }
+
+            val (status, body) = postExecutor(endpoint, headers, payload.toString(), MAX_AUDIO_RESPONSE_BYTES)
+            if (status in 200..299) {
+                val parsed = parseGeminiAudioResponse(body)
+                if (parsed != null && parsed.first.isNotEmpty()) {
+                    val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                    return SynthesizedSpeechAudio(
+                        bytes = parsed.first,
+                        mimeType = parsed.second,
+                        latencyMs = elapsed,
+                        usedByok = true
+                    )
+                }
+                lastError = ByokApiException(
+                    httpStatusCode = 200,
+                    provider = AiProviderMode.GOOGLE_GEMINI,
+                    message = "$modelName returned no audio inlineData."
+                )
+                continue
+            }
+
+            val detail = extractApiErrorMessage(body)
+            val apiError = ByokApiException(
+                httpStatusCode = status,
+                provider = AiProviderMode.GOOGLE_GEMINI,
+                message = formatHttpError(AiProviderMode.GOOGLE_GEMINI, status, detail)
+            )
+            lastError = apiError
+            // Invalid key / forbidden: abort immediately without trying other TTS models
+            if (status == 401 || status == 403) {
+                throw apiError
+            }
+        }
+
+        throw lastError
+    }
+
+    suspend fun testConnection(
+        mode: AiProviderMode,
+        apiKey: String,
+        modelId: String
+    ): ByokTestResult {
+        val trimmed = apiKey.trim()
+        if (trimmed.isEmpty()) {
+            return ByokTestResult(
+                success = false,
+                latencyMs = 0L,
+                messageBangla = "আগে একটি বৈধ API Key লিখুন।"
+            )
+        }
+        val start = System.currentTimeMillis()
+        return try {
+            val reply = when (mode) {
+                AiProviderMode.GOOGLE_GEMINI -> generateWithGoogleGemini(
+                    apiKey = trimmed,
+                    modelId = modelId,
+                    systemInstruction = "Reply concisely.",
+                    prompt = "Reply with only: OK",
+                    temperature = 0f,
+                    maxOutputTokens = 128,
+                    disableThinking = true
+                )
+                AiProviderMode.OPENROUTER -> generateWithOpenRouter(
+                    apiKey = trimmed,
+                    modelId = modelId,
+                    systemInstruction = "Reply concisely.",
+                    prompt = "Reply with only: OK",
+                    temperature = 0f,
+                    maxOutputTokens = 128
+                )
+                AiProviderMode.BUILT_IN -> "OK"
+            }
+            val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            ByokTestResult(
+                success = reply.isNotBlank(),
+                latencyMs = elapsed,
+                messageBangla = "✓ সংযোগ সফল! (${elapsed}ms • মডেল কাজ করছে)"
+            )
+        } catch (e: Exception) {
+            val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            ByokTestResult(
+                success = false,
+                latencyMs = elapsed,
+                messageBangla = "✗ ${e.message ?: "সংযোগ ব্যর্থ হয়েছে। কী ও ইন্টারনেট যাচাই করুন।"}"
+            )
+        }
+    }
+
+    private fun executeGetJson(
+        url: URL,
+        headers: Map<String, String>,
+        maxResponseBytes: Int = MAX_RESPONSE_BYTES
+    ): Pair<Int, String> {
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
+            doInput = true
+            useCaches = false
+            setRequestProperty("Accept", "application/json")
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+        return try {
+            val status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            val text = if (stream != null) readBoundedUtf8(stream, maxResponseBytes) else ""
+            status to text
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun executePostJson(
+        url: URL,
+        headers: Map<String, String>,
+        jsonBody: String,
+        maxResponseBytes: Int = MAX_RESPONSE_BYTES
+    ): Pair<Int, String> {
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
+            doInput = true
+            doOutput = true
+            useCaches = false
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Accept", "application/json")
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+        return try {
+            val bodyBytes = jsonBody.toByteArray(Charsets.UTF_8)
+            conn.setFixedLengthStreamingMode(bodyBytes.size)
+            conn.outputStream.use { out ->
+                out.write(bodyBytes)
+                out.flush()
+            }
+            val status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            val text = if (stream != null) readBoundedUtf8(stream, maxResponseBytes) else ""
+            status to text
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun readBoundedUtf8(stream: InputStream, maxBytes: Int): String {
+        BufferedInputStream(stream).use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var remaining = maxBytes
+            while (remaining > 0) {
+                val read = input.read(buf, 0, minOf(buf.size, remaining))
+                if (read <= 0) break
+                out.write(buf, 0, read)
+                remaining -= read
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
+    }
+
+    internal fun parseGeminiModelsList(jsonStr: String): List<ByokModelPreset> {
+        if (jsonStr.isBlank()) return emptyList()
+        return runCatching {
+            val root = JSONObject(jsonStr)
+            val arr = root.optJSONArray("models") ?: return@runCatching emptyList()
+            val parsed = mutableListOf<ByokModelPreset>()
+            val seen = mutableSetOf<String>()
+
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                var supportsGenerateContent = false
+                for (m in 0 until methods.length()) {
+                    if (methods.optString(m).equals("generateContent", ignoreCase = true)) {
+                        supportsGenerateContent = true
+                        break
+                    }
+                }
+                if (!supportsGenerateContent) continue
+
+                val rawName = obj.optString("name", "").trim()
+                val cleanId = rawName.removePrefix("models/").trim()
+                val safeId = ByokProviderStore.sanitizeModelId(cleanId, "")
+                if (safeId.isEmpty()) continue
+
+                val lower = safeId.lowercase()
+                if (!lower.startsWith("gemini")) continue
+                val excluded = lower.contains("embedding") ||
+                    lower.contains("imagen") ||
+                    lower.contains("aqa") ||
+                    lower.contains("tts") ||
+                    lower.contains("image") ||
+                    lower.contains("veo") ||
+                    lower.contains("lyria") ||
+                    lower.contains("audio") ||
+                    lower.contains("robotics") ||
+                    lower.contains("computer-use")
+                if (excluded) continue
+                if (!seen.add(lower)) continue
+
+                val displayName = obj.optString("displayName", "").trim().ifBlank {
+                    formatModelDisplayName(safeId)
+                }
+                val badge = when {
+                    lower == AiModelConstants.MODEL_GEMINI_STANDARD -> "Book-Grade"
+                    lower == AiModelConstants.MODEL_GEMINI_FLASH -> "Free Tier"
+                    lower.contains("lite") -> "Ultra Fast"
+                    lower.startsWith("gemini-4") -> "Gen 4"
+                    lower.startsWith("gemini-3.8") || lower.startsWith("gemini-3.5") -> "Live"
+                    else -> "Live"
+                }
+                parsed.add(ByokModelPreset(id = safeId, label = displayName, badge = badge))
+            }
+
+            parsed.sortedWith(
+                compareBy<ByokModelPreset> { geminiModelSortRank(it.id) }
+                    .thenBy { it.id.lowercase() }
+            ).take(12)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun geminiModelSortRank(modelId: String): Int {
+        val lower = modelId.lowercase()
+        return when {
+            lower == AiModelConstants.MODEL_GEMINI_STANDARD -> 0
+            lower == AiModelConstants.MODEL_GEMINI_FLASH -> 1
+            lower == AiModelConstants.MODEL_GEMINI_LITE -> 2
+            lower.startsWith("gemini-4") -> 3
+            lower.startsWith("gemini-3.8") -> 4
+            lower.startsWith("gemini-3.5") -> 5
+            lower.startsWith("gemini-3") -> 6
+            else -> 10
+        }
+    }
+
+    internal fun parseOpenRouterFreeModelsList(jsonStr: String): List<ByokModelPreset> {
+        val result = mutableListOf(
+            ByokModelPreset("openrouter/free", "Auto Free Router", "Always Works")
+        )
+        if (jsonStr.isBlank()) return result
+        return runCatching {
+            val root = JSONObject(jsonStr)
+            val arr = root.optJSONArray("data") ?: return@runCatching result
+            val seen = mutableSetOf("openrouter/free")
+            val discovered = mutableListOf<ByokModelPreset>()
+
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val rawId = obj.optString("id", "").trim()
+                val safeId = ByokProviderStore.sanitizeModelId(rawId, "")
+                if (safeId.isEmpty()) continue
+                val lower = safeId.lowercase()
+                if (lower == "openrouter/free") continue
+
+                val pricing = obj.optJSONObject("pricing")
+                val promptZero = isZeroPrice(pricing?.optString("prompt"))
+                val completionZero = isZeroPrice(pricing?.optString("completion"))
+                val isFree = (promptZero && completionZero) || lower.endsWith(":free")
+                if (!isFree) continue
+
+                val excluded = lower.contains("embedding") ||
+                    lower.contains("whisper") ||
+                    lower.contains("tts") ||
+                    lower.contains("dall-e") ||
+                    lower.contains("image-gen")
+                if (excluded) continue
+                if (!seen.add(lower)) continue
+
+                val rawLabel = obj.optString("name", "").trim()
+                    .substringAfter(": ")
+                    .replace(" (free)", "", ignoreCase = true)
+                    .trim()
+                    .ifBlank { formatModelDisplayName(safeId.substringAfterLast('/').removeSuffix(":free")) }
+                discovered.add(
+                    ByokModelPreset(
+                        id = safeId,
+                        label = rawLabel.take(32),
+                        badge = "Free"
+                    )
+                )
+            }
+
+            val prioritized = discovered.sortedWith(
+                compareBy<ByokModelPreset> { openRouterFreeSortRank(it.id) }
+                    .thenBy { it.label.lowercase() }
+            ).take(11)
+
+            result.addAll(prioritized)
+            result
+        }.getOrDefault(result)
+    }
+
+    private fun isZeroPrice(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        val parsed = trimmed.toDoubleOrNull() ?: return false
+        return parsed == 0.0
+    }
+
+    private fun openRouterFreeSortRank(modelId: String): Int {
+        val lower = modelId.lowercase()
+        return when {
+            lower.startsWith("google/gemini") -> 0
+            lower.startsWith("deepseek/") -> 1
+            lower.startsWith("meta-llama/") -> 2
+            lower.startsWith("qwen/") -> 3
+            lower.startsWith("mistralai/") -> 4
+            else -> 8
+        }
+    }
+
+    private fun formatModelDisplayName(modelId: String): String {
+        return modelId
+            .split('-', '_')
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { part ->
+                part.replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase() else ch.toString() }
+            }
+            .ifBlank { modelId }
+    }
+
+    internal fun parseGeminiGenerateContentResponse(jsonStr: String): String {
+        if (jsonStr.isBlank()) return ""
+        return runCatching {
+            val root = JSONObject(jsonStr)
+            val candidates = root.optJSONArray("candidates") ?: return@runCatching ""
+            if (candidates.length() == 0) return@runCatching ""
+            val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return@runCatching ""
+            val parts = content.optJSONArray("parts") ?: return@runCatching ""
+            val answerBuilder = StringBuilder()
+            val fallbackBuilder = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                val piece = part.optString("text", "")
+                if (piece.isEmpty()) continue
+                fallbackBuilder.append(piece)
+                if (!part.optBoolean("thought", false)) {
+                    answerBuilder.append(piece)
+                }
+            }
+            val answer = answerBuilder.toString().trim()
+            if (answer.isNotEmpty()) answer else fallbackBuilder.toString().trim()
+        }.getOrDefault("")
+    }
+
+    /**
+     * Parses base64 `inlineData` audio bytes + mimeType from a Gemini `responseModalities: ["AUDIO"]`
+     * response JSON.
+     */
+    internal fun parseGeminiAudioResponse(jsonStr: String): Pair<ByteArray, String>? {
+        if (jsonStr.isBlank()) return null
+        return runCatching {
+            val root = JSONObject(jsonStr)
+            val candidates = root.optJSONArray("candidates") ?: return@runCatching null
+            for (c in 0 until candidates.length()) {
+                val content = candidates.optJSONObject(c)?.optJSONObject("content") ?: continue
+                val parts = content.optJSONArray("parts") ?: continue
+                for (p in 0 until parts.length()) {
+                    val part = parts.optJSONObject(p) ?: continue
+                    val inlineObj = part.optJSONObject("inlineData")
+                        ?: part.optJSONObject("inline_data")
+                        ?: continue
+                    val base64Data = inlineObj.optString("data", "").trim()
+                    if (base64Data.isEmpty()) continue
+                    val mimeType = inlineObj.optString("mimeType", "")
+                        .ifBlank { inlineObj.optString("mime_type", "") }
+                        .ifBlank { "audio/L16;codec=pcm;rate=24000" }
+                    val decoded = Base64.decode(base64Data, Base64.DEFAULT)
+                    if (decoded.isNotEmpty()) {
+                        return@runCatching decoded to mimeType
+                    }
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    internal fun parseOpenRouterChatResponse(jsonStr: String): String {
+        if (jsonStr.isBlank()) return ""
+        return runCatching {
+            val root = JSONObject(jsonStr)
+            val choices = root.optJSONArray("choices") ?: return@runCatching ""
+            if (choices.length() == 0) return@runCatching ""
+            val msg = choices.optJSONObject(0)?.optJSONObject("message") ?: return@runCatching ""
+            val rawContent = msg.opt("content") ?: return@runCatching ""
+            if (rawContent === JSONObject.NULL) return@runCatching ""
+            when (rawContent) {
+                is String -> rawContent.trim()
+                is JSONArray -> buildString {
+                    for (i in 0 until rawContent.length()) {
+                        val item = rawContent.opt(i)
+                        if (item is String) {
+                            append(item)
+                        } else if (item is JSONObject) {
+                            val txt = item.optString("text", "")
+                            if (txt.isNotEmpty()) append(txt)
+                        }
+                    }
+                }.trim()
+                else -> rawContent.toString().trim().takeUnless { it.equals("null", ignoreCase = true) }.orEmpty()
+            }
+        }.getOrDefault("")
+    }
+
+    internal fun extractApiErrorMessage(jsonBody: String): String {
+        if (jsonBody.isBlank()) return ""
+        return runCatching {
+            val root = JSONObject(jsonBody)
+            val errObj = root.optJSONObject("error")
+            val msg = errObj?.optString("message").orEmpty().ifBlank {
+                root.optString("message").orEmpty()
+            }
+            msg.trim().take(200)
+        }.getOrDefault("")
+    }
+
+    private fun formatHttpError(provider: AiProviderMode, status: Int, detail: String): String {
+        val name = if (provider == AiProviderMode.GOOGLE_GEMINI) "Google Gemini" else "OpenRouter"
+        val cleanDetail = detail.take(140)
+        return when (status) {
+            401, 403 -> "HTTP $status: $name API Key সঠিক নয় বা অনুমতি নেই। ${cleanDetail.ifBlank { "" }}".trim()
+            402 -> "HTTP 402: $name অ্যাকাউন্টে ক্রেডিট নেই (ফ্রি :free মডেল বাছাই করুন)।"
+            404 -> "HTTP 404: নির্বাচিত $name মডেলটি পাওয়া যায়নি। লাইভ মডেল রিফ্রেশ করে অন্য মডেল বাছাই করুন।"
+            429 -> "HTTP 429 Too Many Requests ($name rate limit): ${cleanDetail.ifBlank { "Please retry shortly." }}"
+            500, 502, 503, 504 -> "HTTP $status: $name সার্ভার সাময়িকভাবে ব্যস্ত। ${cleanDetail.ifBlank { "" }}".trim()
+            else -> "HTTP $status ($name): ${cleanDetail.ifBlank { "Request failed" }}"
+        }
+    }
+}

@@ -1,0 +1,33 @@
+*.iml
+.gradle
+.kotlin
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+.env
+debug.keystore
+debug.keystore.base64
+*.jks
+*.keystore
+*-debug.log
+
+# Private Firebase project config (contributors supply their own for cloud sync / built-in AI)
+app/google-services.json
+app/src/main/res/values/firebase_applet_config.xml
+firebase-applet-config.json
+
+# Generated APK / AAB artifacts
+.build-outputs/
+*.apk
+*.aab
+

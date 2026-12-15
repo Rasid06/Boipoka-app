@@ -1,0 +1,6 @@
+{
+  "summary":  "Implementation plan for BoiPoka Studio v11.0.0 upgrade on Android (Jetpack Compose), starting with Phase 1 Mobile UI Bug Fixes & Visual Polish, followed by phased rollout of v11 features and automated Robolectric UI regression tests.",
+  "updatedAt":  "2026-12-02T08:15:56.540635117Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}
