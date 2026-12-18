@@ -486,7 +486,7 @@ internal fun AboutBoiPokaSectionContent(
     }
 
     Text(
-        text = "BoiPoka Studio v14 — Local-first PDF, EPUB, Scanned OCR & Web Article reader powered by Gemini 4 Hydrogen, ML Kit On-Device Translation & OCR, MediaSession Bluetooth Audiobook Narration with WAV Export, Room v9 persistent Ask-Your-Book chat, 4-mode SM-2 Flashcard Drills, and Cloud + Offline JSON Backup.",
+        text = "BoiPoka Studio v15.1 — Local-first PDF (Scroll + 3D Page Flip), EPUB, Scanned OCR & Web Article reader powered by Gemini 4 Hydrogen, 15-Page Capped Full-Book Summary Engine, ML Kit On-Device Translation & OCR, MediaSession Bluetooth Audiobook Narration with WAV Export, Room persistent Ask-Your-Book chat, 4-mode SM-2 Flashcard Drills, and Cloud + Offline JSON Backup.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )

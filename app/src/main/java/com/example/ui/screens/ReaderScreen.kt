@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -14,6 +15,8 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -701,7 +704,12 @@ fun ReaderScreen(
                             .padding(
                                 start = 12.dp,
                                 end = 12.dp,
-                                bottom = if (readAlongState.active) 210.dp else 84.dp
+                                bottom = when {
+                                    readAlongState.active && showTopChrome -> 244.dp
+                                    readAlongState.active -> 192.dp
+                                    showTopChrome -> 84.dp
+                                    else -> 24.dp
+                                }
                             )
                     )
 
@@ -750,9 +758,9 @@ fun ReaderScreen(
                                 .padding(
                                     end = 12.dp,
                                     bottom = when {
-                                        readAlongState.active && showTopChrome -> 154.dp
-                                        readAlongState.active -> 104.dp
-                                        showTopChrome -> 74.dp
+                                        readAlongState.active && showTopChrome -> 244.dp
+                                        readAlongState.active -> 192.dp
+                                        showTopChrome -> 76.dp
                                         else -> 18.dp
                                     }
                                 )
@@ -948,8 +956,16 @@ fun ReaderScreen(
             // True Floating Reader More Menu Overlay (inside root BoxWithConstraints so page text NEVER reflows!)
             AnimatedVisibility(
                 visible = showMoreMenu,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = fadeIn(tween(160)) + scaleIn(
+                    initialScale = 0.94f,
+                    transformOrigin = TransformOrigin(0.95f, 0.05f),
+                    animationSpec = tween(180, easing = FastOutSlowInEasing)
+                ),
+                exit = fadeOut(tween(120)) + scaleOut(
+                    targetScale = 0.95f,
+                    transformOrigin = TransformOrigin(0.95f, 0.05f),
+                    animationSpec = tween(120)
+                ),
                 modifier = Modifier.fillMaxSize()
             ) {
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -1562,7 +1578,7 @@ private fun ReaderStudioPanelContent(
                 selected = studioTab == 4,
                 onClick = { onSelectTab(4) },
                 text = { Text("এক্সপোর্ট") },
-                icon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                icon = { Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp)) },
                 modifier = Modifier.testTag("studio_tab_export")
             )
             Tab(
@@ -1589,7 +1605,14 @@ private fun ReaderStudioPanelContent(
         }
         HorizontalDivider()
 
-        when (studioTab) {
+        AnimatedContent(
+            targetState = studioTab,
+            transitionSpec = {
+                fadeIn(tween(170)) togetherWith fadeOut(tween(120))
+            },
+            label = "reader_studio_tab_transition"
+        ) { activeTab ->
+        when (activeTab) {
             0 -> LookupStudioTab(
                 translationMode = translationMode,
                 targetLanguage = resolvedTarget,
@@ -1721,6 +1744,7 @@ private fun ReaderStudioPanelContent(
                     onGenerateQuiz = viewModel::generateCurrentPageQuiz
                 )
             }
+        }
         }
     }
 }

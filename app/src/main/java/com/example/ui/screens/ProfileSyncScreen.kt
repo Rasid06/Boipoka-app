@@ -129,10 +129,32 @@ fun ProfileSyncScreen(
     // Category index mapping in LazyColumn:
     // 0: Header, 1: Search Bar, 2: Quick Jump Row, 3..12: Categories A..J
     val categoryOrder = remember { SettingsCategoryId.entries }
+    var expandedCategories by remember {
+        mutableStateOf(
+            setOf(
+                SettingsCategoryId.ACCOUNT_SYNC,
+                SettingsCategoryId.APPEARANCE,
+                SettingsCategoryId.AI_TRANSLATION,
+                SettingsCategoryId.READING
+            )
+        )
+    }
+
+    fun toggleCategoryExpanded(category: SettingsCategoryId) {
+        expandedCategories = if (category in expandedCategories) {
+            expandedCategories - category
+        } else {
+            expandedCategories + category
+        }
+    }
+
+    fun isSectionExpanded(category: SettingsCategoryId): Boolean =
+        searchQuery.isNotBlank() || category in expandedCategories || highlightedCategory == category
 
     fun jumpToCategory(category: SettingsCategoryId) {
         val offset = 3 + categoryOrder.indexOf(category).coerceAtLeast(0)
         searchQuery = ""
+        expandedCategories = expandedCategories + category
         highlightedCategory = category
         scope.launch {
             listState.animateScrollToItem(offset)
@@ -334,7 +356,9 @@ fun ProfileSyncScreen(
                         categoryId = SettingsCategoryId.ACCOUNT_SYNC,
                         icon = iconForCategory(SettingsCategoryId.ACCOUNT_SYNC),
                         badgeText = if (currentUser != null) "Connected" else "Local",
-                        highlighted = highlightedCategory == SettingsCategoryId.ACCOUNT_SYNC
+                        highlighted = highlightedCategory == SettingsCategoryId.ACCOUNT_SYNC,
+                        expanded = isSectionExpanded(SettingsCategoryId.ACCOUNT_SYNC),
+                        onToggleExpand = { toggleCategoryExpanded(SettingsCategoryId.ACCOUNT_SYNC) }
                     ) {
                         AccountSyncSectionContent(
                             dashboard = dashboard,
@@ -395,7 +419,9 @@ fun ProfileSyncScreen(
                         categoryId = SettingsCategoryId.APPEARANCE,
                         icon = iconForCategory(SettingsCategoryId.APPEARANCE),
                         badgeText = prefs.themeMode.uppercase(),
-                        highlighted = highlightedCategory == SettingsCategoryId.APPEARANCE
+                        highlighted = highlightedCategory == SettingsCategoryId.APPEARANCE,
+                        expanded = isSectionExpanded(SettingsCategoryId.APPEARANCE),
+                        onToggleExpand = { toggleCategoryExpanded(SettingsCategoryId.APPEARANCE) }
                     ) {
                         AppearanceSectionContent(prefs = prefs, viewModel = viewModel)
                     }
@@ -407,7 +433,9 @@ fun ProfileSyncScreen(
                         categoryId = SettingsCategoryId.AI_TRANSLATION,
                         icon = iconForCategory(SettingsCategoryId.AI_TRANSLATION),
                         badgeText = "24 Languages",
-                        highlighted = highlightedCategory == SettingsCategoryId.AI_TRANSLATION
+                        highlighted = highlightedCategory == SettingsCategoryId.AI_TRANSLATION,
+                        expanded = isSectionExpanded(SettingsCategoryId.AI_TRANSLATION),
+                        onToggleExpand = { toggleCategoryExpanded(SettingsCategoryId.AI_TRANSLATION) }
                     ) {
                         AiTranslationSectionContent(prefs = prefs, viewModel = viewModel)
                     }
@@ -419,7 +447,9 @@ fun ProfileSyncScreen(
                         categoryId = SettingsCategoryId.READING,
                         icon = iconForCategory(SettingsCategoryId.READING),
                         badgeText = "${prefs.bnFontSize}sp",
-                        highlighted = highlightedCategory == SettingsCategoryId.READING
+                        highlighted = highlightedCategory == SettingsCategoryId.READING,
+                        expanded = isSectionExpanded(SettingsCategoryId.READING),
+                        onToggleExpand = { toggleCategoryExpanded(SettingsCategoryId.READING) }
                     ) {
                         ReadingPreferencesSectionContent(prefs = prefs, viewModel = viewModel)
                     }
@@ -431,7 +461,9 @@ fun ProfileSyncScreen(
                         categoryId = SettingsCategoryId.AUDIO_VOICE,
                         icon = iconForCategory(SettingsCategoryId.AUDIO_VOICE),
                         badgeText = "AI TTS",
-                        highlighted = highlightedCategory == SettingsCategoryId.AUDIO_VOICE
+                        highlighted = highlightedCategory == SettingsCategoryId.AUDIO_VOICE,
+                        expanded = isSectionExpanded(SettingsCategoryId.AUDIO_VOICE),
+                        onToggleExpand = { toggleCategoryExpanded(SettingsCategoryId.AUDIO_VOICE) }
                     ) {
                         AudioVoiceSectionContent(prefs = prefs, ttsState = ttsState, viewModel = viewModel)
                     }
@@ -443,7 +475,9 @@ fun ProfileSyncScreen(
                         categoryId = SettingsCategoryId.READING_HABITS,
                         icon = iconForCategory(SettingsCategoryId.READING_HABITS),
                         badgeText = "${prefs.dailyReadingGoalMinutes}m/day",
-                        highlighted = highlightedCategory == SettingsCategoryId.READING_HABITS
+                        highlighted = highlightedCategory == SettingsCategoryId.READING_HABITS,
+                        expanded = isSectionExpanded(SettingsCategoryId.READING_HABITS),
+                        onToggleExpand = { toggleCategoryExpanded(SettingsCategoryId.READING_HABITS) }
                     ) {
                         ReadingHabitsSectionContent(
                             prefs = prefs,
@@ -461,7 +495,9 @@ fun ProfileSyncScreen(
                         categoryId = SettingsCategoryId.READING_STATS,
                         icon = iconForCategory(SettingsCategoryId.READING_STATS),
                         badgeText = formatStreakBadge(prefs.studyStreakDays),
-                        highlighted = highlightedCategory == SettingsCategoryId.READING_STATS
+                        highlighted = highlightedCategory == SettingsCategoryId.READING_STATS,
+                        expanded = isSectionExpanded(SettingsCategoryId.READING_STATS),
+                        onToggleExpand = { toggleCategoryExpanded(SettingsCategoryId.READING_STATS) }
                     ) {
                         ReadingStatisticsSectionContent(dashboard = dashboard, viewModel = viewModel)
                     }
@@ -473,7 +509,9 @@ fun ProfileSyncScreen(
                         categoryId = SettingsCategoryId.PERFORMANCE_STORAGE,
                         icon = iconForCategory(SettingsCategoryId.PERFORMANCE_STORAGE),
                         badgeText = SettingsV13Catalog.formatBytesHuman(dashboard.storageBreakdown.totalCacheBytes),
-                        highlighted = highlightedCategory == SettingsCategoryId.PERFORMANCE_STORAGE
+                        highlighted = highlightedCategory == SettingsCategoryId.PERFORMANCE_STORAGE,
+                        expanded = isSectionExpanded(SettingsCategoryId.PERFORMANCE_STORAGE),
+                        onToggleExpand = { toggleCategoryExpanded(SettingsCategoryId.PERFORMANCE_STORAGE) }
                     ) {
                         PerformanceStorageSectionContent(dashboard = dashboard, viewModel = viewModel)
                     }
@@ -485,7 +523,9 @@ fun ProfileSyncScreen(
                         categoryId = SettingsCategoryId.ADVANCED_DEV,
                         icon = iconForCategory(SettingsCategoryId.ADVANCED_DEV),
                         badgeText = if (prefs.developerModeEnabled) "ON" else "OFF",
-                        highlighted = highlightedCategory == SettingsCategoryId.ADVANCED_DEV
+                        highlighted = highlightedCategory == SettingsCategoryId.ADVANCED_DEV,
+                        expanded = isSectionExpanded(SettingsCategoryId.ADVANCED_DEV),
+                        onToggleExpand = { toggleCategoryExpanded(SettingsCategoryId.ADVANCED_DEV) }
                     ) {
                         AdvancedDeveloperSectionContent(
                             prefs = prefs,
@@ -503,7 +543,9 @@ fun ProfileSyncScreen(
                         categoryId = SettingsCategoryId.ABOUT,
                         icon = iconForCategory(SettingsCategoryId.ABOUT),
                         badgeText = "v${BuildConfig.VERSION_NAME}",
-                        highlighted = highlightedCategory == SettingsCategoryId.ABOUT
+                        highlighted = highlightedCategory == SettingsCategoryId.ABOUT,
+                        expanded = isSectionExpanded(SettingsCategoryId.ABOUT),
+                        onToggleExpand = { toggleCategoryExpanded(SettingsCategoryId.ABOUT) }
                     ) {
                         AboutBoiPokaSectionContent(
                             onShowMessage = { msg ->

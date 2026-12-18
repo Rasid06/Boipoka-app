@@ -466,4 +466,38 @@ class Phase15SummaryEngineTest {
         // Unsynced slugs fall back to built-in pricing.
         assertEquals(1.50, reloaded.pricingFor(SummaryModelCatalog.GEMINI_4_HYDROGEN).inputPerMillionUsd, 1e-9)
     }
+
+    @Test
+    fun bookWise15PageCap_preventsSectionFloorInflation_andTrimsSectionProseCleanly() {
+        val bnProfile = SummaryLanguageConfig.scriptProfileFor("bn")
+        val enProfile = SummaryLanguageConfig.scriptProfileFor("en")
+        for (pages in listOf(50, 250, 500, 800, 2000)) {
+            for (depth in SummaryDepthPreset.entries) {
+                val plan = SummaryLanguageConfig.buildBudgetPlan(pages, "bn", depth)
+                assertTrue(
+                    "targetPages=${plan.targetPages} exceeded 15 for ${pages}p/$depth",
+                    plan.targetPages <= SummaryLanguageConfig.MAX_SUMMARY_PAGES
+                )
+                val weights = List(plan.estimatedSections) { (it % 5) + 1 }
+                val budgets = SummaryLanguageConfig.allocateSectionBudgets(weights, plan.totalTargetUnits, bnProfile)
+                assertTrue(
+                    "Sum of section budgets (${budgets.sum()}) exceeded 15-page max (${15 * bnProfile.unitsPerPage}) for ${pages}p/$depth",
+                    budgets.sum() <= SummaryLanguageConfig.MAX_SUMMARY_PAGES * bnProfile.unitsPerPage
+                )
+            }
+        }
+
+        val longBangla = (1..30).joinToString(" ") { idx -> "এটি বাক্য নম্বর $idx এবং গল্পের একটি গুরুত্বপূর্ণ অংশ।" }
+        val trimmed = FullBookSummaryEngine.enforceSectionUnitCap(longBangla, targetUnits = 45, profile = bnProfile)
+        val counted = SummaryLanguageConfig.countNarrativeUnits(trimmed, bnProfile)
+        assertTrue("Expected <= 45 words after cap, got $counted", counted <= 45)
+        assertTrue("Expected sentence-boundary ending with ।, got: $trimmed", trimmed.endsWith("।"))
+
+        // Settings search catalog discovers the new PDF Page Flip animation option
+        val flipMatches = com.example.ui.screens.SettingsV13Catalog.search("page flip", developerModeEnabled = false)
+        assertTrue(flipMatches.any { it.id == "pdf_page_flip_animation" })
+        val banglaFlipMatches = com.example.ui.screens.SettingsV13Catalog.search("পাতা উল্টানো", developerModeEnabled = false)
+        assertTrue(banglaFlipMatches.any { it.id == "pdf_page_flip_animation" })
+        assertTrue(enProfile.unitsPerPage == 350)
+    }
 }

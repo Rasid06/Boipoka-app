@@ -69,9 +69,24 @@ android {
       isIncludeAndroidResources = true
       all {
         val robolectricDir = file("/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
+        val userHome = System.getProperty("user.home").orEmpty()
+        val m2RoboDir = File(userHome, ".m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
+        val spaceFreeStageDir = File(rootDir, "build/robolectric-deps")
         if (robolectricDir.isDirectory) {
           it.systemProperty("robolectric.offline", "true")
           it.systemProperty("robolectric.dependency.dir", robolectricDir.absolutePath)
+        } else if (userHome.contains(' ') && !spaceFreeStageDir.absolutePath.contains(' ') && m2RoboDir.isDirectory) {
+          spaceFreeStageDir.mkdirs()
+          m2RoboDir.listFiles()?.filter { f -> f.isFile && f.name.endsWith(".jar") }?.forEach { jar ->
+            val dst = File(spaceFreeStageDir, jar.name)
+            if (!dst.exists() || dst.length() != jar.length()) {
+              jar.copyTo(dst, overwrite = true)
+            }
+          }
+          if (spaceFreeStageDir.listFiles()?.any { f -> f.name.endsWith(".jar") } == true) {
+            it.systemProperty("robolectric.offline", "true")
+            it.systemProperty("robolectric.dependency.dir", spaceFreeStageDir.absolutePath)
+          }
         }
       }
     }

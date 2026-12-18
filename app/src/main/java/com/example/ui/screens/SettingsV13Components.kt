@@ -214,9 +214,11 @@ fun SettingsSectionCard(
                 }
             }
 
-            if (expanded) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                content()
+            androidx.compose.animation.AnimatedVisibility(visible = expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    content()
+                }
             }
         }
     }

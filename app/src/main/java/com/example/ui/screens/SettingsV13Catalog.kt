@@ -66,7 +66,7 @@ enum class SettingsCategoryId(
         shortLabel = "About",
         titleEn = "About BoiPoka",
         titleBn = "বইপোকা স্টুডিও সম্পর্কে",
-        subtitleBn = "ভার্সন ১৪.০.০, প্রাইভেসি ও সাপোর্ট"
+        subtitleBn = "ভার্সন ১৫.১.০, প্রাইভেসি ও সাপোর্ট"
     )
 }
 

@@ -304,7 +304,8 @@ private fun FlashcardLobbyView(
         }
 
         Card(
-            shape = RoundedCornerShape(24.dp),
+            shape = RoundedCornerShape(22.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -315,7 +316,7 @@ private fun FlashcardLobbyView(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(176.dp)
+                        .height(118.dp)
                 )
                 Column(
                     modifier = Modifier.padding(18.dp),
