@@ -908,7 +908,7 @@ internal fun CleanEditorialHeader(
                             .testTag("brand_version_pill")
                     ) {
                         Text(
-                            text = "v14",
+                            text = "v15",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFamily = SoraFontFamily,
                                 fontSize = 11.sp,

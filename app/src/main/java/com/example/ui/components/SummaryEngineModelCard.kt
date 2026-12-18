@@ -262,9 +262,10 @@ fun SummaryModelQuickPills(
 ) {
     val favoriteSlug = quickFavoriteSlug(settings)
     val pills = listOf(
+        Triple("Free Dual", SummaryModelCatalog.OPENROUTER_FREE_AUTO, "pill_free_dual"),
         Triple("Budget", SummaryModelCatalog.GEMINI_25_FLASH, "pill_budget"),
-        Triple("Non-Fiction / Everyday", SummaryModelCatalog.GEMINI_4_HYDROGEN, "pill_everyday"),
-        Triple("Favorite Novel", favoriteSlug, "pill_favorite")
+        Triple("Everyday", SummaryModelCatalog.GEMINI_4_HYDROGEN, "pill_everyday"),
+        Triple("Novel", favoriteSlug, "pill_favorite")
     )
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(

@@ -498,7 +498,7 @@ internal fun AboutBoiPokaSectionContent(
         OutlinedButton(
             onClick = {
                 activeDialog = "Privacy Policy" to
-                    "BoiPoka Studio v14 is local-first. Your imported PDFs, EPUBs, bookmarks, highlights, notes, chat logs, and flashcards remain stored on your device in Room.\n\n" +
+                    "BoiPoka Studio v15 is local-first. Your imported PDFs, EPUBs, bookmarks, highlights, notes, chat logs, and flashcards remain stored on your device in Room.\n\n" +
                     "• Online AI translation and Gemini Flash TTS send only the selected passage or page you request to Firebase AI Logic.\n" +
                     "• Cloud Sync is strictly optional and gated behind Google Sign-In with per-user Firestore security rules.\n" +
                     "• Signed-in users can permanently delete their account and all synced cloud data anytime from Settings → Account & Cloud Sync → Delete Account & Cloud Data.\n" +
@@ -514,7 +514,7 @@ internal fun AboutBoiPokaSectionContent(
         OutlinedButton(
             onClick = {
                 activeDialog = "Terms of Service" to
-                    "BoiPoka Studio v14 is designed for personal reading, language learning, and study.\n\n" +
+                    "BoiPoka Studio v15 is designed for personal reading, language learning, and study.\n\n" +
                     "• You retain full ownership of all personal documents, notes, highlights, and wordbooks you import or create.\n" +
                     "• AI translations and summaries are provided as reading aids and may occasionally require human judgment.\n" +
                     "• Please respect applicable copyright laws for books you import."

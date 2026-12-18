@@ -88,7 +88,7 @@ class BoiPokaHomeWidgetProvider : AppWidgetProvider() {
             }
 
             val activeDays = sessions.count { it.readingSeconds >= 30 || it.pagesRead > 0 }
-            val streakLabel = if (activeDays > 0) "🔥 $activeDays দিন পাঠ" else "✦ BoiPoka v13"
+            val streakLabel = if (activeDays > 0) "🔥 $activeDays দিন পাঠ" else "✦ BoiPoka v15"
 
             val dayOfYear = Calendar.getInstance().get(Calendar.DAY_OF_YEAR)
             val (wotdWord, wotdMeaning) = if (words.isNotEmpty()) {

@@ -2,8 +2,14 @@ package com.example.data.summary
 
 import android.content.Context
 import android.util.Log
+import com.example.data.ai.AiModelConstants
 import com.example.data.ai.BoiPokaAiRepository
 import com.example.data.ai.ByokApiException
+import com.example.data.ai.DualApiOrchestrator
+import com.example.data.ai.DualIndexedTask
+import com.example.data.ai.DualProviderLane
+import com.example.data.ai.DualRoutingPolicy
+import com.example.data.ai.OpenRouterModelTier
 import com.example.data.ai.SummaryCallOptions
 import com.example.data.language.LanguageDetector
 import com.example.data.language.LanguageRegistry
@@ -73,7 +79,9 @@ data class FullBookSummaryUiState(
     val retryBanner: String? = null,
     val errorMessage: String? = null,
     val needsApiKeyAction: Boolean = false,
-    val activeSummaryKey: String = ""
+    val activeSummaryKey: String = "",
+    val isDualTurboActive: Boolean = false,
+    val activeProviderBadge: String = ""
 ) {
     val isRunning: Boolean
         get() = phase in setOf(
@@ -339,6 +347,17 @@ class FullBookSummaryEngine(
         try {
             val routing = resolveSummaryRouting(modelOverrideSlug)
             usedOpenRouterRouting = routing.pass2 != null
+            val syncedPricing = summaryPrefs?.current()?.syncedPricing.orEmpty()
+            val effectiveOrSlug = routing.pass2?.modelSlug
+                ?: aiRepository.byokStore?.currentConfig()?.openRouterModelId
+            val orTier = DualApiOrchestrator.classifyOpenRouterTier(effectiveOrSlug, syncedPricing)
+            val dualReady = aiRepository.isDualApiParallelActive()
+            val dualBadge = when {
+                dualReady && orTier == OpenRouterModelTier.PAID -> "⚡ Dual Turbo • Gemini + OpenRouter Paid"
+                dualReady -> "⚡ Dual Turbo • Map: Gemini+OR Free → Bangla: Gemini"
+                aiRepository.hasOpenRouterLaneAvailable() -> "OpenRouter (${orTier.name})"
+                else -> aiRepository.activeProviderBadge()
+            }
             if (forceRestart) {
                 storage.deleteSummary(summaryKey)
                 storage.deleteBlueprint(book.id)
@@ -378,7 +397,9 @@ class FullBookSummaryEngine(
                 currentSectionNumber = existingSaved?.sections?.size ?: 0,
                 sections = existingSaved?.sections.orEmpty(),
                 statusBanner = "ধাপ ১/৩: পুরো বইয়ের টেক্সট পড়া ও বিশ্লেষণ করা হচ্ছে...",
-                activeSummaryKey = summaryKey
+                activeSummaryKey = summaryKey,
+                isDualTurboActive = dualReady,
+                activeProviderBadge = dualBadge
             )
 
             // 1. Extract all pages from PDF (with ML Kit OCR fallback) or EPUB
@@ -453,13 +474,19 @@ class FullBookSummaryEngine(
                 requestedTargetLanguage
             }
 
-            // Ensure a locked target-language glossary exists for the resolved target language (all 24 languages)
+            // Ensure a locked target-language glossary exists for the resolved target language (all 24 languages).
+            // If OpenRouter is on a FREE model, generate Bengali/target glossary strictly on Gemini for lexical accuracy.
             if (blueprint.glossaryFor(resolvedTargetLang).isEmpty() && blueprint.glossarySourceTerms.isNotEmpty()) {
+                val glossaryOpts = if (orTier == OpenRouterModelTier.FREE && aiRepository.hasGeminiLaneAvailable()) {
+                    null
+                } else {
+                    routing.pass1
+                }
                 val builtGlossary = buildLockedGlossaryForLanguage(
                     bookTitle = book.title,
                     sourceTerms = blueprint.glossarySourceTerms,
                     targetLanguage = resolvedTargetLang,
-                    options = routing.pass1
+                    options = glossaryOpts
                 )
                 if (builtGlossary.isNotEmpty()) {
                     val updatedMap = blueprint.glossaryByLanguage.toMutableMap()
@@ -512,12 +539,23 @@ class FullBookSummaryEngine(
             var nextToCommit = startIndex
 
             val langShortLabel = SummaryLanguageConfig.shortLanguageBadge(resolvedTargetLang)
-            val parallelRoute = routing.pass2 != null
+            val hasByokGeminiKey = aiRepository.byokStore?.currentConfig()?.hasGeminiKey == true
+            val stage2Policy = resolveStage2DualPolicy(
+                openRouterAvailable = aiRepository.hasOpenRouterLaneAvailable(),
+                geminiAvailable = aiRepository.hasGeminiLaneAvailable(),
+                hasByokGeminiKey = hasByokGeminiKey,
+                openRouterTier = orTier
+            )
+            val stage2Orchestrator = aiRepository.createDualOrchestrator(
+                openRouterSlugOverride = effectiveOrSlug,
+                syncedPricing = syncedPricing
+            )
+            val parallelRoute = routing.pass2 != null || hasByokGeminiKey || aiRepository.hasOpenRouterLaneAvailable()
             val pass2Controller = Pass1AdaptiveConcurrency(
                 minConcurrency = 1,
                 maxConcurrency = if (parallelRoute) PASS2_PARALLEL_PERMITS else 1,
                 successesToScaleUp = 2,
-                startConcurrency = if (parallelRoute) PASS2_PARALLEL_PERMITS else 1
+                startConcurrency = if (parallelRoute) 2 else 1
             )
 
             val dna = blueprint.bookDna
@@ -585,13 +623,13 @@ class FullBookSummaryEngine(
                 }
             }
 
-            suspend fun generateOne(idx: Int): SummarySectionOutput {
+            suspend fun generateOne(idx: Int, assignedLane: DualProviderLane? = null): SummarySectionOutput {
                 currentCoroutineContext().ensureActive()
                 val secSpec = blueprint.sections[idx]
                 val targetUnits = sectionBudgets.getOrElse(idx) { budgetPlan.profile.minSectionUnits }
 
-                // Lightweight pacing between calls (the adaptive controller handles 429s)
-                if (idx > startIndex) delay(pass2Controller.recommendedCooldownMs())
+                // Lightweight pacing between calls when running without DualApiOrchestrator
+                if (assignedLane == null && idx > startIndex) delay(pass2Controller.recommendedCooldownMs())
 
                 // ZERO TRUNCATION: pass 100% of [Page startPage] through [Page endPage]
                 val sectionRawText = buildSectionPagesText(
@@ -630,15 +668,33 @@ class FullBookSummaryEngine(
                     includeGlossary = false
                 )
 
-                val rawOutput = callAiWithBackoff(
-                    systemInstruction = staticSystemPrompt,
-                    prompt = userPrompt,
-                    preferDeepStandardModel = true,
-                    temperature = if (dna.primaryGenre == BookPrimaryGenre.NON_FICTION) 0.4f else 0.62f,
-                    maxOutputTokens = 8192,
-                    options = routing.pass2,
-                    onRateLimit = { pass2Controller.recordRateLimitOrFailure() }
-                )
+                val effectivePass2Options = when {
+                    assignedLane == DualProviderLane.GEMINI -> null
+                    orTier == OpenRouterModelTier.FREE && aiRepository.hasGeminiLaneAvailable() -> null
+                    else -> routing.pass2
+                }
+                val rawOutput = if (assignedLane != null) {
+                    val temp = if (dna.primaryGenre == BookPrimaryGenre.NON_FICTION) 0.4f else 0.62f
+                    aiRepository.executeOnDualLane(
+                        lane = assignedLane,
+                        systemInstruction = staticSystemPrompt,
+                        prompt = userPrompt,
+                        temperature = temp,
+                        maxOutputTokens = 8192,
+                        disableThinking = effectivePass2Options?.fastThinking ?: true,
+                        openRouterOptions = effectivePass2Options
+                    )
+                } else {
+                    callAiWithBackoff(
+                        systemInstruction = staticSystemPrompt,
+                        prompt = userPrompt,
+                        preferDeepStandardModel = true,
+                        temperature = if (dna.primaryGenre == BookPrimaryGenre.NON_FICTION) 0.4f else 0.62f,
+                        maxOutputTokens = 8192,
+                        options = effectivePass2Options,
+                        onRateLimit = { pass2Controller.recordRateLimitOrFailure() }
+                    )
+                }
 
                 val parsed = parseSectionXmlOutput(
                     raw = rawOutput,
@@ -681,17 +737,39 @@ class FullBookSummaryEngine(
             commitMutex.withLock { commitReadySections() }
 
             val pendingIndices = (nextToCommit until totalSections).filter { !completedByIndex.containsKey(it) }
-            val pass2Failure = runAdaptiveParallel(
-                indices = pendingIndices,
-                controller = pass2Controller,
-                primeFirst = true
-            ) { idx ->
-                val out = generateOne(idx)
-                completedByIndex[idx] = out
-                storage.savePendingSection(summaryKey, idx, out)
-                commitMutex.withLock { commitReadySections() }
+            if (stage2Orchestrator != null && pendingIndices.isNotEmpty()) {
+                val allowStage2CrossFallback = !(orTier == OpenRouterModelTier.FREE && aiRepository.hasGeminiLaneAvailable())
+                stage2Orchestrator.executeOrderedBatch(
+                    tasks = pendingIndices.map { idx -> DualIndexedTask(index = idx, payload = idx) },
+                    policy = stage2Policy,
+                    allowCrossProviderFallback = allowStage2CrossFallback,
+                    primeFirstAlone = (stage2Policy == DualRoutingPolicy.OPENROUTER_PRIMARY_WITH_FALLBACK || stage2Policy == DualRoutingPolicy.SPLIT_BOTH),
+                    onFallbackTriggered = { secIdx, fromLane, toLane, _ ->
+                        _state.update {
+                            it.copy(retryBanner = "অধ্যায় ${secIdx + 1}: ${fromLane.shortBadge} ব্যস্ত → ${toLane.shortBadge}-এ অটো-সুইচ")
+                        }
+                    },
+                    onItemCompleted = { completion ->
+                        completedByIndex[completion.index] = completion.value
+                        storage.savePendingSection(summaryKey, completion.index, completion.value)
+                        commitMutex.withLock { commitReadySections() }
+                    }
+                ) { lane, task ->
+                    generateOne(task.index, assignedLane = lane)
+                }
+            } else {
+                val pass2Failure = runAdaptiveParallel(
+                    indices = pendingIndices,
+                    controller = pass2Controller,
+                    primeFirst = true
+                ) { idx ->
+                    val out = generateOne(idx)
+                    completedByIndex[idx] = out
+                    storage.savePendingSection(summaryKey, idx, out)
+                    commitMutex.withLock { commitReadySections() }
+                }
+                if (pass2Failure != null) throw pass2Failure
             }
-            if (pass2Failure != null) throw pass2Failure
         } catch (e: CancellationException) {
             // Clean user pause or coroutine cancellation — keep all saved sections intact!
             throw e
@@ -847,62 +925,138 @@ class FullBookSummaryEngine(
         val beatBatchSize = PASS1_BEAT_BATCH_PAGES
         val totalBatches = (totalPages + beatBatchSize - 1) / beatBatchSize
         val beatResults = arrayOfNulls<String>(totalBatches)
+        val cachedBeatMap = linkedMapOf<Int, String>()
         storage.loadBeatSheetBatches(book.id, totalPages).forEach { (i, content) ->
-            if (i in 0 until totalBatches) beatResults[i] = content
+            if (i in 0 until totalBatches) {
+                beatResults[i] = content
+                cachedBeatMap[i] = content
+            }
         }
         val pendingBatches = (0 until totalBatches).filter { beatResults[it] == null }
         val completedBatches = AtomicInteger(totalBatches - pendingBatches.size)
-        val beatController = Pass1AdaptiveConcurrency(
-            minConcurrency = 1,
-            maxConcurrency = PASS1_PARALLEL_CONCURRENCY,
-            successesToScaleUp = 3
+        val stage1Orchestrator = aiRepository.createDualOrchestrator(
+            openRouterSlugOverride = pass1Options?.modelSlug,
+            syncedPricing = summaryPrefs?.current()?.syncedPricing.orEmpty()
         )
         _state.update {
             it.copy(
                 statusBanner = "ধাপ ১/৩: বইয়ের বিট-শিট বিশ্লেষণ (${completedBatches.get()}/$totalBatches)..."
             )
         }
-        val beatFailure = runAdaptiveParallel(
-            indices = pendingBatches,
-            controller = beatController,
-            primeFirst = false
-        ) { batchIdx ->
-            currentCoroutineContext().ensureActive()
-            val startP = batchIdx * beatBatchSize + 1
-            val endP = minOf(totalPages, (batchIdx + 1) * beatBatchSize)
-            val chunkBody = buildSectionPagesText(pagesText, startP, endP)
-            val resultText = if (chunkBody.isBlank()) {
-                "[PAGES $startP-$endP BEAT SHEET]\n(Blank or visual-only pages)"
-            } else {
-                delay(beatController.recommendedCooldownMs())
-                val beat = callAiWithBackoff(
-                                systemInstruction = "You are a precision literary analyst. Extract thorough, strictly factual ~200-word English beat sheets covering 100% of EVERY narrative page from the first page to the very last page of the 10-page slice. NEVER skip tail pages. Record all major plot turns, deaths, betrayals, twists, romantic/intimate/marital moments, emotional peaks, key dialogues, ending resolutions, and character/place/cultural names with exact [Page X] citations. Skip publisher acknowledgments, copyright/ISBN pages, or non-story author afterwords unless part of the final narrative epilogue.",
-                                prompt = """
-                                    Book: "${book.title}" (Pages $startP to $endP of $totalPages).
-                                    Cover EVERY story page from [Page $startP] through [Page $endP] equally (beginning, middle, AND final pages — do NOT skip the second half of this slice!).
-                                    Ignore non-story front/back-matter (copyright notices, ISBN, publisher acknowledgments, or author afterwords outside the narrative epilogue).
-                                    List all factual events, deaths, betrayals, romantic/intimate/wedding-night scenes, emotional peaks, key dialogues, clues, twists, ending resolutions, and key proper nouns/cultural terms citing exact [Page X] numbers:
+        val beatSystemPrompt = "You are a precision literary analyst. Extract thorough, strictly factual ~200-word English beat sheets covering 100% of EVERY narrative page from the first page to the very last page of the 10-page slice. NEVER skip tail pages. Record all major plot turns, deaths, betrayals, twists, romantic/intimate/marital moments, emotional peaks, key dialogues, ending resolutions, and character/place/cultural names with exact [Page X] citations. Skip publisher acknowledgments, copyright/ISBN pages, or non-story author afterwords unless part of the final narrative epilogue."
 
-                                    $chunkBody
-                                """.trimIndent(),
-                                preferDeepStandardModel = false,
-                    temperature = 0.2f,
-                    maxOutputTokens = PASS1_BEAT_MAX_OUTPUT_TOKENS,
-                    options = pass1Options,
-                    onRateLimit = { beatController.recordRateLimitOrFailure() }
-                )
-                "[PAGES $startP-$endP BEAT SHEET]\n${beat.trim()}"
+        if (stage1Orchestrator != null && pendingBatches.isNotEmpty()) {
+            // Stage 1 (Map): Distribute English beat-sheet extraction across BOTH Gemini and OpenRouter (Free or Paid)!
+            val allBatchTasks = (0 until totalBatches).map { idx -> DualIndexedTask(index = idx, payload = idx) }
+            val orderedBeats = stage1Orchestrator.executeOrderedBatch(
+                tasks = allBatchTasks,
+                policy = DualRoutingPolicy.SPLIT_BOTH,
+                allowCrossProviderFallback = true,
+                cachedResults = cachedBeatMap,
+                onFallbackTriggered = { bIdx, fromLane, toLane, _ ->
+                    _state.update {
+                        it.copy(retryBanner = "বিট-শিট ${bIdx + 1}: ${fromLane.shortBadge} ব্যস্ত → ${toLane.shortBadge}-এ সুইচ")
+                    }
+                },
+                onItemCompleted = { completion ->
+                    val bIdx = completion.index
+                    val startP = bIdx * beatBatchSize + 1
+                    val endP = minOf(totalPages, (bIdx + 1) * beatBatchSize)
+                    beatResults[bIdx] = completion.value
+                    storage.saveBeatSheetBatch(book.id, totalPages, bIdx, completion.value)
+                    val done = completedBatches.incrementAndGet()
+                    _state.update {
+                        it.copy(
+                            retryBanner = null,
+                            statusBanner = "ধাপ ১/৩: বিট-শিট বিশ্লেষণ ($done/$totalBatches • পৃষ্ঠা $startP–$endP • ${completion.lane.shortBadge})..."
+                        )
+                    }
+                }
+            ) { lane, task ->
+                currentCoroutineContext().ensureActive()
+                val batchIdx = task.index
+                val startP = batchIdx * beatBatchSize + 1
+                val endP = minOf(totalPages, (batchIdx + 1) * beatBatchSize)
+                val chunkBody = buildSectionPagesText(pagesText, startP, endP)
+                if (chunkBody.isBlank()) {
+                    "[PAGES $startP-$endP BEAT SHEET]\n(Blank or visual-only pages)"
+                } else {
+                    val beatPrompt = """
+                        Book: "${book.title}" (Pages $startP to $endP of $totalPages).
+                        OUTPUT LANGUAGE: Write concise, structured ENGLISH notes only (key plot points, themes, exact character names, and [Page X] citations — do NOT write Bengali in Stage 1 notes).
+                        Cover EVERY story page from [Page $startP] through [Page $endP] equally (beginning, middle, AND final pages — do NOT skip the second half of this slice!).
+                        Ignore non-story front/back-matter (copyright notices, ISBN, publisher acknowledgments, or author afterwords outside the narrative epilogue).
+                        List all factual events, deaths, betrayals, romantic/intimate/wedding-night scenes, emotional peaks, key dialogues, clues, twists, ending resolutions, and key proper nouns/cultural terms citing exact [Page X] numbers:
+
+                        $chunkBody
+                    """.trimIndent()
+                    val orMapOpts = if (lane == DualProviderLane.OPENROUTER) {
+                        val mapSlug = pass1Options?.modelSlug
+                            ?: aiRepository.byokStore?.currentConfig()?.openRouterModelId
+                            ?: AiModelConstants.DEFAULT_OPENROUTER_BYOK_MODEL
+                        SummaryCallOptions(modelSlug = mapSlug, cacheStaticPrefix = false, fastThinking = true)
+                    } else null
+                    val beat = aiRepository.executeOnDualLane(
+                        lane = lane,
+                        systemInstruction = beatSystemPrompt,
+                        prompt = beatPrompt,
+                        temperature = 0.2f,
+                        maxOutputTokens = PASS1_BEAT_MAX_OUTPUT_TOKENS,
+                        disableThinking = true,
+                        openRouterOptions = orMapOpts
+                    )
+                    "[PAGES $startP-$endP BEAT SHEET]\n${beat.trim()}"
+                }
             }
-            beatResults[batchIdx] = resultText
-            storage.saveBeatSheetBatch(book.id, totalPages, batchIdx, resultText)
-            val done = completedBatches.incrementAndGet()
-            _state.update {
-                it.copy(
-                    statusBanner = "ধাপ ১/৩: বইয়ের বিট-শিট বিশ্লেষণ ($done/$totalBatches • পৃষ্ঠা $startP–$endP)..."
-                )
+            orderedBeats.forEachIndexed { i, s -> beatResults[i] = s }
+        } else {
+            val beatController = Pass1AdaptiveConcurrency(
+                minConcurrency = 1,
+                maxConcurrency = PASS1_PARALLEL_CONCURRENCY,
+                successesToScaleUp = 3
+            )
+            val beatFailure = runAdaptiveParallel(
+                indices = pendingBatches,
+                controller = beatController,
+                primeFirst = false
+            ) { batchIdx ->
+                currentCoroutineContext().ensureActive()
+                val startP = batchIdx * beatBatchSize + 1
+                val endP = minOf(totalPages, (batchIdx + 1) * beatBatchSize)
+                val chunkBody = buildSectionPagesText(pagesText, startP, endP)
+                val resultText = if (chunkBody.isBlank()) {
+                    "[PAGES $startP-$endP BEAT SHEET]\n(Blank or visual-only pages)"
+                } else {
+                    delay(beatController.recommendedCooldownMs())
+                    val beat = callAiWithBackoff(
+                        systemInstruction = beatSystemPrompt,
+                        prompt = """
+                            Book: "${book.title}" (Pages $startP to $endP of $totalPages).
+                            Cover EVERY story page from [Page $startP] through [Page $endP] equally (beginning, middle, AND final pages — do NOT skip the second half of this slice!).
+                            Ignore non-story front/back-matter (copyright notices, ISBN, publisher acknowledgments, or author afterwords outside the narrative epilogue).
+                            List all factual events, deaths, betrayals, romantic/intimate/wedding-night scenes, emotional peaks, key dialogues, clues, twists, ending resolutions, and key proper nouns/cultural terms citing exact [Page X] numbers:
+
+                            $chunkBody
+                        """.trimIndent(),
+                        preferDeepStandardModel = false,
+                        temperature = 0.2f,
+                        maxOutputTokens = PASS1_BEAT_MAX_OUTPUT_TOKENS,
+                        options = pass1Options,
+                        onRateLimit = { beatController.recordRateLimitOrFailure() }
+                    )
+                    "[PAGES $startP-$endP BEAT SHEET]\n${beat.trim()}"
+                }
+                beatResults[batchIdx] = resultText
+                storage.saveBeatSheetBatch(book.id, totalPages, batchIdx, resultText)
+                val done = completedBatches.incrementAndGet()
+                _state.update {
+                    it.copy(
+                        statusBanner = "ধাপ ১/৩: বইয়ের বিট-শিট বিশ্লেষণ ($done/$totalBatches • পৃষ্ঠা $startP–$endP)..."
+                    )
+                }
             }
+            if (beatFailure != null) throw beatFailure
         }
-        if (beatFailure != null) throw beatFailure
         val beatSheets = beatResults.map { requireNotNull(it) { "Missing Pass 1 beat sheet batch" } }
 
         _state.update {
@@ -1086,6 +1240,29 @@ class FullBookSummaryEngine(
                 cacheStaticPrefix = true,
                 fastThinking = settings.fastThinkingEnabled
             )
+        }
+
+        /**
+         * Smart Quality Guard for Stage 2 Literary Synthesis:
+         * - When OpenRouter is on a FREE open-weights model (`:free` / `openrouter/free`) and Gemini is available,
+         *   routes final literary Bengali prose synthesis strictly to [DualRoutingPolicy.GEMINI_ONLY] so weak
+         *   open-source Bengali never degrades prose quality.
+         * - When OpenRouter is on a PAID literary model (Claude Sonnet / Gemini Paid / etc.), runs across Paid OpenRouter
+         *   (splitting in parallel with BYOK Gemini when both BYOK keys exist, or OpenRouter primary with Gemini failover).
+         */
+        internal fun resolveStage2DualPolicy(
+            openRouterAvailable: Boolean,
+            geminiAvailable: Boolean,
+            hasByokGeminiKey: Boolean,
+            openRouterTier: OpenRouterModelTier
+        ): DualRoutingPolicy {
+            return when {
+                !openRouterAvailable -> DualRoutingPolicy.GEMINI_ONLY
+                !geminiAvailable -> DualRoutingPolicy.OPENROUTER_ONLY
+                openRouterTier == OpenRouterModelTier.FREE -> DualRoutingPolicy.GEMINI_ONLY
+                hasByokGeminiKey -> DualRoutingPolicy.SPLIT_BOTH
+                else -> DualRoutingPolicy.OPENROUTER_PRIMARY_WITH_FALLBACK
+            }
         }
         internal const val PASS1_BEAT_MAX_OUTPUT_TOKENS = 4096
         internal val RETRY_DELAYS_MS = longArrayOf(2_000L, 4_000L, 8_000L, 16_000L)

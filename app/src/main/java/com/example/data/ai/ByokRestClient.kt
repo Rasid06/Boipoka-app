@@ -254,46 +254,68 @@ object ByokRestClient {
         val migrated = ByokProviderStore.migrateRetiredModelId(modelId, AiProviderMode.OPENROUTER)
         val safeModel = ByokProviderStore.sanitizeModelId(migrated, ByokProviderStore.DEFAULT_OPENROUTER_BYOK_MODEL)
 
-        val payload = buildOpenRouterRequestPayload(
-            modelId = safeModel,
-            systemInstruction = systemInstruction,
-            prompt = prompt,
-            temperature = temperature,
-            maxOutputTokens = maxOutputTokens,
-            expectJson = expectJson,
-            imageJpegBase64 = imageJpegBase64,
-            cacheSystemPrefix = cacheSystemPrefix,
-            lowReasoning = lowReasoning
-        )
+        // If a specific `:free` model slug was retired (404), fall back across reliable free router models automatically.
+        val isFreeSlug = safeModel.equals("openrouter/free", ignoreCase = true) || safeModel.endsWith(":free", ignoreCase = true)
+        val modelsToTry = if (isFreeSlug) {
+            listOf(
+                safeModel,
+                "openrouter/free",
+                AiModelConstants.MODEL_OPENROUTER_DEEPSEEK_FREE,
+                AiModelConstants.MODEL_OPENROUTER_LLAMA_FREE
+            ).distinctBy { it.lowercase() }
+        } else {
+            listOf(safeModel)
+        }
 
-        val (status, body) = executePostJson(
-            url = URL(OPENROUTER_API_URL),
-            headers = mapOf(
-                "Authorization" to "Bearer $cleanKey",
-                "HTTP-Referer" to "https://github.com/boipoka-studio",
-                "X-Title" to "BoiPoka Studio"
-            ),
-            jsonBody = payload.toString(),
-            maxResponseBytes = MAX_RESPONSE_BYTES
-        )
-        if (status !in 200..299) {
+        var lastError: ByokApiException? = null
+        for ((attemptIdx, candidateSlug) in modelsToTry.withIndex()) {
+            val payload = buildOpenRouterRequestPayload(
+                modelId = candidateSlug,
+                systemInstruction = systemInstruction,
+                prompt = prompt,
+                temperature = temperature,
+                maxOutputTokens = maxOutputTokens,
+                expectJson = expectJson,
+                imageJpegBase64 = imageJpegBase64,
+                cacheSystemPrefix = cacheSystemPrefix,
+                lowReasoning = lowReasoning
+            )
+
+            val (status, body) = executePostJson(
+                url = URL(OPENROUTER_API_URL),
+                headers = mapOf(
+                    "Authorization" to "Bearer $cleanKey",
+                    "HTTP-Referer" to "https://github.com/boipoka-studio",
+                    "X-Title" to "BoiPoka Studio"
+                ),
+                jsonBody = payload.toString(),
+                maxResponseBytes = MAX_RESPONSE_BYTES
+            )
+            if (status in 200..299) {
+                val text = parseOpenRouterChatResponse(body)
+                if (text.isBlank()) {
+                    throw ByokApiException(
+                        httpStatusCode = 200,
+                        provider = AiProviderMode.OPENROUTER,
+                        message = "OpenRouter returned an empty response."
+                    )
+                }
+                return@withContext text
+            }
+
             val detail = extractApiErrorMessage(body)
-            throw ByokApiException(
+            val err = ByokApiException(
                 httpStatusCode = status,
                 provider = AiProviderMode.OPENROUTER,
                 message = formatHttpError(AiProviderMode.OPENROUTER, status, detail)
             )
+            lastError = err
+            if (status == 404 && attemptIdx < modelsToTry.lastIndex) {
+                continue
+            }
+            throw err
         }
-
-        val text = parseOpenRouterChatResponse(body)
-        if (text.isBlank()) {
-            throw ByokApiException(
-                httpStatusCode = 200,
-                provider = AiProviderMode.OPENROUTER,
-                message = "OpenRouter returned an empty response."
-            )
-        }
-        text
+        throw lastError ?: ByokApiException(404, AiProviderMode.OPENROUTER, "OpenRouter model unavailable.")
     }
 
     /**
@@ -484,7 +506,7 @@ object ByokRestClient {
                         message = formatHttpError(AiProviderMode.OPENROUTER, status, detail)
                     )
                 }
-                parseOpenRouterFreeModelsList(body)
+                parseOpenRouterAllModelsList(body)
             }
             AiProviderMode.BUILT_IN -> emptyList()
         }
@@ -919,6 +941,95 @@ object ByokRestClient {
             result.addAll(prioritized)
             result
         }.getOrDefault(result)
+    }
+
+    /**
+     * Parses BOTH Free (`:free` / $0) AND Paid models from OpenRouter `/api/v1/models`
+     * so users can choose either zero-cost `:free` models or high-speed Paid literary models
+     * (Claude Sonnet, Gemini Pro/Flash, GPT, DeepSeek Paid, Qwen Paid) right inside BoiPoka.
+     */
+    internal fun parseOpenRouterAllModelsList(jsonStr: String): List<ByokModelPreset> {
+        val freeList = parseOpenRouterFreeModelsList(jsonStr)
+        if (jsonStr.isBlank()) return freeList + ByokProviderStore.OPENROUTER_PAID_MODEL_PRESETS
+        return runCatching {
+            val root = JSONObject(jsonStr)
+            val arr = root.optJSONArray("data") ?: return@runCatching (freeList + ByokProviderStore.OPENROUTER_PAID_MODEL_PRESETS)
+            val seen = freeList.map { it.id.lowercase() }.toMutableSet()
+            val paidDiscovered = mutableListOf<ByokModelPreset>()
+
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val rawId = obj.optString("id", "").trim()
+                val safeId = ByokProviderStore.sanitizeModelId(rawId, "")
+                if (safeId.isEmpty()) continue
+                val lower = safeId.lowercase()
+                if (lower in seen) continue
+
+                val excluded = lower.contains("embedding") ||
+                    lower.contains("whisper") ||
+                    lower.contains("tts") ||
+                    lower.contains("dall-e") ||
+                    lower.contains("image-gen") ||
+                    lower.contains("moderation")
+                if (excluded) continue
+
+                val pricing = obj.optJSONObject("pricing")
+                val promptPerTok = pricing?.optString("prompt")?.toDoubleOrNull() ?: continue
+                val compPerTok = pricing.optString("completion")?.toDoubleOrNull() ?: continue
+                val isFree = (promptPerTok == 0.0 && compPerTok == 0.0) || lower.endsWith(":free")
+                if (isFree) continue
+
+                val topProvider = lower.startsWith("anthropic/claude") ||
+                    lower.startsWith("google/gemini") ||
+                    lower.startsWith("openai/gpt") ||
+                    lower.startsWith("deepseek/deepseek") ||
+                    lower.startsWith("qwen/qwen")
+                if (!topProvider) continue
+                if (!seen.add(lower)) continue
+
+                val inPerM = promptPerTok * 1_000_000.0
+                val outPerM = compPerTok * 1_000_000.0
+                val priceTag = String.format(java.util.Locale.US, "Paid $%.2f/$%.2f", inPerM, outPerM)
+                val rawLabel = obj.optString("name", "").trim()
+                    .substringAfter(": ")
+                    .trim()
+                    .ifBlank { formatModelDisplayName(safeId.substringAfterLast('/')) }
+
+                paidDiscovered.add(
+                    ByokModelPreset(
+                        id = safeId,
+                        label = rawLabel.take(32),
+                        badge = priceTag,
+                        isPaid = true
+                    )
+                )
+            }
+
+            val prioritizedPaid = paidDiscovered.sortedWith(
+                compareBy<ByokModelPreset> { openRouterPaidSortRank(it.id) }
+                    .thenBy { it.label.lowercase() }
+            ).take(14)
+
+            if (prioritizedPaid.isEmpty()) {
+                freeList + ByokProviderStore.OPENROUTER_PAID_MODEL_PRESETS
+            } else {
+                freeList + prioritizedPaid
+            }
+        }.getOrDefault(freeList + ByokProviderStore.OPENROUTER_PAID_MODEL_PRESETS)
+    }
+
+    private fun openRouterPaidSortRank(modelId: String): Int {
+        val lower = modelId.lowercase()
+        return when {
+            lower.startsWith("anthropic/claude-sonnet") -> 0
+            lower.startsWith("google/gemini-2.5-flash") || lower.startsWith("google/gemini-3") || lower.startsWith("google/gemini-4") -> 1
+            lower.startsWith("anthropic/claude") -> 2
+            lower.startsWith("google/gemini") -> 3
+            lower.startsWith("deepseek/") -> 4
+            lower.startsWith("openai/gpt-4") || lower.startsWith("openai/gpt-5") -> 5
+            lower.startsWith("qwen/") -> 6
+            else -> 9
+        }
     }
 
     private fun isZeroPrice(raw: String?): Boolean {

@@ -33,6 +33,8 @@ object SummaryModelCatalog {
     const val GEMINI_4_NEON = "google/gemini-4-neon"
     const val CLAUDE_4_SONNET = "anthropic/claude-sonnet-4"
     const val CLAUDE_35_SONNET = "anthropic/claude-3.5-sonnet"
+    const val OPENROUTER_FREE_AUTO = "openrouter/free"
+    const val DEEPSEEK_V3_FREE = "deepseek/deepseek-chat-v3-0324:free"
 
     /**
      * Default Summary Engine model: Claude Sonnet 5.5 (best prose + long-context quality). It is only ever
@@ -42,17 +44,21 @@ object SummaryModelCatalog {
     const val DEFAULT_SLUG = CLAUDE_SONNET_55
 
     val presets: List<SummaryModelPreset> = listOf(
-        SummaryModelPreset(CLAUDE_SONNET_55, "Claude Sonnet 5.5", "Default • Best Quality"),
-        SummaryModelPreset(GEMINI_25_FLASH, "Gemini 2.5 Flash", "Budget & Ultra-Fast"),
-        SummaryModelPreset(GEMINI_4_HYDROGEN, "Gemini 4 Hydrogen", "Best Balance / Non-Fiction"),
-        SummaryModelPreset(GEMINI_4_NEON, "Gemini 4 Neon", "Premium Literary"),
-        SummaryModelPreset(CLAUDE_4_SONNET, "Claude 4 Sonnet", "Premium Fiction / Prose"),
-        SummaryModelPreset(CLAUDE_35_SONNET, "Claude 3.5 Sonnet", "Classic Literary")
+        SummaryModelPreset(OPENROUTER_FREE_AUTO, "Free Dual Router (:free)", "Free • Map: OR Free + Bangla: Gemini"),
+        SummaryModelPreset(DEEPSEEK_V3_FREE, "DeepSeek V3 (:free)", "Free • Parallel Map Extraction"),
+        SummaryModelPreset(CLAUDE_SONNET_55, "Claude Sonnet 5.5", "Paid • Default Best Literary Quality"),
+        SummaryModelPreset(GEMINI_25_FLASH, "Gemini 2.5 Flash", "Paid • Budget & Ultra-Fast"),
+        SummaryModelPreset(GEMINI_4_HYDROGEN, "Gemini 4 Hydrogen", "Paid • Best Balance / Non-Fiction"),
+        SummaryModelPreset(GEMINI_4_NEON, "Gemini 4 Neon", "Paid • Premium Literary"),
+        SummaryModelPreset(CLAUDE_4_SONNET, "Claude 4 Sonnet", "Paid • Premium Fiction / Prose"),
+        SummaryModelPreset(CLAUDE_35_SONNET, "Claude 3.5 Sonnet", "Paid • Classic Literary")
     )
 
     private val PREMIUM_PRICING = ModelPricing(3.00, 15.00)
 
     private val fallbackPricingBySlug: Map<String, ModelPricing> = mapOf(
+        OPENROUTER_FREE_AUTO to ModelPricing(0.0, 0.0),
+        DEEPSEEK_V3_FREE to ModelPricing(0.0, 0.0),
         CLAUDE_SONNET_55 to ModelPricing(2.00, 10.00),
         GEMINI_25_FLASH to ModelPricing(0.30, 2.50),
         // Estimate only until "Sync OpenRouter Models" fetches the live price.

@@ -1,0 +1,476 @@
+package com.example.data.ai
+
+import com.example.data.summary.ModelPricing
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeout
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Distinguishes OpenRouter `:free` / zero-cost models from Paid models so BoiPoka can:
+ * - Use conservative concurrency (2) and English-only Map extraction on FREE open-weights models, and
+ * - Unlock higher concurrency (3) + direct literary Bengali synthesis & parallel PDF translation on PAID models.
+ */
+enum class OpenRouterModelTier {
+    FREE,
+    PAID
+}
+
+enum class DualProviderLane(val shortBadge: String) {
+    GEMINI("Gemini"),
+    OPENROUTER("OpenRouter")
+}
+
+enum class DualRoutingPolicy {
+    /** Distribute tasks across both Gemini and OpenRouter simultaneously for ~2x throughput. */
+    SPLIT_BOTH,
+    /** Prefer Gemini first; automatically fail over to OpenRouter on 429/timeout/5xx if available. */
+    GEMINI_PRIMARY_WITH_FALLBACK,
+    /** Prefer OpenRouter first (e.g. user-selected Paid Claude/Gemini slug); fail over to Gemini on 429/timeout. */
+    OPENROUTER_PRIMARY_WITH_FALLBACK,
+    /** Strictly run on Gemini only (e.g. Multimodal Vision OCR, or Stage 2 Bengali synthesis when OpenRouter is FREE). */
+    GEMINI_ONLY,
+    /** Strictly run on OpenRouter only (when no Gemini key and Built-in AI is unavailable). */
+    OPENROUTER_ONLY
+}
+
+data class DualIndexedTask<T>(
+    val index: Int,
+    val payload: T
+)
+
+data class DualItemCompletion<R>(
+    val index: Int,
+    val value: R,
+    val lane: DualProviderLane,
+    val usedFallback: Boolean,
+    val completedCount: Int,
+    val totalCount: Int
+)
+
+/**
+ * Reusable Dual-API Parallel Worker Queue & Cross-Provider Failover Orchestrator
+ * for BoiPoka's Full-Book Summary Engine and 500-Page PDF Converter.
+ *
+ * Pure Kotlin coroutines (zero Android UI dependencies) for deterministic unit testing.
+ */
+class DualApiOrchestrator(
+    val geminiAvailable: Boolean,
+    val openRouterAvailable: Boolean,
+    val geminiMaxConcurrency: Int = DEFAULT_GEMINI_CONCURRENCY,
+    val openRouterMaxConcurrency: Int = DEFAULT_OPENROUTER_FREE_CONCURRENCY,
+    val maxAttemptsPerTask: Int = 4,
+    val initialBackoffMs: Long = 1_400L,
+    val laneCooldownMs: Long = 4_500L,
+    val perAttemptTimeoutMs: Long = 65_000L,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val delayFn: suspend (Long) -> Unit = { ms -> delay(ms) }
+) {
+    init {
+        require(geminiAvailable || openRouterAvailable) {
+            "At least one AI provider lane (Gemini or OpenRouter) must be available."
+        }
+    }
+
+    val isDualActive: Boolean
+        get() = geminiAvailable && openRouterAvailable
+
+    private val geminiSemaphore = Semaphore(geminiMaxConcurrency.coerceIn(1, 6))
+    private val openRouterSemaphore = Semaphore(openRouterMaxConcurrency.coerceIn(1, 6))
+
+    private val inFlightGemini = AtomicInteger(0)
+    private val inFlightOpenRouter = AtomicInteger(0)
+    private val cooldownUntilByLane = ConcurrentHashMap<DualProviderLane, Long>()
+    private val disabledLanes = ConcurrentHashMap.newKeySet<DualProviderLane>()
+
+    fun isLaneHealthy(lane: DualProviderLane): Boolean {
+        val configured = when (lane) {
+            DualProviderLane.GEMINI -> geminiAvailable
+            DualProviderLane.OPENROUTER -> openRouterAvailable
+        }
+        return configured && lane !in disabledLanes
+    }
+
+    fun isLaneCoolingDown(lane: DualProviderLane): Boolean {
+        val until = cooldownUntilByLane[lane] ?: return false
+        return clockMs() < until
+    }
+
+    /**
+     * Executes [tasks] concurrently across active provider lanes, skipping any index already present
+     * in [cachedResults], re-queuing across providers on `429` / timeout / `5xx`, and returning
+     * all results strictly ordered by ascending [DualIndexedTask.index].
+     */
+    suspend fun <T, R> executeOrderedBatch(
+        tasks: List<DualIndexedTask<T>>,
+        policy: DualRoutingPolicy = DualRoutingPolicy.SPLIT_BOTH,
+        allowCrossProviderFallback: Boolean = true,
+        primeFirstAlone: Boolean = false,
+        cachedResults: Map<Int, R> = emptyMap(),
+        onFallbackTriggered: (index: Int, fromLane: DualProviderLane, toLane: DualProviderLane, error: Throwable) -> Unit = { _, _, _, _ -> },
+        onItemCompleted: suspend (DualItemCompletion<R>) -> Unit = {},
+        workerCall: suspend (lane: DualProviderLane, task: DualIndexedTask<T>) -> R
+    ): List<R> {
+        if (tasks.isEmpty()) return emptyList()
+
+        val sortedAll = tasks.sortedBy { it.index }
+        val totalCount = sortedAll.size
+        val resultsByIndex = ConcurrentHashMap<Int, R>()
+        sortedAll.forEach { t ->
+            cachedResults[t.index]?.let { cached ->
+                resultsByIndex[t.index] = cached
+            }
+        }
+
+        val completedCounter = AtomicInteger(resultsByIndex.size)
+        val pendingAll = sortedAll.filter { !resultsByIndex.containsKey(it.index) }
+        if (pendingAll.isEmpty()) {
+            return sortedAll.map { resultsByIndex.getValue(it.index) }
+        }
+
+        val dispatchSeq = AtomicInteger(0)
+
+        suspend fun runSingleTask(task: DualIndexedTask<T>) {
+            val seq = dispatchSeq.getAndIncrement()
+            val (value, winningLane, usedFallback) = executeTaskWithFailover(
+                task = task,
+                dispatchOrder = seq,
+                policy = policy,
+                allowCrossProviderFallback = allowCrossProviderFallback,
+                onFallbackTriggered = onFallbackTriggered,
+                workerCall = workerCall
+            )
+            resultsByIndex[task.index] = value
+            val doneNow = completedCounter.incrementAndGet()
+            onItemCompleted(
+                DualItemCompletion(
+                    index = task.index,
+                    value = value,
+                    lane = winningLane,
+                    usedFallback = usedFallback,
+                    completedCount = doneNow,
+                    totalCount = totalCount
+                )
+            )
+        }
+
+        val remainingTasks = if (primeFirstAlone) {
+            runSingleTask(pendingAll.first())
+            pendingAll.drop(1)
+        } else {
+            pendingAll
+        }
+
+        if (remainingTasks.isNotEmpty()) {
+            val cursor = AtomicInteger(0)
+            val fatalError = AtomicReference<Throwable?>(null)
+            val stopNewWork = AtomicBoolean(false)
+
+            val maxWorkers = buildWorkerPoolSize(policy, remainingTasks.size)
+
+            supervisorScope {
+                repeat(maxWorkers) {
+                    launch {
+                        while (!stopNewWork.get()) {
+                            val pos = cursor.getAndIncrement()
+                            if (pos >= remainingTasks.size) return@launch
+                            val item = remainingTasks[pos]
+                            try {
+                                runSingleTask(item)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (t: Throwable) {
+                                stopNewWork.set(true)
+                                fatalError.compareAndSet(null, t)
+                                return@launch
+                            }
+                        }
+                    }
+                }
+            }
+
+            fatalError.get()?.let { throw it }
+        }
+
+        return sortedAll.map { task ->
+            resultsByIndex[task.index]
+                ?: throw IllegalStateException("Missing output for chunk/page index ${task.index}")
+        }
+    }
+
+    private fun buildWorkerPoolSize(policy: DualRoutingPolicy, taskCount: Int): Int {
+        val gemCap = if (geminiAvailable) geminiMaxConcurrency.coerceAtLeast(1) else 0
+        val orCap = if (openRouterAvailable) openRouterMaxConcurrency.coerceAtLeast(1) else 0
+        val rawPool = when (policy) {
+            DualRoutingPolicy.GEMINI_ONLY -> gemCap.coerceAtLeast(1)
+            DualRoutingPolicy.OPENROUTER_ONLY -> orCap.coerceAtLeast(1)
+            else -> (gemCap + orCap).coerceAtLeast(1)
+        }
+        return minOf(rawPool, taskCount.coerceAtLeast(1))
+    }
+
+    private suspend fun <T, R> executeTaskWithFailover(
+        task: DualIndexedTask<T>,
+        dispatchOrder: Int,
+        policy: DualRoutingPolicy,
+        allowCrossProviderFallback: Boolean,
+        onFallbackTriggered: (Int, DualProviderLane, DualProviderLane, Throwable) -> Unit,
+        workerCall: suspend (DualProviderLane, DualIndexedTask<T>) -> R
+    ): Triple<R, DualProviderLane, Boolean> {
+        val candidateOrder = buildCandidateLanes(dispatchOrder, policy, allowCrossProviderFallback)
+        if (candidateOrder.isEmpty()) {
+            throw IllegalStateException("No healthy AI provider lane available for index ${task.index}.")
+        }
+
+        val initialLane = candidateOrder.first()
+        var currentLaneIdx = 0
+        var usedFallback = false
+        var lastError: Throwable? = null
+        val totalMaxAttempts = maxAttemptsPerTask.coerceAtLeast(candidateOrder.size)
+
+        for (attempt in 0 until totalMaxAttempts) {
+            currentCoroutineContext().ensureActive()
+
+            // Re-filter active healthy lanes on each retry
+            val healthyCandidates = candidateOrder.filter { isLaneHealthy(it) }
+                .ifEmpty { candidateOrder }
+            val lane = healthyCandidates[currentLaneIdx % healthyCandidates.size]
+            if (lane != initialLane) usedFallback = true
+
+            try {
+                val result = runOnLaneWithPermit(lane) {
+                    if (perAttemptTimeoutMs > 0L) {
+                        withTimeout(perAttemptTimeoutMs) {
+                            workerCall(lane, task)
+                        }
+                    } else {
+                        workerCall(lane, task)
+                    }
+                }
+                cooldownUntilByLane.remove(lane)
+                return Triple(result, lane, usedFallback)
+            } catch (e: TimeoutCancellationException) {
+                // withTimeout expired for this attempt — verify outer coroutine wasn't cancelled by user
+                currentCoroutineContext().ensureActive()
+                lastError = e
+                cooldownUntilByLane[lane] = clockMs() + laneCooldownMs
+                val nextLane = pickAlternateHealthyLane(lane, healthyCandidates)
+                if (nextLane != null) {
+                    onFallbackTriggered(task.index, lane, nextLane, e)
+                    currentLaneIdx = healthyCandidates.indexOf(nextLane).coerceAtLeast(0)
+                    usedFallback = true
+                } else if (attempt < totalMaxAttempts - 1) {
+                    delayFn(computeBackoffMs(attempt))
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                lastError = e
+                if (isPermanentAuthOrCreditError(e)) {
+                    disabledLanes.add(lane)
+                    val nextLane = pickAlternateHealthyLane(lane, candidateOrder)
+                    if (nextLane != null) {
+                        onFallbackTriggered(task.index, lane, nextLane, e)
+                        currentLaneIdx = 0
+                        usedFallback = true
+                        continue
+                    } else {
+                        throw e
+                    }
+                }
+
+                val retryable = isRetryableOrFailoverEligible(e)
+                if (isRateLimitOrServerBusy(e)) {
+                    cooldownUntilByLane[lane] = clockMs() + laneCooldownMs
+                }
+
+                val nextLane = if (allowCrossProviderFallback) {
+                    pickAlternateHealthyLane(lane, healthyCandidates)
+                } else null
+
+                if (nextLane != null) {
+                    onFallbackTriggered(task.index, lane, nextLane, e)
+                    currentLaneIdx = healthyCandidates.indexOf(nextLane).coerceAtLeast(0)
+                    usedFallback = true
+                    // Only sleep before cross-provider hop if the target lane is ALSO cooling down
+                    if (isLaneCoolingDown(nextLane) && attempt < totalMaxAttempts - 1) {
+                        delayFn(computeBackoffMs(attempt))
+                    }
+                } else if (retryable && attempt < totalMaxAttempts - 1) {
+                    delayFn(computeBackoffMs(attempt))
+                } else {
+                    throw e
+                }
+            }
+        }
+
+        throw lastError ?: IllegalStateException("Dual-API task ${task.index} failed after $totalMaxAttempts attempts.")
+    }
+
+    private fun buildCandidateLanes(
+        dispatchOrder: Int,
+        policy: DualRoutingPolicy,
+        allowCrossProviderFallback: Boolean
+    ): List<DualProviderLane> {
+        val gemOk = isLaneHealthy(DualProviderLane.GEMINI)
+        val orOk = isLaneHealthy(DualProviderLane.OPENROUTER)
+
+        return when (policy) {
+            DualRoutingPolicy.GEMINI_ONLY ->
+                if (gemOk) listOf(DualProviderLane.GEMINI)
+                else if (allowCrossProviderFallback && orOk) listOf(DualProviderLane.OPENROUTER)
+                else emptyList()
+
+            DualRoutingPolicy.OPENROUTER_ONLY ->
+                if (orOk) listOf(DualProviderLane.OPENROUTER)
+                else if (allowCrossProviderFallback && gemOk) listOf(DualProviderLane.GEMINI)
+                else emptyList()
+
+            DualRoutingPolicy.GEMINI_PRIMARY_WITH_FALLBACK -> buildList {
+                if (gemOk) add(DualProviderLane.GEMINI)
+                if (orOk && (allowCrossProviderFallback || !gemOk)) add(DualProviderLane.OPENROUTER)
+            }
+
+            DualRoutingPolicy.OPENROUTER_PRIMARY_WITH_FALLBACK -> buildList {
+                if (orOk) add(DualProviderLane.OPENROUTER)
+                if (gemOk && (allowCrossProviderFallback || !orOk)) add(DualProviderLane.GEMINI)
+            }
+
+            DualRoutingPolicy.SPLIT_BOTH -> {
+                if (gemOk && orOk) {
+                    val gemCool = isLaneCoolingDown(DualProviderLane.GEMINI)
+                    val orCool = isLaneCoolingDown(DualProviderLane.OPENROUTER)
+                    when {
+                        gemCool && !orCool -> listOf(DualProviderLane.OPENROUTER, DualProviderLane.GEMINI)
+                        orCool && !gemCool -> listOf(DualProviderLane.GEMINI, DualProviderLane.OPENROUTER)
+                        else -> {
+                            // Load-aware split weighted by lane capacity & current in-flight count
+                            val gemLoadRatio = inFlightGemini.get().toDouble() / geminiMaxConcurrency.coerceAtLeast(1)
+                            val orLoadRatio = inFlightOpenRouter.get().toDouble() / openRouterMaxConcurrency.coerceAtLeast(1)
+                            val preferGemini = when {
+                                gemLoadRatio < orLoadRatio - 0.05 -> true
+                                orLoadRatio < gemLoadRatio - 0.05 -> false
+                                else -> (dispatchOrder % 2 == 0)
+                            }
+                            if (preferGemini) {
+                                listOf(DualProviderLane.GEMINI, DualProviderLane.OPENROUTER)
+                            } else {
+                                listOf(DualProviderLane.OPENROUTER, DualProviderLane.GEMINI)
+                            }
+                        }
+                    }
+                } else if (gemOk) {
+                    listOf(DualProviderLane.GEMINI)
+                } else if (orOk) {
+                    listOf(DualProviderLane.OPENROUTER)
+                } else {
+                    emptyList()
+                }
+            }
+        }
+    }
+
+    private fun pickAlternateHealthyLane(
+        failedLane: DualProviderLane,
+        candidates: List<DualProviderLane>
+    ): DualProviderLane? = candidates.firstOrNull { it != failedLane && isLaneHealthy(it) }
+
+    private suspend fun <R> runOnLaneWithPermit(
+        lane: DualProviderLane,
+        block: suspend () -> R
+    ): R {
+        val (sem, counter) = when (lane) {
+            DualProviderLane.GEMINI -> geminiSemaphore to inFlightGemini
+            DualProviderLane.OPENROUTER -> openRouterSemaphore to inFlightOpenRouter
+        }
+        return sem.withPermit {
+            counter.incrementAndGet()
+            try {
+                block()
+            } finally {
+                counter.decrementAndGet()
+            }
+        }
+    }
+
+    private fun computeBackoffMs(attempt: Int): Long {
+        val shift = attempt.coerceIn(0, 4)
+        return (initialBackoffMs * (1L shl shift)).coerceAtMost(24_000L)
+    }
+
+    companion object {
+        const val DEFAULT_GEMINI_CONCURRENCY = 2
+        const val DEFAULT_OPENROUTER_FREE_CONCURRENCY = 2
+        const val DEFAULT_OPENROUTER_PAID_CONCURRENCY = 3
+
+        /**
+         * Classifies an OpenRouter model ID as [OpenRouterModelTier.FREE] or [OpenRouterModelTier.PAID].
+         * - `openrouter/free` and `*:free` slugs are always FREE.
+         * - Models whose synced OpenRouter pricing has $0 input & $0 output are FREE.
+         * - All other valid OpenRouter slugs (Claude Sonnet, Gemini Pro/Flash Paid, GPT, DeepSeek Paid, etc.) are PAID.
+         */
+        fun classifyOpenRouterTier(
+            modelSlug: String?,
+            syncedPricing: Map<String, ModelPricing> = emptyMap()
+        ): OpenRouterModelTier {
+            val clean = modelSlug?.trim().orEmpty()
+            if (clean.isEmpty()) return OpenRouterModelTier.FREE
+            val lower = clean.lowercase()
+            if (lower == "openrouter/free" || lower.endsWith(":free")) {
+                return OpenRouterModelTier.FREE
+            }
+            val priced = syncedPricing[clean] ?: syncedPricing.entries.firstOrNull {
+                it.key.equals(clean, ignoreCase = true)
+            }?.value
+            if (priced != null) {
+                return if (priced.inputPerMillionUsd <= 0.0 && priced.outputPerMillionUsd <= 0.0) {
+                    OpenRouterModelTier.FREE
+                } else {
+                    OpenRouterModelTier.PAID
+                }
+            }
+            return OpenRouterModelTier.PAID
+        }
+
+        fun recommendedOpenRouterConcurrency(tier: OpenRouterModelTier): Int = when (tier) {
+            OpenRouterModelTier.FREE -> DEFAULT_OPENROUTER_FREE_CONCURRENCY
+            OpenRouterModelTier.PAID -> DEFAULT_OPENROUTER_PAID_CONCURRENCY
+        }
+
+        fun isPermanentAuthOrCreditError(t: Throwable): Boolean {
+            if (t is ByokApiException) {
+                if (t.httpStatusCode in setOf(401, 402, 403)) return true
+                if (t.httpStatusCode == 400 && (t.message ?: "").lowercase().contains("api key")) return true
+            }
+            return false
+        }
+
+        fun isRateLimitOrServerBusy(t: Throwable): Boolean {
+            if (t is ByokApiException && t.httpStatusCode in setOf(429, 500, 502, 503, 504)) return true
+            if (t is SocketTimeoutException || t is TimeoutCancellationException) return true
+            return SmartTaskRouter.isRateLimitError(t)
+        }
+
+        fun isRetryableOrFailoverEligible(t: Throwable): Boolean {
+            if (isPermanentAuthOrCreditError(t)) return false
+            if (isRateLimitOrServerBusy(t)) return true
+            if (t is IOException) return true
+            if (t is ByokApiException && t.httpStatusCode in setOf(200, 404, 408, 429, 500, 502, 503, 504)) return true
+            val msg = (t.message ?: "").lowercase()
+            return msg.contains("timeout") || msg.contains("temporarily") ||
+                msg.contains("overloaded") || msg.contains("unavailable") || msg.contains("empty response")
+        }
+    }
+}

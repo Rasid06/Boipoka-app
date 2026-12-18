@@ -945,7 +945,7 @@ internal fun ReadingPreferencesSectionContent(
                 color = previewFg
             )
             Text(
-                text = "বইপোকা স্টুডিও V13-এ আপনার পছন্দমতো ফন্ট, লাইন হাইট ও প্রস্থ রিয়েল-টাইমে দেখুন।",
+                text = "বইপোকা স্টুডিও V15-এ আপনার পছন্দমতো ফন্ট, লাইন হাইট ও প্রস্থ রিয়েল-টাইমে দেখুন।",
                 style = previewStyle,
                 color = previewFg.copy(alpha = 0.85f)
             )

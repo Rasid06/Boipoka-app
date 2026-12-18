@@ -259,7 +259,7 @@ class BoiPokaV11Phase1UiTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("brand_version_pill").assertIsDisplayed()
-        composeTestRule.onNodeWithText("v14").assertIsDisplayed()
+        composeTestRule.onNodeWithText("v15").assertIsDisplayed()
 
         val pillTags = listOf(
             "import_pdf_fab",

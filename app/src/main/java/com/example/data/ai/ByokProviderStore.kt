@@ -52,7 +52,8 @@ enum class AiProviderMode(
 data class ByokModelPreset(
     val id: String,
     val label: String,
-    val badge: String
+    val badge: String,
+    val isPaid: Boolean = false
 )
 
 data class ByokConfig(
@@ -79,10 +80,14 @@ data class ByokConfig(
 
     val activeBadgeLabel: String
         get() = when {
+            hasGeminiKey && hasOpenRouterKey && autoTaskRouting -> "Dual Turbo (Gemini + OR)"
             mode == AiProviderMode.GOOGLE_GEMINI && hasGeminiKey -> "Gemini BYOK"
             mode == AiProviderMode.OPENROUTER && hasOpenRouterKey -> "OpenRouter BYOK"
             else -> "Built-in AI"
         }
+
+    val isDualApiReady: Boolean
+        get() = hasGeminiKey && hasOpenRouterKey
 }
 
 /**
@@ -376,10 +381,24 @@ class ByokProviderStore(context: Context) {
         )
 
         val OPENROUTER_FREE_MODEL_PRESETS = listOf(
-            ByokModelPreset(AiModelConstants.DEFAULT_OPENROUTER_BYOK_MODEL, "Auto Free Router", "Always Works"),
-            ByokModelPreset(AiModelConstants.MODEL_OPENROUTER_DEEPSEEK_FREE, "DeepSeek V3", "Free"),
-            ByokModelPreset(AiModelConstants.MODEL_OPENROUTER_LLAMA_FREE, "Llama 3.3 70B", "Free")
+            ByokModelPreset(AiModelConstants.DEFAULT_OPENROUTER_BYOK_MODEL, "Auto Free Router", "Always Works", isPaid = false),
+            ByokModelPreset(AiModelConstants.MODEL_OPENROUTER_DEEPSEEK_FREE, "DeepSeek V3", "Free", isPaid = false),
+            ByokModelPreset("qwen/qwen-2.5-72b-instruct:free", "Qwen 2.5 72B", "Free", isPaid = false),
+            ByokModelPreset(AiModelConstants.MODEL_OPENROUTER_LLAMA_FREE, "Llama 3.3 70B", "Free", isPaid = false),
+            ByokModelPreset("google/gemma-3-27b-it:free", "Gemma 3 27B", "Free", isPaid = false)
         )
+
+        val OPENROUTER_PAID_MODEL_PRESETS = listOf(
+            ByokModelPreset("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5", "Paid • Literary", isPaid = true),
+            ByokModelPreset("google/gemini-2.5-flash", "Gemini 2.5 Flash", "Paid • Fast", isPaid = true),
+            ByokModelPreset("google/gemini-4-hydrogen", "Gemini 4 Hydrogen", "Paid • Balanced", isPaid = true),
+            ByokModelPreset("google/gemini-4-neon", "Gemini 4 Neon", "Paid • Premium", isPaid = true),
+            ByokModelPreset("anthropic/claude-sonnet-4", "Claude 4 Sonnet", "Paid • Prose", isPaid = true),
+            ByokModelPreset("deepseek/deepseek-chat-v3-0324", "DeepSeek V3 (Paid)", "Paid • Low Cost", isPaid = true)
+        )
+
+        val OPENROUTER_ALL_MODEL_PRESETS: List<ByokModelPreset> =
+            OPENROUTER_FREE_MODEL_PRESETS + OPENROUTER_PAID_MODEL_PRESETS
 
         /**
          * Transparently upgrades retired/deprecated Gemini & OpenRouter model IDs saved in

@@ -1384,6 +1384,11 @@ private fun ConversionStatusCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                if (state.isDualTurboActive) {
+                    ConverterStatChip("⚡ Dual Turbo (Gemini + OR)", MasteryEmerald)
+                } else if (state.activeProviderBadge.isNotBlank()) {
+                    ConverterStatChip(state.activeProviderBadge, MaterialTheme.colorScheme.primary)
+                }
                 if (state.reusedCachedPages > 0) {
                     ConverterStatChip("Cached: ${state.reusedCachedPages}", MasteryEmerald)
                 }

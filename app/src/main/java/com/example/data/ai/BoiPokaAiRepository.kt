@@ -1701,17 +1701,143 @@ class BoiPokaAiRepository(
         }
     }
 
-    /**
-     * Paid OpenRouter summary-model routing was removed (100% free-tier policy), so the paid-model selector
-     * and cost estimate in the Summary UI are always hidden.
-     */
-    fun hasOpenRouterKeyForSummary(): Boolean = false
+    fun hasOpenRouterKeyForSummary(): Boolean = hasOpenRouterLaneAvailable()
+
+    fun hasGeminiLaneAvailable(): Boolean {
+        val hasByokGem = byokStore?.currentConfig()?.hasGeminiKey == true &&
+            byokStore.getDecryptedGeminiKey().isNotBlank()
+        return hasByokGem || isFirebaseInitialized()
+    }
+
+    fun hasOpenRouterLaneAvailable(): Boolean {
+        return byokStore?.currentConfig()?.hasOpenRouterKey == true &&
+            byokStore.getDecryptedOpenRouterKey().isNotBlank()
+    }
+
+    fun isDualApiParallelActive(): Boolean = hasGeminiLaneAvailable() && hasOpenRouterLaneAvailable()
+
+    fun activeOpenRouterTier(
+        slugOverride: String? = null,
+        syncedPricing: Map<String, com.example.data.summary.ModelPricing> = emptyMap()
+    ): OpenRouterModelTier {
+        val slug = slugOverride?.trim()?.takeIf { it.isNotBlank() }
+            ?: byokStore?.currentConfig()?.openRouterModelId.orEmpty()
+        return DualApiOrchestrator.classifyOpenRouterTier(slug, syncedPricing)
+    }
+
+    fun createDualOrchestrator(
+        openRouterSlugOverride: String? = null,
+        syncedPricing: Map<String, com.example.data.summary.ModelPricing> = emptyMap()
+    ): DualApiOrchestrator? {
+        val gemAvail = hasGeminiLaneAvailable()
+        val orAvail = hasOpenRouterLaneAvailable()
+        if (!gemAvail && !orAvail) return null
+        val hasByokGem = byokStore?.currentConfig()?.hasGeminiKey == true &&
+            byokStore.getDecryptedGeminiKey().isNotBlank()
+        val gemConcurrency = if (hasByokGem) DualApiOrchestrator.DEFAULT_GEMINI_CONCURRENCY else 1
+        val tier = activeOpenRouterTier(openRouterSlugOverride, syncedPricing)
+        val orConcurrency = DualApiOrchestrator.recommendedOpenRouterConcurrency(tier)
+        return DualApiOrchestrator(
+            geminiAvailable = gemAvail,
+            openRouterAvailable = orAvail,
+            geminiMaxConcurrency = gemConcurrency,
+            openRouterMaxConcurrency = orConcurrency
+        )
+    }
 
     /**
-     * Free-tier long-form AI call for the 2-Pass Full Book Summary Engine.
-     * Primary: Firebase Built-in AI `gemini-4-hydrogen`. Fallback (Firebase failed / rate-limited): the user's
-     * BYOK Gemini key via `gemini-3.8-flash` -> `gemini-3.5-flash-lite` (see [SmartTaskRouter]).
-     * [options] is accepted for source compatibility but ignored (it only carried OpenRouter slugs).
+     * Executes a single text prompt on the explicitly assigned [DualProviderLane] (`GEMINI` or `OPENROUTER`).
+     * Used by [DualApiOrchestrator] workers in both Full Book Summary and PDF Converter.
+     */
+    suspend fun executeOnDualLane(
+        lane: DualProviderLane,
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float = 0.35f,
+        maxOutputTokens: Int = 8192,
+        disableThinking: Boolean = true,
+        expectJson: Boolean = false,
+        openRouterOptions: SummaryCallOptions? = null
+    ): String {
+        val startMs = System.currentTimeMillis()
+        val store = byokStore
+        val cfg = store?.currentConfig()
+        val output = when (lane) {
+            DualProviderLane.OPENROUTER -> {
+                val orKey = store?.getDecryptedOpenRouterKey().orEmpty()
+                if (orKey.isBlank()) throw IllegalStateException("OpenRouter API key is not configured.")
+                val targetModel = openRouterOptions?.modelSlug?.trim()?.takeIf { it.isNotBlank() }
+                    ?: cfg?.openRouterModelId
+                    ?: ByokProviderStore.DEFAULT_OPENROUTER_BYOK_MODEL
+                ByokRestClient.generateWithOpenRouter(
+                    apiKey = orKey,
+                    modelId = targetModel,
+                    systemInstruction = systemInstruction,
+                    prompt = prompt,
+                    temperature = temperature,
+                    maxOutputTokens = maxOutputTokens.coerceAtMost(8192),
+                    expectJson = expectJson,
+                    cacheSystemPrefix = openRouterOptions?.cacheStaticPrefix ?: false,
+                    lowReasoning = openRouterOptions?.fastThinking ?: disableThinking
+                )
+            }
+            DualProviderLane.GEMINI -> {
+                val gemKey = store?.getDecryptedGeminiKey().orEmpty()
+                val allowBuiltIn = cfg?.autoFallbackToBuiltIn ?: true
+                if (gemKey.isNotBlank()) {
+                    try {
+                        ByokRestClient.generateWithGoogleGemini(
+                            apiKey = gemKey,
+                            modelId = cfg?.geminiModelId ?: ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL,
+                            systemInstruction = systemInstruction,
+                            prompt = prompt,
+                            temperature = temperature,
+                            maxOutputTokens = maxOutputTokens,
+                            disableThinking = disableThinking,
+                            expectJson = expectJson
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (allowBuiltIn && isFirebaseInitialized() && DualApiOrchestrator.isRateLimitOrServerBusy(e)) {
+                            runBuiltInSummaryModelCall(
+                                systemInstruction = systemInstruction,
+                                prompt = prompt,
+                                preferDeepStandardModel = !disableThinking,
+                                temperature = temperature,
+                                maxOutputTokens = maxOutputTokens
+                            )
+                        } else {
+                            throw e
+                        }
+                    }
+                } else if (isFirebaseInitialized()) {
+                    runBuiltInSummaryModelCall(
+                        systemInstruction = systemInstruction,
+                        prompt = prompt,
+                        preferDeepStandardModel = !disableThinking,
+                        temperature = temperature,
+                        maxOutputTokens = maxOutputTokens
+                    )
+                } else {
+                    throw IllegalStateException("Gemini provider lane is unavailable.")
+                }
+            }
+        }
+        val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+        _perfMetrics.update {
+            it.copy(
+                totalAiCalls = it.totalAiCalls + 1,
+                lastTranslationMs = elapsed
+            )
+        }
+        return output
+    }
+
+    /**
+     * Long-form AI call for the 2-Pass Full Book Summary Engine.
+     * Supports explicit OpenRouter [options] (Free & Paid models with prompt caching) with instant
+     * automatic failover to Gemini on 429 / timeout / 5xx, as well as the free-tier Gemini pipeline.
      */
     suspend fun generateFullBookSummaryCall(
         systemInstruction: String,
@@ -1724,6 +1850,40 @@ class BoiPokaAiRepository(
         val startMs = System.currentTimeMillis()
         val store = byokStore
         val cfg = store?.currentConfig()
+
+        // When explicit OpenRouter SummaryCallOptions are provided and an OpenRouter key is saved,
+        // execute via OpenRouter first with automatic cross-provider failover to Gemini on 429/timeout/5xx.
+        if (options != null && hasOpenRouterLaneAvailable()) {
+            try {
+                return executeOnDualLane(
+                    lane = DualProviderLane.OPENROUTER,
+                    systemInstruction = systemInstruction,
+                    prompt = prompt,
+                    temperature = temperature,
+                    maxOutputTokens = maxOutputTokens,
+                    disableThinking = options.fastThinking,
+                    openRouterOptions = options
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (hasGeminiLaneAvailable() &&
+                    (DualApiOrchestrator.isRetryableOrFailoverEligible(e) || e is ByokApiException && e.httpStatusCode == 402)
+                ) {
+                    Log.w(TAG, "OpenRouter summary call (${options.modelSlug}) failed (${e.message}); failing over to Gemini")
+                    reportProviderFallbackStatus("OpenRouter ব্যস্ত — স্বয়ংক্রিয়ভাবে Gemini-তে ফলব্যাক করা হয়েছে")
+                    return executeOnDualLane(
+                        lane = DualProviderLane.GEMINI,
+                        systemInstruction = systemInstruction,
+                        prompt = prompt,
+                        temperature = temperature,
+                        maxOutputTokens = maxOutputTokens,
+                        disableThinking = !preferDeepStandardModel
+                    )
+                }
+                throw e
+            }
+        }
 
         // Free-tier Summary pipeline: Firebase gemini-4-hydrogen first, then BYOK Flash -> Flash-Lite.
         runTaskRoutesOrNull(
@@ -2599,6 +2759,251 @@ class BoiPokaAiRepository(
         } catch (e: Exception) {
             Log.e(TAG, "Book-grade PDF page translation ($sourceCanon->$targetCanon) failed on page ${pageNumber + 1}", e)
             Result.failure(e)
+        }
+    }
+
+    /**
+     * Translates a single PDF page on a designated [DualProviderLane] (`GEMINI` or `OPENROUTER`)
+     * for parallel Dual-API PDF conversion, preserving shared literary Bengali system prompts,
+     * sub-page paragraph chunking, and locked character/term glossaries.
+     */
+    suspend fun translatePageForBanglaBookPdfOnLane(
+        lane: DualProviderLane,
+        extractedText: String,
+        bookTitle: String,
+        pageNumber: Int,
+        tone: String = "literary",
+        sourceLanguage: String = "en",
+        targetLanguage: String = "bn",
+        previousPageContext: String = "",
+        glossaryMatches: List<GlossaryEntity> = emptyList(),
+        openRouterModelOverride: String? = null
+    ): String {
+        val cleanSource = extractedText.trim()
+        require(cleanSource.isNotBlank()) { "Page text is empty." }
+        val sourceCanon = LanguageRegistry.canonicalize(sourceLanguage)
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        val sourceLabel = if (sourceCanon == LanguageRegistry.AUTO) {
+            "Auto-detected source language"
+        } else {
+            LanguageRegistry.displayName(sourceCanon, includeNative = true)
+        }
+        val targetLabel = LanguageRegistry.displayName(targetCanon, includeNative = true)
+        val toneDirective = buildBookPdfToneDirective(tone, targetCanon)
+        val dynamicSystemPrompt = buildBookGradeSystemPrompt(sourceCanon, targetCanon)
+        val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+        val chunks = splitTextIntoBookChunks(cleanSource, BOOK_PDF_MAX_CHUNK_CHARS)
+
+        val translatedParts = ArrayList<String>(chunks.size)
+        var rollingContext = previousPageContext.takeLast(420)
+        val orOpts = openRouterModelOverride?.takeIf { it.isNotBlank() }?.let {
+            SummaryCallOptions(modelSlug = it, cacheStaticPrefix = true, fastThinking = true)
+        }
+
+        for ((idx, chunkText) in chunks.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            if (idx > 0) delay(250L)
+            val chunkLabel = if (chunks.size > 1) {
+                "Page ${pageNumber + 1} (Part ${idx + 1} of ${chunks.size})"
+            } else {
+                "Page ${pageNumber + 1}"
+            }
+            val continuityHint = if (targetCanon == "bn") {
+                "character honorifics তুমি/আপনি, and pronoun continuity"
+            } else {
+                "character register, honorifics, and pronoun continuity"
+            }
+            val continuitySection = if (rollingContext.isNotBlank()) {
+                "\nPrevious translated ending (strictly maintain narrative flow, $continuityHint):\n\"$rollingContext\"\n"
+            } else ""
+
+            val prompt = """
+                Book: "$bookTitle" — $chunkLabel
+                Source Language: $sourceLabel
+                Target Language: $targetLabel (STRICTLY write the ENTIRE translation in $targetLabel)
+                Style: $toneDirective
+                $glossarySection$continuitySection
+                Strict Book-Grade Requirements:
+                1. Translate EVERY sentence and paragraph below completely into publication-quality $targetLabel. Do NOT omit, skip, or summarize any sentence.
+                2. Keep natural $targetLabel sentence structure and idioms (avoid literal robotic source-language word order).
+                3. Preserve exact paragraph breaks (blank line between paragraphs), chapter/section titles on their own lines, dialogue quotes, lists, dates, and numbers.
+                4. Output ONLY the clean $targetLabel translation text—no markdown (** or ##), no page-number header, no translator notes.
+
+                Source Text:
+                $chunkText
+            """.trimIndent()
+
+            val rawText = executeOnDualLane(
+                lane = lane,
+                systemInstruction = dynamicSystemPrompt,
+                prompt = prompt,
+                temperature = 0.28f,
+                maxOutputTokens = 8192,
+                disableThinking = true,
+                openRouterOptions = orOpts
+            )
+            val cleaned = cleanBookGradeBanglaProse(rawText)
+            if (cleaned.isBlank()) {
+                throw IllegalStateException("Empty book-grade translation on lane ${lane.name} for page ${pageNumber + 1}.")
+            }
+            translatedParts.add(cleaned)
+            rollingContext = cleaned.takeLast(420)
+        }
+        return translatedParts.joinToString("\n\n").trim()
+    }
+
+    /**
+     * Strictly Gemini Multimodal Vision OCR fallback for scanned / image-based PDF pages
+     * when on-device ML Kit OCR returns empty or low-confidence text (e.g. non-Latin scripts or degraded scans).
+     * Never routes OCR to OpenRouter.
+     */
+    suspend fun ocrScannedPageWithGeminiVision(
+        pageBitmap: Bitmap,
+        sourceLanguage: String = "auto"
+    ): String {
+        if (pageBitmap.isRecycled || pageBitmap.width <= 0 || pageBitmap.height <= 0) return ""
+        val scaled = scaleBitmapForAi(pageBitmap, maxDimension = 1280)
+        val sourceHint = if (sourceLanguage == LanguageRegistry.AUTO || sourceLanguage.isBlank()) {
+            "the original printed language"
+        } else {
+            LanguageRegistry.displayName(LanguageRegistry.canonicalize(sourceLanguage), includeNative = true)
+        }
+        val sys = "You are a high-accuracy book page OCR engine. Transcribe printed text faithfully with exact paragraph breaks and zero commentary."
+        val prompt = """
+            Carefully OCR and transcribe ALL readable text on this scanned book page in $sourceHint.
+            - Preserve exact paragraph breaks and headings.
+            - Ignore page margins, scan artifacts, watermarks, or dark borders.
+            - If the page is genuinely blank or purely decorative artwork with no text, output ONLY: EMPTY_PAGE
+            - Output ONLY the transcribed text (no markdown fences, no explanations).
+        """.trimIndent()
+
+        return try {
+            val gemKey = byokStore?.getDecryptedGeminiKey().orEmpty()
+            val cfg = byokStore?.currentConfig()
+            val raw = if (gemKey.isNotBlank()) {
+                val b64 = encodeBitmapToJpegBase64(scaled, quality = 82)
+                try {
+                    ByokRestClient.generateWithGoogleGemini(
+                        apiKey = gemKey,
+                        modelId = cfg?.geminiModelId ?: ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL,
+                        systemInstruction = sys,
+                        prompt = prompt,
+                        temperature = 0.1f,
+                        maxOutputTokens = 4096,
+                        disableThinking = true,
+                        imageJpegBase64 = b64
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if ((cfg?.autoFallbackToBuiltIn ?: true) && isFirebaseInitialized()) {
+                        executeWithModelFallback(
+                            preferLite = true,
+                            standardModel = translationModelStandard,
+                            liteModel = translationModelLite
+                        ) { model ->
+                            val buf = StringBuilder()
+                            model.generateContentStream(
+                                content {
+                                    image(scaled)
+                                    text("$sys\n\n$prompt")
+                                }
+                            ).collect { chunk -> buf.append(chunk.text.orEmpty()) }
+                            buf.toString()
+                        }
+                    } else {
+                        throw e
+                    }
+                }
+            } else if (isFirebaseInitialized()) {
+                executeWithModelFallback(
+                    preferLite = true,
+                    standardModel = translationModelStandard,
+                    liteModel = translationModelLite
+                ) { model ->
+                    val buf = StringBuilder()
+                    model.generateContentStream(
+                        content {
+                            image(scaled)
+                            text("$sys\n\n$prompt")
+                        }
+                    ).collect { chunk -> buf.append(chunk.text.orEmpty()) }
+                    buf.toString()
+                }
+            } else {
+                ""
+            }
+            val cleaned = raw.trim()
+            if (cleaned.equals("EMPTY_PAGE", ignoreCase = true)) "" else cleaned
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.w(TAG, "Gemini Vision OCR fallback failed: ${e.message}")
+            ""
+        }
+    }
+
+    /**
+     * Extracts a lightweight locked Character & Key-Term Glossary from the opening pages of a book
+     * before dispatching parallel PDF Converter workers so character names never drift across pages.
+     */
+    suspend fun extractQuickBookGlossary(
+        openingPagesText: String,
+        bookId: String,
+        sourceLanguage: String = "en",
+        targetLanguage: String = "bn"
+    ): List<GlossaryEntity> {
+        val sample = openingPagesText.trim().take(9_000)
+        if (sample.length < 180 || !hasGeminiLaneAvailable()) return emptyList()
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        val targetLabel = LanguageRegistry.displayName(targetCanon, includeNative = true)
+        val sys = "Extract canonical character names, place names, and recurring cultural terms for consistent book translation. Return ONLY valid JSON."
+        val prompt = """
+            Read the opening book excerpt below and extract up to 14 important character names, place names, or recurring terms with their single best, natural, canonical literary spelling in $targetLabel.
+            Return ONLY JSON in this exact format:
+            {"terms":[{"source":"Mariam","target":"মরিয়ম"},{"source":"Herat","target":"হেরাত"}]}
+
+            Excerpt:
+            $sample
+        """.trimIndent()
+
+        return try {
+            val raw = executeOnDualLane(
+                lane = DualProviderLane.GEMINI,
+                systemInstruction = sys,
+                prompt = prompt,
+                temperature = 0.15f,
+                maxOutputTokens = 1536,
+                disableThinking = true,
+                expectJson = true
+            )
+            val json = JSONObject(extractCleanJsonObject(raw))
+            val arr = json.optJSONArray("terms") ?: return emptyList()
+            val out = mutableListOf<GlossaryEntity>()
+            val seen = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val src = item.optString("source").trim()
+                val dst = item.optString("target").trim()
+                if (src.length < 2 || dst.isEmpty() || !seen.add(src.lowercase())) continue
+                out.add(
+                    GlossaryEntity(
+                        id = "${bookId}_auto_${src.lowercase().replace(Regex("[^a-z0-9]+"), "_").take(24)}_$i",
+                        documentId = bookId,
+                        sourceTerm = src,
+                        targetTerm = dst,
+                        targetLanguage = targetCanon,
+                        approved = true,
+                        locked = true
+                    )
+                )
+            }
+            out
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.w(TAG, "Quick glossary extraction skipped: ${e.message}")
+            emptyList()
         }
     }
 

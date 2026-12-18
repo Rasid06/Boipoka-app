@@ -340,6 +340,23 @@ fun FullBookSummaryReaderView(
                                     )
                                 }
                             }
+                            if (state.isDualTurboActive) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = "⚡ Dual Turbo",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            .testTag("summary_dual_turbo_pill")
+                                    )
+                                }
+                            }
                             if (totalReadMinutes > 0) {
                                 Text(
                                     text = "~${totalReadMinutes} মি. পাঠ",

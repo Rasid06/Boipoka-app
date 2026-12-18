@@ -322,19 +322,59 @@ fun ByokProviderConfigPanel(
                 }
             }
 
+            // Dual-API Parallel Turbo status banner whenever BOTH Gemini & OpenRouter keys are saved!
+            if (config.isDualApiReady) {
+                Surface(
+                    color = MasteryEmerald.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MasteryEmerald.copy(alpha = 0.42f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("byok_dual_turbo_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = MasteryEmerald,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "⚡ Dual-API Parallel Turbo সক্রিয়: Gemini + OpenRouter (Free ও Paid) একসাথে ২× দ্রুত সামারি ও PDF কনভার্ট করবে",
+                            style = BanglaCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
+                            color = MasteryEmerald
+                        )
+                    }
+                }
+            }
+
             // Custom Key Configuration Card when Google Gemini or OpenRouter is selected
             if (config.mode != AiProviderMode.BUILT_IN) {
+                var openRouterTierFilter by remember { mutableStateOf("all") } // "all" | "free" | "paid"
                 val isGemini = config.mode == AiProviderMode.GOOGLE_GEMINI
                 val hasKey = if (isGemini) config.hasGeminiKey else config.hasOpenRouterKey
                 val maskedKey = if (isGemini) config.maskedGeminiKey else config.maskedOpenRouterKey
                 val keyDraft = if (isGemini) geminiKeyDraft else openRouterKeyDraft
                 val livePresets = if (isGemini) liveGeminiModels else liveOpenRouterModels
-                val presets = if (livePresets.isNotEmpty()) {
+                val allPresetsForMode = if (livePresets.isNotEmpty()) {
                     livePresets
                 } else if (isGemini) {
                     ByokProviderStore.GEMINI_MODEL_PRESETS
                 } else {
-                    ByokProviderStore.OPENROUTER_FREE_MODEL_PRESETS
+                    ByokProviderStore.OPENROUTER_ALL_MODEL_PRESETS
+                }
+                val presets = if (isGemini) {
+                    allPresetsForMode
+                } else {
+                    when (openRouterTierFilter) {
+                        "free" -> allPresetsForMode.filter { !it.isPaid }
+                        "paid" -> allPresetsForMode.filter { it.isPaid }
+                        else -> allPresetsForMode
+                    }
                 }
                 val guideUrl = if (isGemini) {
                     ByokProviderStore.GEMINI_KEY_GUIDE_URL
@@ -453,7 +493,7 @@ fun ByokProviderConfigPanel(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = if (isGemini) "মডেল বাছাই করুন" else "ফ্রি মডেল বাছাই করুন",
+                            text = if (isGemini) "মডেল বাছাই করুন" else "ফ্রি ও পেইড মডেল বাছাই করুন",
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -522,6 +562,32 @@ fun ByokProviderConfigPanel(
                             },
                             modifier = Modifier.testTag("byok_live_models_status")
                         )
+                    }
+
+                    if (!isGemini) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            listOf(
+                                "all" to "সব (Free + Paid)",
+                                "free" to "ফ্রি (:free)",
+                                "paid" to "পেইড (Paid)"
+                            ).forEach { (filterKey, filterLabel) ->
+                                FilterChip(
+                                    selected = openRouterTierFilter == filterKey,
+                                    onClick = { openRouterTierFilter = filterKey },
+                                    label = {
+                                        Text(
+                                            text = filterLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("byok_or_filter_$filterKey")
+                                )
+                            }
+                        }
                     }
 
                     FlowRow(
