@@ -828,11 +828,12 @@ class BanglaPdfConversionEngine(
                             kotlin.coroutines.coroutineContext.ensureActive()
                             val pZero = rem.index
                             val pOne = pZero + 1
-                            val offText = onDeviceTranslator.translateOffline(
+                            val mlRes = onDeviceTranslator.translateIfDownloaded(
                                 text = rem.payload,
-                                sourceLang = mlKitSource,
-                                targetLang = targetCanon
-                            ).getOrThrow()
+                                sourceLanguage = sourceCanon,
+                                targetLanguage = targetCanon
+                            )
+                            val offText = mlRes?.translatedText?.trim()?.takeIf { it.isNotBlank() } ?: throw e
                             offlineTranslated += 1
                             savePageCheckpoint(config, pZero, rem.payload, offText, "ML Kit Offline Fallback", effectiveGlossaryHash)
                             resultsByPageZero[pZero] = ConvertedPageContent(

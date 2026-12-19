@@ -975,7 +975,7 @@ object ByokRestClient {
 
                 val pricing = obj.optJSONObject("pricing")
                 val promptPerTok = pricing?.optString("prompt")?.toDoubleOrNull() ?: continue
-                val compPerTok = pricing.optString("completion")?.toDoubleOrNull() ?: continue
+                val compPerTok = pricing.optString("completion").toDoubleOrNull() ?: continue
                 val isFree = (promptPerTok == 0.0 && compPerTok == 0.0) || lower.endsWith(":free")
                 if (isFree) continue
 
