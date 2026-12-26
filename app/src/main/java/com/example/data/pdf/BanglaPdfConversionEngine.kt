@@ -32,6 +32,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedSendChannelException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -613,22 +616,21 @@ class BanglaPdfConversionEngine(
 
             if (useParallelWorkerQueue) {
                 val resultsByPageZero = java.util.concurrent.ConcurrentHashMap<Int, ConvertedPageContent>()
-                val pendingAiPages = ArrayList<DualIndexedTask<String>>()
+                val sourceByPageZero = java.util.concurrent.ConcurrentHashMap<Int, String>()
+                val unitMetaByIndex = java.util.concurrent.ConcurrentHashMap<Int, List<BanglaPdfBatchPageInput>>()
                 val allowVisionOcr = aiRepository.hasGeminiLaneAvailable()
+                val ocrCounter = java.util.concurrent.atomic.AtomicInteger(0)
+                val cachedCounter = java.util.concurrent.atomic.AtomicInteger(0)
+                val chunkedCounter = java.util.concurrent.atomic.AtomicInteger(0)
 
-                // Phase A: Thread-safe sequential pre-extraction, Room cache hit check & Scanned OCR (ML Kit -> Gemini Vision)
-                for (pZero in startZero..endZero) {
+                // Thread-safe helper invoked strictly on the single extraction thread/coroutine
+                // so PDDocument, PDFTextStripper, and PdfRenderer are never accessed concurrently.
+                suspend fun extractAndClassifyPage(pZero: Int): DualIndexedTask<String>? {
                     kotlin.coroutines.coroutineContext.ensureActive()
                     val pOne = pZero + 1
-                    val extractedSoFar = pZero - startZero + 1
-                    if (extractedSoFar == 1 || extractedSoFar % 12 == 0 || pZero == endZero) {
-                        _state.update {
-                            it.copy(statusDetail = "পাতা $pOne/${config.endPageOneBased} টেক্সট পড়া হচ্ছে ($extractedSoFar/$totalJobPages)...")
-                        }
-                    }
                     val cached = existingCaches[pZero]
                     if (cached != null && cached.banglaTranslation.isNotBlank()) {
-                        reusedCached += 1
+                        cachedCounter.incrementAndGet()
                         val effectiveSrc = if (config.layoutMode == BanglaPdfLayoutMode.BILINGUAL) {
                             extractSinglePageText(isEpub, epubSession, pdDocument, textStripper, pZero)
                                 .ifBlank { cached.englishExcerpt }
@@ -641,7 +643,7 @@ class BanglaPdfConversionEngine(
                             banglaText = cached.banglaTranslation.trim(),
                             engineBadge = if (isBookGradeCacheEntry(cached)) "Book-Grade" else "Offline"
                         )
-                        continue
+                        return null
                     }
 
                     var srcText = extractSinglePageText(isEpub, epubSession, pdDocument, textStripper, pZero)
@@ -660,7 +662,7 @@ class BanglaPdfConversionEngine(
                         )
                         if (ocrText.isNotBlank()) {
                             srcText = ocrText
-                            ocrPages += 1
+                            ocrCounter.incrementAndGet()
                         }
                     }
 
@@ -671,7 +673,7 @@ class BanglaPdfConversionEngine(
                             banglaText = "(এই পাতায় কোনো লেখা নেই — সম্ভবত শুধু ছবি বা ফাঁকা পাতা)",
                             engineBadge = "Blank"
                         )
-                        continue
+                        return null
                     }
 
                     if (targetCanon == "bn" && isMostlyBanglaText(srcText)) {
@@ -682,23 +684,40 @@ class BanglaPdfConversionEngine(
                             banglaText = srcText,
                             engineBadge = "Original বাংলা"
                         )
-                        continue
+                        return null
                     }
 
                     if (srcText.length > BoiPokaAiRepository.BOOK_PDF_MAX_CHUNK_CHARS) {
-                        chunkedLongPages += 1
+                        chunkedCounter.incrementAndGet()
                     }
-                    pendingAiPages.add(DualIndexedTask(index = pZero, payload = srcText))
+                    sourceByPageZero[pZero] = srcText
+                    return DualIndexedTask(index = pZero, payload = srcText)
                 }
 
-                // Phase B: Extract & lock Character/Place Glossary from initial pages if none exists yet
+                // Fast Opening Prime: extract only until up to 2 uncached AI pages are ready so
+                // glossary lock runs immediately and Page 1 begins translating in <1 second!
+                val primedAiPages = ArrayList<DualIndexedTask<String>>(2)
+                var cursorZero = startZero
+                while (cursorZero <= endZero && primedAiPages.size < 2) {
+                    val pOne = cursorZero + 1
+                    if (cursorZero == startZero) {
+                        _state.update {
+                            it.copy(statusDetail = "পাতা $pOne/${config.endPageOneBased} পড়া হচ্ছে...")
+                        }
+                    }
+                    extractAndClassifyPage(cursorZero)?.let { pendingTask ->
+                        primedAiPages.add(pendingTask)
+                    }
+                    cursorZero += 1
+                }
+
                 var effectiveGlossary = activeGlossary
                 var effectiveGlossaryHash = glossaryHash
-                if (pendingAiPages.size >= 2 && effectiveGlossary.isEmpty()) {
+                if (primedAiPages.size >= 2 && effectiveGlossary.isEmpty()) {
                     _state.update {
                         it.copy(statusDetail = "চরিত্র ও নামের বানান ঠিক রাখতে গ্লসারি লক তৈরি হচ্ছে...")
                     }
-                    val openingSample = pendingAiPages.take(2).joinToString("\n\n") { it.payload }
+                    val openingSample = primedAiPages.joinToString("\n\n") { it.payload }
                     val autoTerms = aiRepository.extractQuickBookGlossary(
                         openingPagesText = openingSample,
                         bookId = config.book.id,
@@ -712,36 +731,34 @@ class BanglaPdfConversionEngine(
                     }
                 }
 
-                val preCompletedCount = resultsByPageZero.size
-                if (preCompletedCount > 0) {
+                if (resultsByPageZero.isNotEmpty()) {
                     updateTranslatingProgress(
                         config = config,
-                        completed = preCompletedCount,
+                        completed = resultsByPageZero.size,
                         total = totalJobPages,
                         currentPageOneBased = config.startPageOneBased,
-                        reusedCached = reusedCached,
+                        reusedCached = cachedCounter.get(),
                         aiTranslated = aiTranslated,
                         offlineTranslated = offlineTranslated,
-                        ocrPages = ocrPages,
+                        ocrPages = ocrCounter.get(),
                         totalRetryRecoveries = totalRetryRecoveries,
                         batchedApiCallsSaved = batchedApiCallsSaved,
-                        chunkedLongPages = chunkedLongPages,
-                        detail = "$preCompletedCount/$totalJobPages পাতা ক্যাশ থেকে রেডি • প্যারালাল অনুবাদ শুরু হচ্ছে..."
+                        chunkedLongPages = chunkedCounter.get(),
+                        detail = "${resultsByPageZero.size}/$totalJobPages পাতা ক্যাশ থেকে রেডি • স্ট্রিমিং প্যারালাল অনুবাদ শুরু হচ্ছে..."
                     )
                 }
 
-                // Phase C: Parallel Multi-Page Smart-Batched Dual/Multi-Key Worker Queue
-                if (pendingAiPages.isNotEmpty()) {
+                // Streaming Producer–Consumer Pipeline: extract pages cursorZero..endZero concurrently
+                // while parallel Gemini/OpenRouter workers start translating Page 1 immediately.
+                val hasWorkRemaining = primedAiPages.isNotEmpty() || cursorZero <= endZero
+                if (hasWorkRemaining) {
                     val orchestrator = aiRepository.createDualOrchestrator()
                         ?: throw IllegalStateException("No AI provider lane available for conversion.")
-                    val parallelUnits = groupPendingPagesIntoParallelUnits(pendingAiPages)
-                    val unitTasks = parallelUnits.mapIndexed { uIdx, unit ->
-                        DualIndexedTask(index = uIdx, payload = unit)
-                    }
-                    val sourceByPageZero = pendingAiPages.associate { it.index to it.payload }
                     val aiCounter = java.util.concurrent.atomic.AtomicInteger(0)
                     val recoveryCounter = java.util.concurrent.atomic.AtomicInteger(0)
                     val batchedSavedCounter = java.util.concurrent.atomic.AtomicInteger(0)
+                    val unitSeq = java.util.concurrent.atomic.AtomicInteger(0)
+                    val lastExtractedZero = java.util.concurrent.atomic.AtomicInteger(cursorZero - 1)
                     val policy = resolvePdfParallelPolicy(
                         geminiKeyCount = gemKeyCount,
                         openRouterAvailable = hasOrKey,
@@ -749,108 +766,198 @@ class BanglaPdfConversionEngine(
                         targetCanon = targetCanon
                     )
 
+                    val unitChannel = Channel<DualIndexedTask<List<BanglaPdfBatchPageInput>>>(capacity = 16)
+
                     try {
-                        orchestrator.executeOrderedBatch(
-                            tasks = unitTasks,
-                            policy = policy,
-                            allowCrossProviderFallback = true,
-                            onFallbackTriggered = { uIdx, fromLane, toLane, _ ->
-                                val recoveries = recoveryCounter.incrementAndGet()
-                                val firstP = parallelUnits.getOrNull(uIdx)?.firstOrNull()?.pageZero?.plus(1) ?: (uIdx + 1)
-                                _state.update {
-                                    it.copy(
-                                        totalRetryRecoveries = recoveries,
-                                        statusDetail = "পাতা $firstP: ${fromLane.shortBadge} ব্যস্ত → ${toLane.shortBadge}-এ অটো-সুইচ"
-                                    )
+                        coroutineScope {
+                            val producerJob = launch(Dispatchers.IO) {
+                                val batchBuffer = mutableListOf<BanglaPdfBatchPageInput>()
+                                var batchChars = 0
+
+                                suspend fun flushBatch() {
+                                    if (batchBuffer.isEmpty()) return
+                                    val unitIdx = unitSeq.getAndIncrement()
+                                    val snapshot = batchBuffer.toList()
+                                    batchBuffer.clear()
+                                    batchChars = 0
+                                    unitMetaByIndex[unitIdx] = snapshot
+                                    unitChannel.send(DualIndexedTask(index = unitIdx, payload = snapshot))
                                 }
-                            },
-                            onItemCompleted = { completion ->
-                                val unitPages = parallelUnits[completion.index]
-                                val (translatedMap, usedBatchSuccess) = completion.value
-                                val laneBadge = completion.lane.shortBadge
-                                val modelTag = if (completion.lane == DualProviderLane.GEMINI && gemKeyCount >= 2) {
-                                    "Book-Grade • ${gemKeyCount}× Gemini"
-                                } else {
-                                    "Book-Grade • $laneBadge"
-                                }
-                                if (usedBatchSuccess && unitPages.size > 1) {
-                                    batchedSavedCounter.addAndGet(unitPages.size - 1)
-                                }
-                                var lastTranslated = ""
-                                var lastPageOne = config.startPageOneBased
-                                for (pageInput in unitPages.sortedBy { it.pageZero }) {
-                                    val pZero = pageInput.pageZero
-                                    val pOne = pZero + 1
-                                    val translatedText = translatedMap[pZero] ?: continue
-                                    val srcText = sourceByPageZero[pZero] ?: pageInput.sourceText
-                                    savePageCheckpoint(
-                                        config = config,
-                                        pageZero = pZero,
-                                        sourceText = srcText,
-                                        banglaText = translatedText,
-                                        modelLabel = modelTag,
-                                        glossaryHash = effectiveGlossaryHash
-                                    )
-                                    resultsByPageZero[pZero] = ConvertedPageContent(
-                                        sourcePageNumberOneBased = pOne,
-                                        sourceText = srcText,
-                                        banglaText = translatedText,
-                                        engineBadge = modelTag
-                                    )
-                                    aiCounter.incrementAndGet()
-                                    lastTranslated = translatedText
-                                    lastPageOne = pOne
-                                }
-                                val aiDone = aiCounter.get()
-                                val totalDoneNow = preCompletedCount + aiDone
-                                val batchNote = if (usedBatchSuccess && unitPages.size > 1) " • স্মার্ট ব্যাচ (${unitPages.size}p)" else ""
-                                updateTranslatingProgress(
-                                    config = config,
-                                    completed = totalDoneNow,
-                                    total = totalJobPages,
-                                    currentPageOneBased = lastPageOne,
-                                    reusedCached = reusedCached,
-                                    aiTranslated = aiDone,
-                                    offlineTranslated = offlineTranslated,
-                                    ocrPages = ocrPages,
-                                    totalRetryRecoveries = recoveryCounter.get(),
-                                    batchedApiCallsSaved = batchedSavedCounter.get(),
-                                    chunkedLongPages = chunkedLongPages,
-                                    detail = "পাতা $lastPageOne/${config.endPageOneBased} ($totalDoneNow/$totalJobPages) • $modelTag$batchNote",
-                                    previewSnippet = lastTranslated
-                                )
-                            }
-                        ) { lane, task ->
-                            val unitPages = task.payload
-                            val combinedText = unitPages.joinToString("\n\n") { it.sourceText }
-                            val matchedTerms = matchGlossaryForPage(combinedText, effectiveGlossary)
-                            val resultPair: Pair<Map<Int, String>, Boolean> = if (unitPages.size > 1) {
-                                try {
-                                    val batchedMap = aiRepository.translateBatchedPagesForBanglaBookPdfOnLane(
-                                        lane = lane,
-                                        pages = unitPages,
-                                        bookTitle = config.book.title,
-                                        tone = desiredTone,
-                                        sourceLanguage = sourceCanon,
-                                        targetLanguage = targetCanon,
-                                        glossaryMatches = matchedTerms
-                                    )
-                                    // Quality guard for OpenRouter FREE models on Bengali target
-                                    if (lane == DualProviderLane.OPENROUTER &&
-                                        targetCanon == "bn" &&
-                                        orTier == OpenRouterModelTier.FREE &&
-                                        aiRepository.hasGeminiLaneAvailable() &&
-                                        batchedMap.values.any { !isMostlyBanglaText(it) }
-                                    ) {
-                                        throw IllegalStateException("OpenRouter free model batch output failed Bengali script check; failing over to Gemini.")
+
+                                suspend fun enqueuePendingPage(task: DualIndexedTask<String>) {
+                                    val pageInput = BanglaPdfBatchPageInput(task.index, task.payload)
+                                    val len = task.payload.length
+                                    if (len !in 15..SHORT_PAGE_BATCH_MAX_CHARS) {
+                                        flushBatch()
+                                        val unitIdx = unitSeq.getAndIncrement()
+                                        val singleUnit = listOf(pageInput)
+                                        unitMetaByIndex[unitIdx] = singleUnit
+                                        unitChannel.send(DualIndexedTask(index = unitIdx, payload = singleUnit))
+                                        return
                                     }
-                                    batchedMap to true
-                                } catch (batchEx: BatchParseFallbackException) {
-                                    // Delimiter mismatch -> gracefully fall back to per-page translation inside this worker
-                                    val fallbackMap = LinkedHashMap<Int, String>(unitPages.size)
-                                    for (single in unitPages) {
-                                        val singleTerms = matchGlossaryForPage(single.sourceText, effectiveGlossary)
-                                        val t = aiRepository.translatePageForBanglaBookPdfOnLane(
+                                    val canAppend = batchBuffer.isEmpty() || (
+                                        batchBuffer.size < MAX_PAGES_PER_SMART_BATCH &&
+                                            task.index == batchBuffer.last().pageZero + 1 &&
+                                            batchChars + len <= SMART_BATCH_COMBINED_MAX_CHARS
+                                        )
+                                    if (!canAppend) {
+                                        flushBatch()
+                                    }
+                                    batchBuffer.add(pageInput)
+                                    batchChars += len
+                                    if (batchBuffer.size >= MAX_PAGES_PER_SMART_BATCH ||
+                                        batchChars >= SMART_BATCH_COMBINED_MAX_CHARS
+                                    ) {
+                                        flushBatch()
+                                    }
+                                }
+
+                                try {
+                                    for (primed in primedAiPages) {
+                                        enqueuePendingPage(primed)
+                                    }
+                                    var nextP = cursorZero
+                                    while (nextP <= endZero) {
+                                        kotlin.coroutines.coroutineContext.ensureActive()
+                                        val pending = extractAndClassifyPage(nextP)
+                                        lastExtractedZero.set(nextP)
+                                        if (pending != null) {
+                                            enqueuePendingPage(pending)
+                                        } else {
+                                            // Cached/blank/original-Bangla page completed inline
+                                            flushBatch()
+                                        }
+                                        nextP += 1
+                                    }
+                                    flushBatch()
+                                } catch (_: ClosedSendChannelException) {
+                                    // Consumer cancelled channel due to fatal error
+                                } finally {
+                                    unitChannel.close()
+                                }
+                            }
+
+                            try {
+                                orchestrator.executeStreamingChannel(
+                                    channel = unitChannel,
+                                    expectedTotalCount = totalJobPages,
+                                    initialCompletedCount = resultsByPageZero.size,
+                                    policy = policy,
+                                    allowCrossProviderFallback = true,
+                                    onFallbackTriggered = { uIdx, fromLane, toLane, _ ->
+                                        val recoveries = recoveryCounter.incrementAndGet()
+                                        val firstP = unitMetaByIndex[uIdx]?.firstOrNull()?.pageZero?.plus(1) ?: (uIdx + 1)
+                                        _state.update {
+                                            it.copy(
+                                                totalRetryRecoveries = recoveries,
+                                                statusDetail = "পাতা $firstP: ${fromLane.shortBadge} ব্যস্ত → ${toLane.shortBadge}-এ অটো-সুইচ"
+                                            )
+                                        }
+                                    },
+                                    onItemCompleted = { completion ->
+                                        val unitPages = unitMetaByIndex[completion.index].orEmpty()
+                                        val (translatedMap, usedBatchSuccess) = completion.value
+                                        val laneBadge = completion.lane.shortBadge
+                                        val modelTag = if (completion.lane == DualProviderLane.GEMINI && gemKeyCount >= 2) {
+                                            "Book-Grade • ${gemKeyCount}× Gemini"
+                                        } else {
+                                            "Book-Grade • $laneBadge"
+                                        }
+                                        if (usedBatchSuccess && unitPages.size > 1) {
+                                            batchedSavedCounter.addAndGet(unitPages.size - 1)
+                                        }
+                                        var lastTranslated = ""
+                                        var lastPageOne = config.startPageOneBased
+                                        for (pageInput in unitPages.sortedBy { it.pageZero }) {
+                                            val pZero = pageInput.pageZero
+                                            val pOne = pZero + 1
+                                            val translatedText = translatedMap[pZero] ?: continue
+                                            val srcText = sourceByPageZero[pZero] ?: pageInput.sourceText
+                                            savePageCheckpoint(
+                                                config = config,
+                                                pageZero = pZero,
+                                                sourceText = srcText,
+                                                banglaText = translatedText,
+                                                modelLabel = modelTag,
+                                                glossaryHash = effectiveGlossaryHash
+                                            )
+                                            resultsByPageZero[pZero] = ConvertedPageContent(
+                                                sourcePageNumberOneBased = pOne,
+                                                sourceText = srcText,
+                                                banglaText = translatedText,
+                                                engineBadge = modelTag
+                                            )
+                                            aiCounter.incrementAndGet()
+                                            lastTranslated = translatedText
+                                            lastPageOne = pOne
+                                        }
+                                        val aiDone = aiCounter.get()
+                                        val totalDoneNow = resultsByPageZero.size.coerceAtMost(totalJobPages)
+                                        val batchNote = if (usedBatchSuccess && unitPages.size > 1) " • স্মার্ট ব্যাচ (${unitPages.size}p)" else ""
+                                        updateTranslatingProgress(
+                                            config = config,
+                                            completed = totalDoneNow,
+                                            total = totalJobPages,
+                                            currentPageOneBased = lastPageOne,
+                                            reusedCached = cachedCounter.get(),
+                                            aiTranslated = aiDone,
+                                            offlineTranslated = offlineTranslated,
+                                            ocrPages = ocrCounter.get(),
+                                            totalRetryRecoveries = recoveryCounter.get(),
+                                            batchedApiCallsSaved = batchedSavedCounter.get(),
+                                            chunkedLongPages = chunkedCounter.get(),
+                                            detail = "পাতা $lastPageOne/${config.endPageOneBased} ($totalDoneNow/$totalJobPages) • $modelTag$batchNote",
+                                            previewSnippet = lastTranslated
+                                        )
+                                    }
+                                ) { lane, task ->
+                                    val unitPages = task.payload
+                                    val combinedText = unitPages.joinToString("\n\n") { it.sourceText }
+                                    val matchedTerms = matchGlossaryForPage(combinedText, effectiveGlossary)
+                                    val resultPair: Pair<Map<Int, String>, Boolean> = if (unitPages.size > 1) {
+                                        try {
+                                            val batchedMap = aiRepository.translateBatchedPagesForBanglaBookPdfOnLane(
+                                                lane = lane,
+                                                pages = unitPages,
+                                                bookTitle = config.book.title,
+                                                tone = desiredTone,
+                                                sourceLanguage = sourceCanon,
+                                                targetLanguage = targetCanon,
+                                                glossaryMatches = matchedTerms
+                                            )
+                                            // Quality guard for OpenRouter FREE models on Bengali target
+                                            if (lane == DualProviderLane.OPENROUTER &&
+                                                targetCanon == "bn" &&
+                                                orTier == OpenRouterModelTier.FREE &&
+                                                aiRepository.hasGeminiLaneAvailable() &&
+                                                batchedMap.values.any { !isMostlyBanglaText(it) }
+                                            ) {
+                                                throw IllegalStateException("OpenRouter free model batch output failed Bengali script check; failing over to Gemini.")
+                                            }
+                                            batchedMap to true
+                                        } catch (batchEx: BatchParseFallbackException) {
+                                            // Delimiter mismatch -> gracefully fall back to per-page translation inside this worker
+                                            val fallbackMap = LinkedHashMap<Int, String>(unitPages.size)
+                                            for (single in unitPages) {
+                                                val singleTerms = matchGlossaryForPage(single.sourceText, effectiveGlossary)
+                                                val t = aiRepository.translatePageForBanglaBookPdfOnLane(
+                                                    lane = lane,
+                                                    extractedText = single.sourceText,
+                                                    bookTitle = config.book.title,
+                                                    pageNumber = single.pageZero,
+                                                    tone = desiredTone,
+                                                    sourceLanguage = sourceCanon,
+                                                    targetLanguage = targetCanon,
+                                                    previousPageContext = "",
+                                                    glossaryMatches = singleTerms
+                                                )
+                                                fallbackMap[single.pageZero] = t
+                                            }
+                                            fallbackMap to false
+                                        }
+                                    } else {
+                                        val single = unitPages.first()
+                                        val translated = aiRepository.translatePageForBanglaBookPdfOnLane(
                                             lane = lane,
                                             extractedText = single.sourceText,
                                             bookTitle = config.book.title,
@@ -859,43 +966,39 @@ class BanglaPdfConversionEngine(
                                             sourceLanguage = sourceCanon,
                                             targetLanguage = targetCanon,
                                             previousPageContext = "",
-                                            glossaryMatches = singleTerms
+                                            glossaryMatches = matchedTerms
                                         )
-                                        fallbackMap[single.pageZero] = t
+                                        if (lane == DualProviderLane.OPENROUTER &&
+                                            targetCanon == "bn" &&
+                                            orTier == OpenRouterModelTier.FREE &&
+                                            aiRepository.hasGeminiLaneAvailable() &&
+                                            !isMostlyBanglaText(translated)
+                                        ) {
+                                            throw IllegalStateException("OpenRouter free model output failed Bengali script quality check; failing over to Gemini.")
+                                        }
+                                        mapOf(single.pageZero to translated) to false
                                     }
-                                    fallbackMap to false
+                                    resultPair
                                 }
-                            } else {
-                                val single = unitPages.first()
-                                val translated = aiRepository.translatePageForBanglaBookPdfOnLane(
-                                    lane = lane,
-                                    extractedText = single.sourceText,
-                                    bookTitle = config.book.title,
-                                    pageNumber = single.pageZero,
-                                    tone = desiredTone,
-                                    sourceLanguage = sourceCanon,
-                                    targetLanguage = targetCanon,
-                                    previousPageContext = "",
-                                    glossaryMatches = matchedTerms
-                                )
-                                if (lane == DualProviderLane.OPENROUTER &&
-                                    targetCanon == "bn" &&
-                                    orTier == OpenRouterModelTier.FREE &&
-                                    aiRepository.hasGeminiLaneAvailable() &&
-                                    !isMostlyBanglaText(translated)
-                                ) {
-                                    throw IllegalStateException("OpenRouter free model output failed Bengali script quality check; failing over to Gemini.")
-                                }
-                                mapOf(single.pageZero to translated) to false
+                                producerJob.join()
+                            } catch (t: Throwable) {
+                                producerJob.cancel()
+                                producerJob.join()
+                                throw t
                             }
-                            resultPair
                         }
+                        reusedCached = cachedCounter.get()
+                        ocrPages = ocrCounter.get()
+                        chunkedLongPages = chunkedCounter.get()
                         aiTranslated = aiCounter.get()
                         totalRetryRecoveries = recoveryCounter.get()
                         batchedApiCallsSaved = batchedSavedCounter.get()
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (e: Exception) {
+                        reusedCached = cachedCounter.get()
+                        ocrPages = ocrCounter.get()
+                        chunkedLongPages = chunkedCounter.get()
                         aiTranslated = aiCounter.get()
                         totalRetryRecoveries = recoveryCounter.get()
                         batchedApiCallsSaved = batchedSavedCounter.get()
@@ -903,8 +1006,18 @@ class BanglaPdfConversionEngine(
                             offlineSupported
                         if (!canOfflineFinish) throw e
 
-                        // Graceful Offline Rescue for any remaining uncompleted pages so 0 work is lost!
-                        val stillMissing = pendingAiPages.filter { !resultsByPageZero.containsKey(it.index) }
+                        // Ensure any not-yet-extracted pages are extracted cleanly before offline rescue
+                        val resumeExtractFrom = (lastExtractedZero.get() + 1).coerceAtLeast(startZero)
+                        for (pZero in resumeExtractFrom..endZero) {
+                            if (!resultsByPageZero.containsKey(pZero) && !sourceByPageZero.containsKey(pZero)) {
+                                extractAndClassifyPage(pZero)
+                            }
+                        }
+                        reusedCached = cachedCounter.get()
+                        ocrPages = ocrCounter.get()
+                        chunkedLongPages = chunkedCounter.get()
+
+                        val stillMissing = (startZero..endZero).filter { !resultsByPageZero.containsKey(it) }
                         if (!offlineReady) {
                             withTimeoutOrNull(35_000L) {
                                 if (mlKitSource != "en") onDeviceTranslator.downloadLanguagePack(mlKitSource, requireWifi = false)
@@ -916,27 +1029,36 @@ class BanglaPdfConversionEngine(
                         }
                         if (!offlineReady) throw e
 
-                        for (rem in stillMissing) {
+                        for (pZero in stillMissing) {
                             kotlin.coroutines.coroutineContext.ensureActive()
-                            val pZero = rem.index
                             val pOne = pZero + 1
+                            val srcPayload = sourceByPageZero[pZero].orEmpty()
+                            if (srcPayload.isBlank()) {
+                                resultsByPageZero[pZero] = ConvertedPageContent(
+                                    sourcePageNumberOneBased = pOne,
+                                    sourceText = "",
+                                    banglaText = "(এই পাতায় কোনো লেখা নেই — সম্ভবত শুধু ছবি বা ফাঁকা পাতা)",
+                                    engineBadge = "Blank"
+                                )
+                                continue
+                            }
                             val mlRes = onDeviceTranslator.translateIfDownloaded(
-                                text = rem.payload,
+                                text = srcPayload,
                                 sourceLanguage = sourceCanon,
                                 targetLanguage = targetCanon
                             )
                             val offText = mlRes?.translatedText?.trim()?.takeIf { it.isNotBlank() } ?: throw e
                             offlineTranslated += 1
-                            savePageCheckpoint(config, pZero, rem.payload, offText, "ML Kit Offline Fallback", effectiveGlossaryHash)
+                            savePageCheckpoint(config, pZero, srcPayload, offText, "ML Kit Offline Fallback", effectiveGlossaryHash)
                             resultsByPageZero[pZero] = ConvertedPageContent(
                                 sourcePageNumberOneBased = pOne,
-                                sourceText = rem.payload,
+                                sourceText = srcPayload,
                                 banglaText = offText,
                                 engineBadge = "Offline"
                             )
                             updateTranslatingProgress(
                                 config = config,
-                                completed = resultsByPageZero.size,
+                                completed = resultsByPageZero.size.coerceAtMost(totalJobPages),
                                 total = totalJobPages,
                                 currentPageOneBased = pOne,
                                 reusedCached = reusedCached,
@@ -951,6 +1073,10 @@ class BanglaPdfConversionEngine(
                             )
                         }
                     }
+                } else {
+                    reusedCached = cachedCounter.get()
+                    ocrPages = ocrCounter.get()
+                    chunkedLongPages = chunkedCounter.get()
                 }
 
                 // Phase D: Strict ascending index reassembly (startZero .. endZero)
@@ -1868,9 +1994,9 @@ class BanglaPdfConversionEngine(
         const val BASE_INTER_REQUEST_DELAY_MS = 1_150L
         const val PACING_BACKOFF_STEP_MS = 700L
         const val MAX_INTER_REQUEST_DELAY_MS = 3_200L
-        const val MAX_PAGES_PER_SMART_BATCH = 3
-        const val SHORT_PAGE_BATCH_MAX_CHARS = 1_550
-        const val SMART_BATCH_COMBINED_MAX_CHARS = 3_800
+        const val MAX_PAGES_PER_SMART_BATCH = 4
+        const val SHORT_PAGE_BATCH_MAX_CHARS = 2_600
+        const val SMART_BATCH_COMBINED_MAX_CHARS = 6_500
 
         /**
          * Groups consecutive short pending PDF pages (up to [MAX_PAGES_PER_SMART_BATCH] = 3 pages,

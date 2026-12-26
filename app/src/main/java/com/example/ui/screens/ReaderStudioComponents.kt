@@ -414,6 +414,7 @@ fun PageAiStudioTab(
     pageCache: PageAiCacheEntity?,
     summaryCache: PageAiCacheEntity?,
     translationState: AiTaskState,
+    streamingPageTranslation: String = "",
     summaryState: AiTaskState,
     savedWordSet: Set<String>,
     ttsState: TtsPlaybackState,
@@ -540,6 +541,28 @@ fun PageAiStudioTab(
 
                 val hasTranslation = !pageCache?.banglaTranslation.isNullOrBlank()
                 when {
+                    translationState is AiTaskState.Loading && streamingPageTranslation.isNotBlank() -> {
+                        val liveParagraphs = streamingPageTranslation
+                            .replace("\r\n", "\n")
+                            .split(Regex("\\n\\s*\\n+"))
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                        AiLoadingBanner("লাইভ অনুবাদ আসছে...")
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("page_ai_streaming_translation"),
+                            verticalArrangement = Arrangement.spacedBy(readingConfig.paragraphSpacing)
+                        ) {
+                            (if (liveParagraphs.isNotEmpty()) liveParagraphs else listOf(streamingPageTranslation)).forEach { para ->
+                                Text(
+                                    text = para,
+                                    style = resolvedBodyStyle,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
                     translationState is AiTaskState.Loading -> AiLoadingBanner("Crafting ${LanguageRegistry.displayName(targetLanguage)} translation...")
                     translationState is AiTaskState.Error -> AiErrorCard(translationState.message) { onTranslate(true) }
                     !hasTranslation -> {

@@ -317,15 +317,16 @@ class DualApiOrchestratorTest {
             DualIndexedTask(1, "Short page one content here."),
             DualIndexedTask(2, "Short page two content here."),
             DualIndexedTask(3, "Short page three content here."),
-            DualIndexedTask(5, "Non-consecutive page five content."), // gap at page 4
-            DualIndexedTask(6, "A".repeat(2_200)) // long page > 1,550 chars
+            DualIndexedTask(5, "A".repeat(2_100)), // typical novel page <= 2,600
+            DualIndexedTask(6, "B".repeat(2_100)), // combined 4,200 <= 6,500
+            DualIndexedTask(7, "C".repeat(2_100)), // combined 6,300 <= 6,500
+            DualIndexedTask(8, "D".repeat(3_000))  // dense page > 2,600 -> standalone
         )
         val units = BanglaPdfConversionEngine.groupPendingPagesIntoParallelUnits(pending)
-        assertEquals(4, units.size)
-        assertEquals(listOf(0, 1, 2), units[0].map { it.pageZero })
-        assertEquals(listOf(3), units[1].map { it.pageZero })
-        assertEquals(listOf(5), units[2].map { it.pageZero })
-        assertEquals(listOf(6), units[3].map { it.pageZero })
+        assertEquals(3, units.size)
+        assertEquals(listOf(0, 1, 2, 3), units[0].map { it.pageZero })
+        assertEquals(listOf(5, 6, 7), units[1].map { it.pageZero })
+        assertEquals(listOf(8), units[2].map { it.pageZero })
 
         // Routing policy: 4 Gemini keys + OpenRouter FREE -> GEMINI_PRIMARY_WITH_FALLBACK (avoids :free bottleneck)
         assertEquals(

@@ -151,6 +151,7 @@ fun ReaderScreen(
     val summaryState by viewModel.summaryState.collectAsStateWithLifecycle()
     val lookupState by viewModel.lookupState.collectAsStateWithLifecycle()
     val streamingLookupText by viewModel.streamingLookupText.collectAsStateWithLifecycle()
+    val streamingPageTranslation by viewModel.streamingPageTranslation.collectAsStateWithLifecycle()
     val activeLookup by viewModel.activeLookup.collectAsStateWithLifecycle()
     val recentLookups by viewModel.recentLookups.collectAsStateWithLifecycle()
     val qcReviewing by viewModel.qcReviewing.collectAsStateWithLifecycle()
@@ -845,6 +846,7 @@ fun ReaderScreen(
                             totalPages = totalPages,
                             pageCache = pageCache,
                             translationState = translationState,
+                            streamingPageTranslation = streamingPageTranslation,
                             bnFontSize = bnFontSize,
                             bnLineHeightMultiplier = bnLineHeightMultiplier,
                             bnFontFamily = bnFontFamily,
@@ -902,6 +904,7 @@ fun ReaderScreen(
                             pageCache = pageCache,
                             summaryCache = summaryCache,
                             translationState = translationState,
+                            streamingPageTranslation = streamingPageTranslation,
                             summaryState = summaryState,
                             lookupState = lookupState,
                             activeLookup = activeLookup,
@@ -1245,6 +1248,7 @@ fun ReaderScreen(
                     pageCache = pageCache,
                     summaryCache = summaryCache,
                     translationState = translationState,
+                    streamingPageTranslation = streamingPageTranslation,
                     summaryState = summaryState,
                     lookupState = lookupState,
                     activeLookup = activeLookup,
@@ -1517,6 +1521,7 @@ private fun ReaderStudioPanelContent(
     pageCache: com.example.data.local.PageAiCacheEntity?,
     summaryCache: com.example.data.local.PageAiCacheEntity?,
     translationState: com.example.viewmodel.AiTaskState,
+    streamingPageTranslation: String = "",
     summaryState: com.example.viewmodel.AiTaskState,
     lookupState: com.example.viewmodel.AiTaskState,
     activeLookup: com.example.viewmodel.LookupCardItem?,
@@ -1644,6 +1649,7 @@ private fun ReaderStudioPanelContent(
                 pageCache = pageCache,
                 summaryCache = summaryCache,
                 translationState = translationState,
+                streamingPageTranslation = streamingPageTranslation,
                 summaryState = summaryState,
                 savedWordSet = savedWordSet,
                 ttsState = ttsState,

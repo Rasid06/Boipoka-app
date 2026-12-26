@@ -58,6 +58,7 @@ fun BilingualSplitPane(
     totalPages: Int,
     pageCache: PageAiCacheEntity?,
     translationState: AiTaskState,
+    streamingPageTranslation: String = "",
     bnFontSize: Int,
     bnLineHeightMultiplier: Float,
     bnFontFamily: String,
@@ -210,6 +211,56 @@ fun BilingualSplitPane(
                     .fillMaxWidth()
             ) {
                 when {
+                    translationState is AiTaskState.Loading && streamingPageTranslation.isNotBlank() -> {
+                        val readingConfig = LocalBanglaReadingConfig.current
+                        val paragraphs = streamingPageTranslation
+                            .replace("\r\n", "\n")
+                            .split(Regex("\\n\\s*\\n+"))
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                        val bodyStyle = readingConfig.toBodyTextStyle(
+                            overrideFontSizeSp = bnFontSize,
+                            overrideLineHeightMultiplier = bnLineHeightMultiplier,
+                            overrideFontFamilyKey = bnFontFamily
+                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(readingConfig.paragraphSpacing)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(readingConfig.clampedWidthFraction),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                Text(
+                                    text = "লাইভ অনুবাদ আসছে...",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = resolvedFont),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth(readingConfig.clampedWidthFraction)
+                                    .testTag("split_pane_bangla_streaming_text"),
+                                verticalArrangement = Arrangement.spacedBy(readingConfig.paragraphSpacing)
+                            ) {
+                                (if (paragraphs.isNotEmpty()) paragraphs else listOf(streamingPageTranslation)).forEach { para ->
+                                    Text(
+                                        text = para,
+                                        style = bodyStyle,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(16.dp))
+                        }
+                    }
+
                     translationState is AiTaskState.Loading -> {
                         Column(
                             modifier = Modifier

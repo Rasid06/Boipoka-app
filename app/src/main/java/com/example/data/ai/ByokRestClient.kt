@@ -3,14 +3,23 @@ package com.example.data.ai
 import com.example.data.summary.ModelPricing
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
-import java.net.HttpURLConnection
+import java.io.InputStreamReader
 import java.net.URL
+import java.util.concurrent.TimeUnit
 
 data class ByokTestResult(
     val success: Boolean,
@@ -41,10 +50,27 @@ object ByokRestClient {
     private const val OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
     private const val OPENROUTER_MODELS_LIST_URL = "https://openrouter.ai/api/v1/models"
     private const val CONNECT_TIMEOUT_MS = 15_000
-    private const val READ_TIMEOUT_MS = 50_000
+    private const val READ_TIMEOUT_MS = 55_000
+    private const val WRITE_TIMEOUT_MS = 30_000
     private const val MAX_RESPONSE_BYTES = 512 * 1024
     private const val MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
     internal const val MAX_AUDIO_RESPONSE_BYTES = 4 * 1024 * 1024
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+    private val okHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+            .connectTimeout(CONNECT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(READ_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .writeTimeout(WRITE_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    internal data class GeminiThinkingSpec(
+        val level: String? = null,
+        val budget: Int? = null
+    )
 
     internal val GEMINI_404_FALLBACK_MODELS = AiModelConstants.GEMINI_BYOK_404_FALLBACK_MODELS
 
@@ -107,15 +133,15 @@ object ByokRestClient {
 
         for ((index, candidateModel) in modelsToTry.withIndex()) {
             val endpoint = URL("$GEMINI_API_BASE$candidateModel:generateContent")
-            val thinkingLevel = resolveGeminiThinkingLevel(candidateModel, disableThinking)
-            val includeThinkingInitially = thinkingLevel != null
+            val thinkingSpec = resolveGeminiThinkingSpec(candidateModel, disableThinking)
+            val includeThinkingInitially = thinkingSpec != null
 
             var payload = buildGeminiGeneratePayload(
                 systemInstruction = systemInstruction,
                 prompt = prompt,
                 temperature = temperature,
                 maxOutputTokens = maxOutputTokens,
-                thinkingLevel = thinkingLevel,
+                thinkingSpec = thinkingSpec,
                 expectJson = expectJson,
                 imageJpegBase64 = imageJpegBase64
             )
@@ -128,7 +154,7 @@ object ByokRestClient {
                     prompt = prompt,
                     temperature = temperature,
                     maxOutputTokens = maxOutputTokens,
-                    thinkingLevel = null,
+                    thinkingSpec = null,
                     expectJson = false,
                     imageJpegBase64 = imageJpegBase64
                 )
@@ -171,22 +197,128 @@ object ByokRestClient {
         )
     }
 
-    private fun resolveGeminiThinkingLevel(modelId: String, disableThinking: Boolean): String? {
+    suspend fun streamWithGoogleGemini(
+        apiKey: String,
+        modelId: String,
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float = 0.28f,
+        maxOutputTokens: Int = 8192,
+        disableThinking: Boolean = true,
+        onDelta: suspend (String) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotEmpty()) { "Google Gemini API key is empty." }
+        val migrated = ByokProviderStore.migrateRetiredModelId(modelId, AiProviderMode.GOOGLE_GEMINI)
+        val primaryModel = ByokProviderStore.sanitizeModelId(migrated, ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL)
+            .substringAfterLast('/')
+
+        val modelsToTry = buildList {
+            add(primaryModel)
+            GEMINI_404_FALLBACK_MODELS.forEach { fallback ->
+                if (!fallback.equals(primaryModel, ignoreCase = true)) {
+                    add(fallback)
+                }
+            }
+        }
+
+        val headers = mapOf(
+            "x-goog-api-key" to cleanKey,
+            "Accept" to "text/event-stream"
+        )
+        var lastException: ByokApiException? = null
+
+        for ((index, candidateModel) in modelsToTry.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val endpoint = URL("$GEMINI_API_BASE$candidateModel:streamGenerateContent?alt=sse")
+            val thinkingSpec = resolveGeminiThinkingSpec(candidateModel, disableThinking)
+            val includeThinkingInitially = thinkingSpec != null
+
+            var payload = buildGeminiGeneratePayload(
+                systemInstruction = systemInstruction,
+                prompt = prompt,
+                temperature = temperature,
+                maxOutputTokens = maxOutputTokens,
+                thinkingSpec = thinkingSpec,
+                expectJson = false
+            )
+
+            var result = executeSseStreamRequest(
+                url = endpoint,
+                headers = headers,
+                jsonBody = payload.toString(),
+                lineParser = ::parseGeminiSseDataLine,
+                onDelta = onDelta
+            )
+
+            // Retry cleanly without thinkingConfig if the model rejects it with HTTP 400.
+            if (result.statusCode == 400 && includeThinkingInitially && result.text.isEmpty()) {
+                payload = buildGeminiGeneratePayload(
+                    systemInstruction = systemInstruction,
+                    prompt = prompt,
+                    temperature = temperature,
+                    maxOutputTokens = maxOutputTokens,
+                    thinkingSpec = null,
+                    expectJson = false
+                )
+                result = executeSseStreamRequest(
+                    url = endpoint,
+                    headers = headers,
+                    jsonBody = payload.toString(),
+                    lineParser = ::parseGeminiSseDataLine,
+                    onDelta = onDelta
+                )
+            }
+
+            if (result.statusCode in 200..299) {
+                val text = result.text.trim()
+                if (text.isBlank()) {
+                    throw ByokApiException(
+                        httpStatusCode = 200,
+                        provider = AiProviderMode.GOOGLE_GEMINI,
+                        message = "Gemini API returned an empty streamed response."
+                    )
+                }
+                return@withContext text
+            }
+
+            val detail = extractApiErrorMessage(result.errorBody)
+            val apiError = ByokApiException(
+                httpStatusCode = result.statusCode,
+                provider = AiProviderMode.GOOGLE_GEMINI,
+                message = formatHttpError(AiProviderMode.GOOGLE_GEMINI, result.statusCode, detail)
+            )
+            lastException = apiError
+            if (result.statusCode == 404 && index < modelsToTry.lastIndex) {
+                continue
+            }
+            throw apiError
+        }
+
+        throw lastException ?: ByokApiException(
+            httpStatusCode = 404,
+            provider = AiProviderMode.GOOGLE_GEMINI,
+            message = formatHttpError(AiProviderMode.GOOGLE_GEMINI, 404, "")
+        )
+    }
+
+    internal fun resolveGeminiThinkingSpec(modelId: String, disableThinking: Boolean): GeminiThinkingSpec? {
         if (!disableThinking) return null
         val lower = modelId.lowercase()
         return when {
-            lower.contains("3.5-flash-lite") -> "MINIMAL"
-            lower.startsWith("gemini-4") || lower.startsWith("gemini-3.8") -> "LOW"
+            lower.contains("2.5") -> GeminiThinkingSpec(budget = 0)
+            lower.contains("3.5-flash-lite") || lower.startsWith("gemini-3.8") || lower.startsWith("gemini-4") ->
+                GeminiThinkingSpec(level = "MINIMAL")
             else -> null
         }
     }
 
-    private fun buildGeminiGeneratePayload(
+    internal fun buildGeminiGeneratePayload(
         systemInstruction: String,
         prompt: String,
         temperature: Float,
         maxOutputTokens: Int,
-        thinkingLevel: String?,
+        thinkingSpec: GeminiThinkingSpec?,
         expectJson: Boolean = false,
         imageJpegBase64: String? = null
     ): JSONObject = JSONObject().apply {
@@ -230,8 +362,16 @@ object ByokRestClient {
                 if (expectJson) {
                     put("responseMimeType", "application/json")
                 }
-                if (!thinkingLevel.isNullOrBlank()) {
-                    put("thinkingConfig", JSONObject().put("thinkingLevel", thinkingLevel))
+                if (thinkingSpec != null) {
+                    val thinkingJson = JSONObject()
+                    if (thinkingSpec.budget != null) {
+                        thinkingJson.put("thinkingBudget", thinkingSpec.budget)
+                    } else if (!thinkingSpec.level.isNullOrBlank()) {
+                        thinkingJson.put("thinkingLevel", thinkingSpec.level)
+                    }
+                    if (thinkingJson.length() > 0) {
+                        put("thinkingConfig", thinkingJson)
+                    }
                 }
             }
         )
@@ -318,6 +458,87 @@ object ByokRestClient {
         throw lastError ?: ByokApiException(404, AiProviderMode.OPENROUTER, "OpenRouter model unavailable.")
     }
 
+    suspend fun streamWithOpenRouter(
+        apiKey: String,
+        modelId: String,
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float = 0.28f,
+        maxOutputTokens: Int = 4096,
+        cacheSystemPrefix: Boolean = false,
+        lowReasoning: Boolean = true,
+        onDelta: suspend (String) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotEmpty()) { "OpenRouter API key is empty." }
+        val migrated = ByokProviderStore.migrateRetiredModelId(modelId, AiProviderMode.OPENROUTER)
+        val safeModel = ByokProviderStore.sanitizeModelId(migrated, ByokProviderStore.DEFAULT_OPENROUTER_BYOK_MODEL)
+
+        val isFreeSlug = safeModel.equals("openrouter/free", ignoreCase = true) || safeModel.endsWith(":free", ignoreCase = true)
+        val modelsToTry = if (isFreeSlug) {
+            listOf(
+                safeModel,
+                "openrouter/free",
+                AiModelConstants.MODEL_OPENROUTER_DEEPSEEK_FREE,
+                AiModelConstants.MODEL_OPENROUTER_LLAMA_FREE
+            ).distinctBy { it.lowercase() }
+        } else {
+            listOf(safeModel)
+        }
+
+        val headers = mapOf(
+            "Authorization" to "Bearer $cleanKey",
+            "HTTP-Referer" to "https://github.com/boipoka-studio",
+            "X-Title" to "BoiPoka Studio",
+            "Accept" to "text/event-stream"
+        )
+        var lastError: ByokApiException? = null
+        for ((attemptIdx, candidateSlug) in modelsToTry.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val payload = buildOpenRouterRequestPayload(
+                modelId = candidateSlug,
+                systemInstruction = systemInstruction,
+                prompt = prompt,
+                temperature = temperature,
+                maxOutputTokens = maxOutputTokens,
+                expectJson = false,
+                cacheSystemPrefix = cacheSystemPrefix,
+                lowReasoning = lowReasoning,
+                stream = true
+            )
+            val result = executeSseStreamRequest(
+                url = URL(OPENROUTER_API_URL),
+                headers = headers,
+                jsonBody = payload.toString(),
+                lineParser = ::parseOpenRouterSseDataLine,
+                onDelta = onDelta
+            )
+            if (result.statusCode in 200..299) {
+                val text = result.text.trim()
+                if (text.isBlank()) {
+                    throw ByokApiException(
+                        httpStatusCode = 200,
+                        provider = AiProviderMode.OPENROUTER,
+                        message = "OpenRouter returned an empty streamed response."
+                    )
+                }
+                return@withContext text
+            }
+            val detail = extractApiErrorMessage(result.errorBody)
+            val err = ByokApiException(
+                httpStatusCode = result.statusCode,
+                provider = AiProviderMode.OPENROUTER,
+                message = formatHttpError(AiProviderMode.OPENROUTER, result.statusCode, detail)
+            )
+            lastError = err
+            if (result.statusCode == 404 && attemptIdx < modelsToTry.lastIndex) {
+                continue
+            }
+            throw err
+        }
+        throw lastError ?: ByokApiException(404, AiProviderMode.OPENROUTER, "OpenRouter model unavailable.")
+    }
+
     /**
      * Builds the OpenRouter chat-completions request body.
      *
@@ -336,7 +557,8 @@ object ByokRestClient {
         expectJson: Boolean = false,
         imageJpegBase64: String? = null,
         cacheSystemPrefix: Boolean = false,
-        lowReasoning: Boolean = false
+        lowReasoning: Boolean = false,
+        stream: Boolean = false
     ): JSONObject {
         val effectiveSystem = if (expectJson) {
             listOf(
@@ -404,6 +626,9 @@ object ByokRestClient {
             put("messages", messages)
             put("temperature", temperature.toDouble())
             put("max_tokens", maxOutputTokens)
+            if (stream) {
+                put("stream", true)
+            }
             if (lowReasoning && !modelId.trim().lowercase().startsWith("anthropic/")) {
                 put(
                     "reasoning",
@@ -737,27 +962,67 @@ object ByokRestClient {
         }
     }
 
+    private data class SseStreamResult(
+        val statusCode: Int,
+        val text: String,
+        val errorBody: String = ""
+    )
+
+    private suspend fun executeSseStreamRequest(
+        url: URL,
+        headers: Map<String, String>,
+        jsonBody: String,
+        lineParser: (String) -> String?,
+        onDelta: suspend (String) -> Unit
+    ): SseStreamResult {
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Accept", "text/event-stream")
+            .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+
+        val call = okHttpClient.newCall(reqBuilder.build())
+        call.execute().use { response ->
+            val status = response.code
+            val body = response.body
+            if (status !in 200..299 || body == null) {
+                val errText = body?.byteStream()?.let { readBoundedUtf8(it, MAX_RESPONSE_BYTES) }.orEmpty()
+                return SseStreamResult(statusCode = status, text = "", errorBody = errText)
+            }
+            val acc = StringBuilder()
+            BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val line = reader.readLine() ?: break
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty() || !trimmed.startsWith("data:")) continue
+                    val payload = trimmed.removePrefix("data:").trim()
+                    if (payload == "[DONE]") break
+                    val delta = lineParser(trimmed)
+                    if (!delta.isNullOrEmpty()) {
+                        acc.append(delta)
+                        onDelta(delta)
+                    }
+                }
+            }
+            return SseStreamResult(statusCode = status, text = acc.toString())
+        }
+    }
+
     private fun executeGetJson(
         url: URL,
         headers: Map<String, String>,
         maxResponseBytes: Int = MAX_RESPONSE_BYTES
     ): Pair<Int, String> {
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            doInput = true
-            useCaches = false
-            setRequestProperty("Accept", "application/json")
-            headers.forEach { (k, v) -> setRequestProperty(k, v) }
-        }
-        return try {
-            val status = conn.responseCode
-            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-            val text = if (stream != null) readBoundedUtf8(stream, maxResponseBytes) else ""
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .get()
+        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+        return okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+            val status = response.code
+            val text = response.body?.byteStream()?.let { readBoundedUtf8(it, maxResponseBytes) }.orEmpty()
             status to text
-        } finally {
-            conn.disconnect()
         }
     }
 
@@ -767,30 +1032,15 @@ object ByokRestClient {
         jsonBody: String,
         maxResponseBytes: Int = MAX_RESPONSE_BYTES
     ): Pair<Int, String> {
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            doInput = true
-            doOutput = true
-            useCaches = false
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setRequestProperty("Accept", "application/json")
-            headers.forEach { (k, v) -> setRequestProperty(k, v) }
-        }
-        return try {
-            val bodyBytes = jsonBody.toByteArray(Charsets.UTF_8)
-            conn.setFixedLengthStreamingMode(bodyBytes.size)
-            conn.outputStream.use { out ->
-                out.write(bodyBytes)
-                out.flush()
-            }
-            val status = conn.responseCode
-            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-            val text = if (stream != null) readBoundedUtf8(stream, maxResponseBytes) else ""
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+        return okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+            val status = response.code
+            val text = response.body?.byteStream()?.let { readBoundedUtf8(it, maxResponseBytes) }.orEmpty()
             status to text
-        } finally {
-            conn.disconnect()
         }
     }
 
@@ -1061,7 +1311,10 @@ object ByokRestClient {
             .ifBlank { modelId }
     }
 
-    internal fun parseGeminiGenerateContentResponse(jsonStr: String): String {
+    internal fun parseGeminiGenerateContentResponse(
+        jsonStr: String,
+        preserveWhitespace: Boolean = false
+    ): String {
         if (jsonStr.isBlank()) return ""
         return runCatching {
             val root = JSONObject(jsonStr)
@@ -1080,9 +1333,47 @@ object ByokRestClient {
                     answerBuilder.append(piece)
                 }
             }
-            val answer = answerBuilder.toString().trim()
-            if (answer.isNotEmpty()) answer else fallbackBuilder.toString().trim()
+            val answer = if (preserveWhitespace) answerBuilder.toString() else answerBuilder.toString().trim()
+            if (answer.isNotEmpty()) {
+                answer
+            } else if (preserveWhitespace) {
+                fallbackBuilder.toString()
+            } else {
+                fallbackBuilder.toString().trim()
+            }
         }.getOrDefault("")
+    }
+
+    internal fun parseGeminiSseDataLine(line: String): String? {
+        val trimmed = line.trim()
+        if (!trimmed.startsWith("data:")) return null
+        val payload = trimmed.removePrefix("data:").trim()
+        if (payload.isEmpty() || payload == "[DONE]") return null
+        return parseGeminiGenerateContentResponse(payload, preserveWhitespace = true)
+            .takeIf { it.isNotEmpty() }
+    }
+
+    internal fun parseOpenRouterSseDataLine(line: String): String? {
+        val trimmed = line.trim()
+        if (!trimmed.startsWith("data:")) return null
+        val payload = trimmed.removePrefix("data:").trim()
+        if (payload.isEmpty() || payload == "[DONE]") return null
+        return runCatching {
+            val root = JSONObject(payload)
+            val choices = root.optJSONArray("choices") ?: return@runCatching null
+            if (choices.length() == 0) return@runCatching null
+            val first = choices.optJSONObject(0) ?: return@runCatching null
+            val deltaObj = first.optJSONObject("delta")
+            val deltaRaw = deltaObj?.opt("content")
+            val deltaText = when (deltaRaw) {
+                is String -> deltaRaw
+                JSONObject.NULL, null -> ""
+                else -> ""
+            }
+            if (deltaText.isNotEmpty()) return@runCatching deltaText
+            val msgRaw = first.optJSONObject("message")?.opt("content")
+            if (msgRaw is String && msgRaw.isNotEmpty()) msgRaw else null
+        }.getOrNull()
     }
 
     /**

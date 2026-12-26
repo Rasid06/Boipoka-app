@@ -3,6 +3,7 @@ package com.example.data.ai
 import com.example.data.summary.ModelPricing
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -208,6 +209,72 @@ class DualApiOrchestrator(
             resultsByIndex[task.index]
                 ?: throw IllegalStateException("Missing output for chunk/page index ${task.index}")
         }
+    }
+
+    /**
+     * Streaming Producer–Consumer worker pool reading tasks from [channel] as soon as they are
+     * extracted so translation begins immediately without waiting for full-book pre-extraction.
+     * On any non-retryable fatal error, cancels [channel] so the producer stops promptly and rethrows.
+     */
+    suspend fun <T, R> executeStreamingChannel(
+        channel: ReceiveChannel<DualIndexedTask<T>>,
+        expectedTotalCount: Int,
+        initialCompletedCount: Int = 0,
+        policy: DualRoutingPolicy = DualRoutingPolicy.SPLIT_BOTH,
+        allowCrossProviderFallback: Boolean = true,
+        onFallbackTriggered: (index: Int, fromLane: DualProviderLane, toLane: DualProviderLane, error: Throwable) -> Unit = { _, _, _, _ -> },
+        onItemCompleted: suspend (DualItemCompletion<R>) -> Unit = {},
+        workerCall: suspend (lane: DualProviderLane, task: DualIndexedTask<T>) -> R
+    ): Map<Int, R> {
+        val resultsByIndex = ConcurrentHashMap<Int, R>()
+        val completedCounter = AtomicInteger(initialCompletedCount.coerceAtLeast(0))
+        val dispatchSeq = AtomicInteger(0)
+        val fatalError = AtomicReference<Throwable?>(null)
+        val stopNewWork = AtomicBoolean(false)
+        val maxWorkers = buildWorkerPoolSize(policy, expectedTotalCount.coerceAtLeast(1))
+
+        supervisorScope {
+            repeat(maxWorkers) {
+                launch {
+                    for (task in channel) {
+                        if (stopNewWork.get()) return@launch
+                        try {
+                            val seq = dispatchSeq.getAndIncrement()
+                            val (value, winningLane, usedFallback) = executeTaskWithFailover(
+                                task = task,
+                                dispatchOrder = seq,
+                                policy = policy,
+                                allowCrossProviderFallback = allowCrossProviderFallback,
+                                onFallbackTriggered = onFallbackTriggered,
+                                workerCall = workerCall
+                            )
+                            resultsByIndex[task.index] = value
+                            val doneNow = completedCounter.incrementAndGet()
+                            onItemCompleted(
+                                DualItemCompletion(
+                                    index = task.index,
+                                    value = value,
+                                    lane = winningLane,
+                                    usedFallback = usedFallback,
+                                    completedCount = doneNow,
+                                    totalCount = expectedTotalCount.coerceAtLeast(doneNow)
+                                )
+                            )
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            stopNewWork.set(true)
+                            fatalError.compareAndSet(null, t)
+                            channel.cancel()
+                            return@launch
+                        }
+                    }
+                }
+            }
+        }
+
+        fatalError.get()?.let { throw it }
+        return resultsByIndex
     }
 
     private fun buildWorkerPoolSize(policy: DualRoutingPolicy, taskCount: Int): Int {

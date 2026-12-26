@@ -213,6 +213,7 @@ class ReaderViewModel(
     val enableAsyncQc: StateFlow<Boolean> = _enableAsyncQc.asStateFlow()
 
     private var lookupJob: Job? = null
+    private var pageNotesJob: Job? = null
     private var persistPageJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var prefetchJob: Job? = null
@@ -287,6 +288,9 @@ class ReaderViewModel(
 
     private val _streamingLookupText = MutableStateFlow("")
     val streamingLookupText: StateFlow<String> = _streamingLookupText.asStateFlow()
+
+    private val _streamingPageTranslation = MutableStateFlow("")
+    val streamingPageTranslation: StateFlow<String> = _streamingPageTranslation.asStateFlow()
 
     private val _activeLookup = MutableStateFlow<LookupCardItem?>(null)
     val activeLookup: StateFlow<LookupCardItem?> = _activeLookup.asStateFlow()
@@ -458,6 +462,7 @@ class ReaderViewModel(
             stopReadAlong()
         }
         _currentPage.value = clamped
+        _streamingPageTranslation.value = ""
         _translationState.value = AiTaskState.Idle
         _summaryState.value = AiTaskState.Idle
         recordPageReadIfNew(clamped)
@@ -474,6 +479,15 @@ class ReaderViewModel(
             if (_pdfSession.value == null && _epubSession.value == null) {
                 renderCurrentPage(currentBook, clamped)
             }
+            if (preferences.value.autoPreTranslateNextPage) {
+                val targetTag = effectiveTargetTag
+                val tone = _selectedTone.value
+                val glossaryHash = PageAiCacheEntity.computeGlossaryHash(bookId, targetTag, glossaryTerms.value)
+                val cachedCur = pageAiCacheDao.getPageCache(bookId, clamped, targetTag, tone, glossaryHash)
+                if (cachedCur != null && cachedCur.banglaTranslation.isNotBlank()) {
+                    scheduleNextPagePreTranslate(clamped + 1)
+                }
+            }
         }
     }
 
@@ -482,6 +496,7 @@ class ReaderViewModel(
         val clamped = pageIndex.coerceIn(0, (currentBook.totalPages - 1).coerceAtLeast(0))
         if (clamped == _currentPage.value) return
         _currentPage.value = clamped
+        _streamingPageTranslation.value = ""
         _translationState.value = AiTaskState.Idle
         _summaryState.value = AiTaskState.Idle
         recordPageReadIfNew(clamped)
@@ -498,6 +513,15 @@ class ReaderViewModel(
             bookDao.upsertBook(updatedBook)
             if (pendingPersistBook?.currentPage == clamped) {
                 pendingPersistBook = null
+            }
+            if (preferences.value.autoPreTranslateNextPage) {
+                val targetTag = effectiveTargetTag
+                val tone = _selectedTone.value
+                val glossaryHash = PageAiCacheEntity.computeGlossaryHash(bookId, targetTag, glossaryTerms.value)
+                val cachedCur = pageAiCacheDao.getPageCache(bookId, clamped, targetTag, tone, glossaryHash)
+                if (cachedCur != null && cachedCur.banglaTranslation.isNotBlank()) {
+                    scheduleNextPagePreTranslate(clamped + 1)
+                }
             }
         }
     }
@@ -559,6 +583,7 @@ class ReaderViewModel(
     fun setTargetLanguage(langId: String, variant: String = "") {
         _targetLanguage.value = langId
         _targetVariant.value = variant
+        _streamingPageTranslation.value = ""
         _translationState.value = AiTaskState.Idle
         _summaryState.value = AiTaskState.Idle
         viewModelScope.launch { preferencesRepository.setTargetLanguage(langId, variant) }
@@ -607,6 +632,7 @@ class ReaderViewModel(
     fun selectTone(tone: String) {
         if (tone == _selectedTone.value) return
         _selectedTone.value = tone
+        _streamingPageTranslation.value = ""
         _translationState.value = AiTaskState.Idle
         viewModelScope.launch { preferencesRepository.setPreferredTone(tone) }
     }
@@ -720,6 +746,7 @@ class ReaderViewModel(
             }
 
             aiRepository.recordCacheMiss()
+            _streamingPageTranslation.value = ""
             _translationState.value = AiTaskState.Loading
 
             val prevContext = if (page > 0) {
@@ -770,6 +797,7 @@ class ReaderViewModel(
                     )
                     pageAiCacheDao.upsertCache(updated)
                     aiRepository.recordCacheHit()
+                    _streamingPageTranslation.value = ""
                     _translationState.value = AiTaskState.Idle
                     if (preferences.value.bnAutoPlay && mlKitPage.translatedText.isNotBlank()) {
                         ttsManager.speakForLanguage(mlKitPage.translatedText, targetTag, "page_tr_${page}")
@@ -778,8 +806,9 @@ class ReaderViewModel(
                 }
             }
 
-            val result = if (BoiPokaAiRepository.isReadableExtractedPageText(extractedPageText)) {
-                aiRepository.translatePageFromText(
+            val isDigitalTextPath = BoiPokaAiRepository.isReadableExtractedPageText(extractedPageText)
+            val result = if (isDigitalTextPath) {
+                aiRepository.translatePageFromTextStream(
                     extractedText = extractedPageText,
                     bookTitle = currentBook.title,
                     pageNumber = page,
@@ -789,7 +818,12 @@ class ReaderViewModel(
                     profile = _translationProfile.value,
                     aiSpeed = _aiSpeed.value,
                     previousPageContext = prevContext,
-                    glossaryMatches = activeGlossary
+                    glossaryMatches = activeGlossary,
+                    onStreamPartial = { liveText ->
+                        if (_currentPage.value == page) {
+                            _streamingPageTranslation.value = liveText
+                        }
+                    }
                 )
             } else {
                 val bitmap = _pdfSession.value?.renderPage(page, targetWidthPx = 1200) { ms ->
@@ -797,6 +831,7 @@ class ReaderViewModel(
                 } ?: _pageBitmap.value
 
                 if (bitmap == null) {
+                    _streamingPageTranslation.value = ""
                     _translationState.value = AiTaskState.Error(
                         if (!currentBook.hasLocalPdf) "This book's PDF file is stored on another device. Re-import the PDF locally to translate new pages."
                         else "Page image is still loading. Please try again in a moment."
@@ -821,6 +856,7 @@ class ReaderViewModel(
 
             result.fold(
                 onSuccess = { translated ->
+                    _streamingPageTranslation.value = ""
                     if (translated.englishExcerpt.isNotBlank()) {
                         _detectedLanguage.value = LanguageDetector.detect(translated.englishExcerpt)
                     }
@@ -840,8 +876,12 @@ class ReaderViewModel(
                         glossaryHash = glossaryHash,
                         englishExcerpt = translated.englishExcerpt,
                         banglaTranslation = translated.banglaTranslation,
-                        literaryNotes = translated.literaryNotes,
-                        suggestedWordsJson = BoiPokaAiRepository.serializeSuggestedWords(translated.suggestedWords),
+                        literaryNotes = translated.literaryNotes.ifBlank { existing?.literaryNotes.orEmpty() },
+                        suggestedWordsJson = if (translated.suggestedWords.isNotEmpty()) {
+                            BoiPokaAiRepository.serializeSuggestedWords(translated.suggestedWords)
+                        } else {
+                            existing?.suggestedWordsJson.orEmpty()
+                        },
                         updatedAtMillis = System.currentTimeMillis(),
                         pendingSync = true
                     )
@@ -851,11 +891,42 @@ class ReaderViewModel(
                     if (preferences.value.bnAutoPlay && translated.banglaTranslation.isNotBlank()) {
                         ttsManager.speakForLanguage(translated.banglaTranslation, targetTag, "page_tr_${page}")
                     }
+                    if (isDigitalTextPath && translated.literaryNotes.isBlank() && translated.suggestedWords.isEmpty()) {
+                        pageNotesJob?.cancel()
+                        pageNotesJob = viewModelScope.launch {
+                            aiRepository.extractPageNotesAndVocab(
+                                sourceText = extractedPageText,
+                                translatedText = translated.banglaTranslation,
+                                bookTitle = currentBook.title,
+                                pageNumber = page,
+                                targetLanguage = targetTag
+                            ).onSuccess { (notes, words) ->
+                                if (notes.isNotBlank() || words.isNotEmpty()) {
+                                    val latest = pageAiCacheDao.getPageCache(bookId, page, targetTag, tone, glossaryHash)
+                                    if (latest != null) {
+                                        pageAiCacheDao.upsertCache(
+                                            latest.copy(
+                                                literaryNotes = notes.ifBlank { latest.literaryNotes },
+                                                suggestedWordsJson = if (words.isNotEmpty()) {
+                                                    BoiPokaAiRepository.serializeSuggestedWords(words)
+                                                } else {
+                                                    latest.suggestedWordsJson
+                                                },
+                                                updatedAtMillis = System.currentTimeMillis(),
+                                                pendingSync = true
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (preferences.value.autoPreTranslateNextPage) {
                         scheduleNextPagePreTranslate(page + 1)
                     }
                 },
                 onFailure = { error ->
+                    _streamingPageTranslation.value = ""
                     // Hybrid automatic offline fallback for full-page translation when offline/quota-limited
                     if (BoiPokaAiRepository.isReadableExtractedPageText(extractedPageText)) {
                         val mlKitFallback = onDeviceTranslator?.translateIfDownloaded(
@@ -2501,8 +2572,8 @@ class ReaderViewModel(
     // ==================== Power-Reader Features (v12) ====================
 
     /**
-     * Feature 1: Silently pre-translates Page N+1 into Room right after Page N finishes
-     * translating so flipping to the next page shows Bangla in 0ms.
+     * Feature 1: Silently pre-translates Page N+1 (and N+2 when multi-key/dual AI is active)
+     * into Room using the fast prose-only stream endpoint so flipping pages shows Bangla in 0ms.
      */
     private fun scheduleNextPagePreTranslate(nextPageIndex: Int) {
         val currentBook = book.value ?: return
@@ -2515,78 +2586,87 @@ class ReaderViewModel(
         val targetTag = effectiveTargetTag
         val sourceTag = effectiveSourceTag
         val glossaryHash = PageAiCacheEntity.computeGlossaryHash(bookId, targetTag, glossaryTerms.value)
+        val lookaheadCount = if (aiRepository.activeGeminiKeyCount() >= 2 || aiRepository.isDualApiParallelActive()) 2 else 1
 
         prefetchJob?.cancel()
         prefetchJob = viewModelScope.launch {
-            val existing = pageAiCacheDao.getPageCache(bookId, nextPageIndex, targetTag, tone, glossaryHash)
-            if (existing != null && existing.banglaTranslation.isNotBlank()) return@launch
-
             _isPrefetchingNextPage.value = true
             try {
-                val prevSummary = pageAiCacheDao.getAnyToneCacheForPage(bookId, nextPageIndex - 1)?.summaryBangla.orEmpty()
-                val activeGlossary = glossaryTerms.value.filter {
-                    it.approved && LanguageRegistry.canonicalize(it.targetLanguage) == LanguageRegistry.canonicalize(targetTag)
-                }
-                val extractedText = _epubSession.value?.getPagePlainText(nextPageIndex)?.trim()
-                    ?.takeIf { it.isNotBlank() }
-                    ?: _pdfSession.value?.extractPageTextLayout(nextPageIndex)
-                        ?.words
-                        ?.joinToString(" ") { it.rawText }
-                        ?.trim()
-                        .orEmpty()
+                for (offset in 0 until lookaheadCount) {
+                    val targetPage = nextPageIndex + offset
+                    if (targetPage !in 0 until total) break
+                    val existing = pageAiCacheDao.getPageCache(bookId, targetPage, targetTag, tone, glossaryHash)
+                    if (existing != null && existing.banglaTranslation.isNotBlank()) continue
 
-                val result = if (BoiPokaAiRepository.isReadableExtractedPageText(extractedText)) {
-                    aiRepository.translatePageFromText(
-                        extractedText = extractedText,
-                        bookTitle = currentBook.title,
-                        pageNumber = nextPageIndex,
-                        tone = tone,
-                        sourceLanguage = sourceTag,
-                        targetLanguage = targetTag,
-                        profile = _translationProfile.value,
-                        aiSpeed = _aiSpeed.value,
-                        previousPageContext = prevSummary,
-                        glossaryMatches = activeGlossary
-                    )
-                } else {
-                    val bmp = _pdfSession.value?.renderPage(nextPageIndex, targetWidthPx = 1100) ?: return@launch
-                    aiRepository.translatePage(
-                        pageBitmap = bmp,
-                        bookTitle = currentBook.title,
-                        pageNumber = nextPageIndex,
-                        tone = tone,
-                        sourceLanguage = sourceTag,
-                        targetLanguage = targetTag,
-                        profile = _translationProfile.value,
-                        aiSpeed = _aiSpeed.value,
-                        previousPageContext = prevSummary,
-                        glossaryMatches = activeGlossary
-                    )
-                }
+                    val prevSummary = pageAiCacheDao.getAnyToneCacheForPage(bookId, targetPage - 1)?.summaryBangla.orEmpty()
+                    val activeGlossary = glossaryTerms.value.filter {
+                        it.approved && LanguageRegistry.canonicalize(it.targetLanguage) == LanguageRegistry.canonicalize(targetTag)
+                    }
+                    val extractedText = _epubSession.value?.getPagePlainText(targetPage)?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: _pdfSession.value?.extractPageTextLayout(targetPage)
+                            ?.words
+                            ?.joinToString(" ") { it.rawText }
+                            ?.trim()
+                            .orEmpty()
 
-                result.onSuccess { translated ->
-                    val curExisting = pageAiCacheDao.getPageCache(bookId, nextPageIndex, targetTag, tone, glossaryHash)
-                    val cacheId = PageAiCacheEntity.buildId(bookId, nextPageIndex, tone, targetTag, glossaryHash)
-                    val updated = (curExisting ?: PageAiCacheEntity(
-                        id = cacheId,
-                        bookId = bookId,
-                        pageNumber = nextPageIndex,
-                        sourceLanguage = sourceTag,
-                        targetLanguage = targetTag,
-                        tone = tone,
-                        glossaryHash = glossaryHash
-                    )).copy(
-                        targetLanguage = targetTag,
-                        glossaryHash = glossaryHash,
-                        englishExcerpt = translated.englishExcerpt,
-                        banglaTranslation = translated.banglaTranslation,
-                        literaryNotes = translated.literaryNotes,
-                        suggestedWordsJson = BoiPokaAiRepository.serializeSuggestedWords(translated.suggestedWords),
-                        updatedAtMillis = System.currentTimeMillis(),
-                        pendingSync = true
-                    )
-                    pageAiCacheDao.upsertCache(updated)
-                    preferencesRepository.recordAiCallToday()
+                    val result = if (BoiPokaAiRepository.isReadableExtractedPageText(extractedText)) {
+                        aiRepository.translatePageFromTextStream(
+                            extractedText = extractedText,
+                            bookTitle = currentBook.title,
+                            pageNumber = targetPage,
+                            tone = tone,
+                            sourceLanguage = sourceTag,
+                            targetLanguage = targetTag,
+                            profile = _translationProfile.value,
+                            aiSpeed = _aiSpeed.value,
+                            previousPageContext = prevSummary,
+                            glossaryMatches = activeGlossary
+                        )
+                    } else {
+                        val bmp = _pdfSession.value?.renderPage(targetPage, targetWidthPx = 1100) ?: continue
+                        aiRepository.translatePage(
+                            pageBitmap = bmp,
+                            bookTitle = currentBook.title,
+                            pageNumber = targetPage,
+                            tone = tone,
+                            sourceLanguage = sourceTag,
+                            targetLanguage = targetTag,
+                            profile = _translationProfile.value,
+                            aiSpeed = _aiSpeed.value,
+                            previousPageContext = prevSummary,
+                            glossaryMatches = activeGlossary
+                        )
+                    }
+
+                    result.onSuccess { translated ->
+                        val curExisting = pageAiCacheDao.getPageCache(bookId, targetPage, targetTag, tone, glossaryHash)
+                        val cacheId = PageAiCacheEntity.buildId(bookId, targetPage, tone, targetTag, glossaryHash)
+                        val updated = (curExisting ?: PageAiCacheEntity(
+                            id = cacheId,
+                            bookId = bookId,
+                            pageNumber = targetPage,
+                            sourceLanguage = sourceTag,
+                            targetLanguage = targetTag,
+                            tone = tone,
+                            glossaryHash = glossaryHash
+                        )).copy(
+                            targetLanguage = targetTag,
+                            glossaryHash = glossaryHash,
+                            englishExcerpt = translated.englishExcerpt,
+                            banglaTranslation = translated.banglaTranslation,
+                            literaryNotes = translated.literaryNotes.ifBlank { curExisting?.literaryNotes.orEmpty() },
+                            suggestedWordsJson = if (translated.suggestedWords.isNotEmpty()) {
+                                BoiPokaAiRepository.serializeSuggestedWords(translated.suggestedWords)
+                            } else {
+                                curExisting?.suggestedWordsJson.orEmpty()
+                            },
+                            updatedAtMillis = System.currentTimeMillis(),
+                            pendingSync = true
+                        )
+                        pageAiCacheDao.upsertCache(updated)
+                        preferencesRepository.recordAiCallToday()
+                    }
                 }
             } finally {
                 _isPrefetchingNextPage.value = false

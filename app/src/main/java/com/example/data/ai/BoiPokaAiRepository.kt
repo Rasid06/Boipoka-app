@@ -1069,8 +1069,7 @@ class BoiPokaAiRepository(
         val store = byokStore ?: return null
         val cfg = store.currentConfig()
         if (!cfg.autoTaskRouting) return null
-        val geminiKey = store.getDecryptedGeminiKey().trim()
-        if (geminiKey.isBlank()) return null
+        val pool = currentGeminiKeyPoolOrNull() ?: return null
 
         val pipeline = SmartTaskRouter.resolveFreePipeline(
             task = task,
@@ -1093,17 +1092,19 @@ class BoiPokaAiRepository(
             }
         ) { route ->
             val text = when (route.provider) {
-                SmartProvider.GOOGLE_AI_STUDIO_BYOK -> ByokRestClient.generateWithGoogleGemini(
-                    apiKey = geminiKey,
-                    modelId = route.modelId,
-                    systemInstruction = systemInstruction,
-                    prompt = prompt,
-                    temperature = temperature,
-                    maxOutputTokens = maxOutputTokens,
-                    disableThinking = disableThinking,
-                    expectJson = expectJson,
-                    imageJpegBase64 = imageB64
-                )
+                SmartProvider.GOOGLE_AI_STUDIO_BYOK -> pool.executeWithRotation { apiKey, _ ->
+                    ByokRestClient.generateWithGoogleGemini(
+                        apiKey = apiKey,
+                        modelId = route.modelId,
+                        systemInstruction = systemInstruction,
+                        prompt = prompt,
+                        temperature = temperature,
+                        maxOutputTokens = maxOutputTokens,
+                        disableThinking = disableThinking,
+                        expectJson = expectJson,
+                        imageJpegBase64 = imageB64
+                    )
+                }
                 SmartProvider.FIREBASE_BUILT_IN -> builtInBlock?.invoke()
                     ?: throw IllegalStateException("Built-in AI is not available.")
             }
@@ -1117,6 +1118,273 @@ class BoiPokaAiRepository(
             "প্রধান মডেল ব্যস্ত (কোটা/এরর) — স্বয়ংক্রিয়ভাবে ${result.route.label}-এ সুইচ করা হয়েছে।"
         }
         return result.value
+    }
+
+    /**
+     * Live SSE Streaming provider router for Reader passage lookups, full-page translation, and audiobook TTS.
+     * - Streams directly over OkHttp SSE on BYOK Google Gemini (using all up to 4 pooled keys) and OpenRouter.
+     * - Falls back cleanly to Built-in Firebase AI streaming on permanent errors or when no BYOK key is saved.
+     * - Deduplicates partial output if a mid-stream retry/failover occurs by invoking [onStreamReset] before retrying.
+     */
+    private suspend fun runStreamingViaActiveProvider(
+        systemInstruction: String,
+        prompt: String,
+        temperature: Float,
+        maxOutputTokens: Int,
+        disableThinking: Boolean = true,
+        task: SmartTask = SmartTask.TRANSLATION,
+        onStreamReset: suspend () -> Unit = {},
+        onDelta: suspend (String) -> Unit,
+        builtInStreamBlock: suspend (onDelta: suspend (String) -> Unit) -> String
+    ): String {
+        val store = byokStore
+        val cfg = store?.currentConfig()
+
+        // 1. Free-tier Smart Task Routing with multi-key Gemini rotation + live SSE
+        if (store != null && cfg != null && cfg.autoTaskRouting) {
+            val pool = currentGeminiKeyPoolOrNull()
+            if (pool != null) {
+                val pipeline = SmartTaskRouter.resolveFreePipeline(
+                    task = task,
+                    hasByokGeminiKey = true,
+                    allowBuiltInFallback = cfg.autoFallbackToBuiltIn,
+                    firebaseAvailable = isFirebaseInitialized()
+                )
+                if (pipeline.isNotEmpty()) {
+                    var emittedBeforeAttempt = false
+                    val result = SmartTaskRouter.executeFreeWithFallback(
+                        pipeline = pipeline,
+                        isCoolingDown = { isTextModelOnCooldown(it.label) },
+                        onRouteFailed = { route, e ->
+                            if (isQuotaError(e)) {
+                                recordTextModelQuotaCooldown(route.label, isDailyQuotaExhaustedError(e))
+                            }
+                            Log.w(TAG, "Streaming free route ${task.name} via ${route.label} failed: ${e.message}")
+                        }
+                    ) { route ->
+                        if (emittedBeforeAttempt) {
+                            onStreamReset()
+                        }
+                        var emittedThisAttempt = false
+                        val guardedOnDelta: suspend (String) -> Unit = { delta ->
+                            if (delta.isNotEmpty()) {
+                                emittedThisAttempt = true
+                                emittedBeforeAttempt = true
+                                onDelta(delta)
+                            }
+                        }
+                        val text = when (route.provider) {
+                            SmartProvider.GOOGLE_AI_STUDIO_BYOK -> pool.executeWithRotation { apiKey, _ ->
+                                if (emittedThisAttempt) {
+                                    onStreamReset()
+                                    emittedThisAttempt = false
+                                }
+                                ByokRestClient.streamWithGoogleGemini(
+                                    apiKey = apiKey,
+                                    modelId = route.modelId,
+                                    systemInstruction = systemInstruction,
+                                    prompt = prompt,
+                                    temperature = temperature,
+                                    maxOutputTokens = maxOutputTokens,
+                                    disableThinking = disableThinking,
+                                    onDelta = guardedOnDelta
+                                )
+                            }
+                            SmartProvider.FIREBASE_BUILT_IN -> builtInStreamBlock(guardedOnDelta)
+                        }
+                        if (text.isBlank()) throw IllegalStateException("Empty streamed response from ${route.label}")
+                        clearTextModelCooldown(route.label)
+                        text
+                    }
+                    _providerFallbackStatus.value = if (result.failures.isEmpty()) {
+                        null
+                    } else {
+                        "প্রধান মডেল ব্যস্ত (কোটা/এরর) — স্বয়ংক্রিয়ভাবে ${result.route.label}-এ সুইচ করা হয়েছে।"
+                    }
+                    return result.value
+                }
+            }
+        }
+
+        // 2. Explicit custom BYOK provider streaming (Gemini Key Pool or OpenRouter SSE)
+        if (store != null && cfg != null && cfg.isCustomProviderActive) {
+            var emittedAny = false
+            val guardedOnDelta: suspend (String) -> Unit = { delta ->
+                if (delta.isNotEmpty()) {
+                    emittedAny = true
+                    onDelta(delta)
+                }
+            }
+            val byokError: Exception = try {
+                return when (cfg.mode) {
+                    AiProviderMode.GOOGLE_GEMINI -> {
+                        val pool = currentGeminiKeyPoolOrNull()
+                            ?: throw IllegalStateException("Google Gemini BYOK key missing.")
+                        pool.executeWithRotation { apiKey, _ ->
+                            if (emittedAny) {
+                                onStreamReset()
+                                emittedAny = false
+                            }
+                            ByokRestClient.streamWithGoogleGemini(
+                                apiKey = apiKey,
+                                modelId = cfg.geminiModelId,
+                                systemInstruction = systemInstruction,
+                                prompt = prompt,
+                                temperature = temperature,
+                                maxOutputTokens = maxOutputTokens,
+                                disableThinking = disableThinking,
+                                onDelta = guardedOnDelta
+                            )
+                        }
+                    }
+                    AiProviderMode.OPENROUTER -> {
+                        val key = store.getDecryptedOpenRouterKey().trim()
+                        if (key.isBlank()) throw IllegalStateException("OpenRouter BYOK key missing.")
+                        ByokRestClient.streamWithOpenRouter(
+                            apiKey = key,
+                            modelId = cfg.openRouterModelId,
+                            systemInstruction = systemInstruction,
+                            prompt = prompt,
+                            temperature = temperature,
+                            maxOutputTokens = maxOutputTokens.coerceAtMost(8192),
+                            lowReasoning = disableThinking,
+                            onDelta = guardedOnDelta
+                        )
+                    }
+                    AiProviderMode.BUILT_IN -> error("Unreachable")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e
+            }
+
+            if (cfg.mode == AiProviderMode.GOOGLE_GEMINI && isQuotaError(byokError)) {
+                val orKey = store.getDecryptedOpenRouterKey().trim()
+                if (orKey.isNotBlank()) {
+                    val modelId = cfg.openRouterModelId.ifBlank { AiModelConstants.DEFAULT_OPENROUTER_BYOK_MODEL }
+                    val orResult = runCatching {
+                        if (emittedAny) {
+                            onStreamReset()
+                            emittedAny = false
+                        }
+                        ByokRestClient.streamWithOpenRouter(
+                            apiKey = orKey,
+                            modelId = modelId,
+                            systemInstruction = systemInstruction,
+                            prompt = prompt,
+                            temperature = temperature,
+                            maxOutputTokens = maxOutputTokens.coerceAtMost(8192),
+                            lowReasoning = disableThinking,
+                            onDelta = guardedOnDelta
+                        )
+                    }.getOrNull()
+                    if (!orResult.isNullOrBlank()) {
+                        _providerFallbackStatus.value = "Gemini কোটা পূর্ণ — স্বয়ংক্রিয়ভাবে OpenRouter ($modelId)-এ সুইচ করা হয়েছে।"
+                        return orResult
+                    }
+                }
+            }
+
+            val isPermanentByokError = (byokError is ByokApiException && byokError.httpStatusCode in listOf(401, 402, 403, 404)) ||
+                !isRetryableRateLimitOrTransient(byokError)
+            if (isPermanentByokError && cfg.autoFallbackToBuiltIn && isFirebaseInitialized()) {
+                Log.w(TAG, "BYOK stream ${cfg.mode.id} failed; falling back to Built-in AI", byokError)
+                if (emittedAny) onStreamReset()
+                return builtInStreamBlock(onDelta)
+            }
+            throw byokError
+        }
+
+        // 3. Built-in Firebase AI streaming with BYOK fallback if uninitialized or App Check fails
+        if (!isFirebaseInitialized()) {
+            val pool = currentGeminiKeyPoolOrNull()
+            if (pool != null) {
+                return pool.executeWithRotation { apiKey, _ ->
+                    ByokRestClient.streamWithGoogleGemini(
+                        apiKey = apiKey,
+                        modelId = cfg?.geminiModelId ?: ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL,
+                        systemInstruction = systemInstruction,
+                        prompt = prompt,
+                        temperature = temperature,
+                        maxOutputTokens = maxOutputTokens,
+                        disableThinking = disableThinking,
+                        onDelta = onDelta
+                    )
+                }
+            }
+            val orKey = store?.getDecryptedOpenRouterKey()?.trim().orEmpty()
+            if (orKey.isNotBlank()) {
+                return ByokRestClient.streamWithOpenRouter(
+                    apiKey = orKey,
+                    modelId = cfg?.openRouterModelId ?: ByokProviderStore.DEFAULT_OPENROUTER_BYOK_MODEL,
+                    systemInstruction = systemInstruction,
+                    prompt = prompt,
+                    temperature = temperature,
+                    maxOutputTokens = maxOutputTokens.coerceAtMost(8192),
+                    lowReasoning = disableThinking,
+                    onDelta = onDelta
+                )
+            }
+            throw IllegalStateException(unconfiguredFirebaseAiMessage())
+        }
+
+        var emittedBuiltIn = false
+        val guardedBuiltInDelta: suspend (String) -> Unit = { delta ->
+            if (delta.isNotEmpty()) {
+                emittedBuiltIn = true
+                onDelta(delta)
+            }
+        }
+        return try {
+            val result = builtInStreamBlock(guardedBuiltInDelta)
+            _providerFallbackStatus.value = null
+            result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isQuotaError(e) || isFirebaseAppCheckOrInitError(e)) {
+                val pool = currentGeminiKeyPoolOrNull()
+                if (pool != null && isFirebaseAppCheckOrInitError(e)) {
+                    if (emittedBuiltIn) onStreamReset()
+                    return pool.executeWithRotation { apiKey, _ ->
+                        ByokRestClient.streamWithGoogleGemini(
+                            apiKey = apiKey,
+                            modelId = cfg?.geminiModelId ?: ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL,
+                            systemInstruction = systemInstruction,
+                            prompt = prompt,
+                            temperature = temperature,
+                            maxOutputTokens = maxOutputTokens,
+                            disableThinking = disableThinking,
+                            onDelta = onDelta
+                        )
+                    }
+                }
+                val orKey = store?.getDecryptedOpenRouterKey()?.trim().orEmpty()
+                if (orKey.isNotBlank()) {
+                    val modelId = cfg?.openRouterModelId?.ifBlank { AiModelConstants.DEFAULT_OPENROUTER_BYOK_MODEL }
+                        ?: AiModelConstants.DEFAULT_OPENROUTER_BYOK_MODEL
+                    val fallbackText = runCatching {
+                        if (emittedBuiltIn) onStreamReset()
+                        ByokRestClient.streamWithOpenRouter(
+                            apiKey = orKey,
+                            modelId = modelId,
+                            systemInstruction = systemInstruction,
+                            prompt = prompt,
+                            temperature = temperature,
+                            maxOutputTokens = maxOutputTokens.coerceAtMost(8192),
+                            lowReasoning = disableThinking,
+                            onDelta = onDelta
+                        )
+                    }.getOrNull()
+                    if (!fallbackText.isNullOrBlank()) {
+                        _providerFallbackStatus.value = "Gemini কোটা পূর্ণ — স্বয়ংক্রিয়ভাবে OpenRouter ($modelId)-এ সুইচ করা হয়েছে।"
+                        return fallbackText
+                    }
+                }
+            }
+            throw e
+        }
     }
 
     /**
@@ -1155,19 +1423,21 @@ class BoiPokaAiRepository(
             val byokError: Exception = try {
                 return when (cfg.mode) {
                     AiProviderMode.GOOGLE_GEMINI -> {
-                        val key = store.getDecryptedGeminiKey().trim()
-                        if (key.isBlank()) throw IllegalStateException("Google Gemini BYOK key missing.")
-                        ByokRestClient.generateWithGoogleGemini(
-                            apiKey = key,
-                            modelId = cfg.geminiModelId,
-                            systemInstruction = systemInstruction,
-                            prompt = prompt,
-                            temperature = temperature,
-                            maxOutputTokens = maxOutputTokens,
-                            disableThinking = disableThinking,
-                            expectJson = expectJson,
-                            imageJpegBase64 = imageB64
-                        )
+                        val pool = currentGeminiKeyPoolOrNull()
+                            ?: throw IllegalStateException("Google Gemini BYOK key missing.")
+                        pool.executeWithRotation { apiKey, _ ->
+                            ByokRestClient.generateWithGoogleGemini(
+                                apiKey = apiKey,
+                                modelId = cfg.geminiModelId,
+                                systemInstruction = systemInstruction,
+                                prompt = prompt,
+                                temperature = temperature,
+                                maxOutputTokens = maxOutputTokens,
+                                disableThinking = disableThinking,
+                                expectJson = expectJson,
+                                imageJpegBase64 = imageB64
+                            )
+                        }
                     }
                     AiProviderMode.OPENROUTER -> {
                         val key = store.getDecryptedOpenRouterKey().trim()
@@ -2187,7 +2457,7 @@ class BoiPokaAiRepository(
             generationConfig = generationConfig {
                 temperature = 0.28f
                 maxOutputTokens = 8192
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
             },
             systemInstruction = bookGradePdfSystemInstruction
         )
@@ -2262,7 +2532,7 @@ class BoiPokaAiRepository(
             modelName = MODEL_STANDARD,
             generationConfig = generationConfig {
                 temperature = 0.25f
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
             },
             systemInstruction = literarySystemContent
         )
@@ -2673,6 +2943,206 @@ class BoiPokaAiRepository(
         } catch (e: Exception) {
             Log.e(TAG, "Text-first page translation failed", e)
             Result.failure(formatFriendlyError(e, "Failed to translate page. Please try again."))
+        }
+    }
+
+    /**
+     * Stream-First Prose-Only Full-Page Translation (3x faster perceived speed, zero JSON overhead).
+     * Emits clean literary target-language text progressively via [onStreamPartial] on BOTH
+     * BYOK (Gemini Key Pool / OpenRouter SSE) and Built-in Firebase AI.
+     * Call [extractPageNotesAndVocab] in the background afterwards for Hard Words & Literary Notes.
+     */
+    suspend fun translatePageFromTextStream(
+        extractedText: String,
+        bookTitle: String,
+        pageNumber: Int,
+        tone: String,
+        sourceLanguage: String = "auto",
+        targetLanguage: String = "bn",
+        profile: String = "literary",
+        aiSpeed: String = "balanced",
+        previousPageContext: String = "",
+        glossaryMatches: List<GlossaryEntity> = emptyList(),
+        onStreamPartial: suspend (String) -> Unit = {}
+    ): Result<PageTranslationResult> {
+        val cleanSource = extractedText.trim().take(7500)
+        if (cleanSource.isBlank()) {
+            return Result.failure(IllegalArgumentException("Page text is empty."))
+        }
+        val startMs = System.currentTimeMillis()
+        val sourceCanon = LanguageRegistry.canonicalize(sourceLanguage)
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        val targetLabel = LanguageRegistry.displayName(targetCanon, includeNative = true)
+        val sourceLabel = if (sourceCanon == LanguageRegistry.AUTO) {
+            "Auto-detected source language"
+        } else {
+            LanguageRegistry.displayName(sourceCanon, includeNative = true)
+        }
+        val toneDirective = buildBookPdfToneDirective(tone, targetCanon)
+        val profileDirective = when (profile) {
+            "high_accuracy" -> "Prioritize exact factual, numeric, and terminological faithfulness."
+            "standard" -> "Balanced everyday clarity and faithful meaning."
+            else -> "Publication-grade natural literary prose for deep readers."
+        }
+        val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+        val contextSection = if (previousPageContext.isNotBlank()) {
+            "\nPrevious page context (maintain narrative continuity): ${previousPageContext.takeLast(380)}\n"
+        } else ""
+
+        val prompt = """
+            Book: "$bookTitle", Page ${pageNumber + 1}.
+            Source: $sourceLabel -> Target: $targetLabel (STRICTLY write the entire translation in $targetLabel).
+            Style: $toneDirective | $profileDirective
+            $glossarySection$contextSection
+            Output ONLY the complete, faithful, natural $targetLabel translation preserving paragraph breaks, headings, dialogue quotes, and numbers. No markdown (** or ##), no JSON, no notes, no headers.
+
+            Source Text:
+            $cleanSource
+        """.trimIndent()
+
+        val systemPrompt = buildBookGradeSystemPrompt(sourceCanon, targetCanon)
+        val preferLite = aiSpeed != "deep"
+
+        return try {
+            val streamBuf = StringBuilder()
+            val rawText = runStreamingViaActiveProvider(
+                systemInstruction = systemPrompt,
+                prompt = prompt,
+                temperature = 0.25f,
+                maxOutputTokens = 8192,
+                disableThinking = preferLite,
+                task = SmartTask.TRANSLATION,
+                onStreamReset = {
+                    streamBuf.setLength(0)
+                    onStreamPartial("")
+                },
+                onDelta = { delta ->
+                    streamBuf.append(delta)
+                    onStreamPartial(cleanBookGradeBanglaProse(streamBuf.toString()))
+                },
+                builtInStreamBlock = { onDelta ->
+                    executeWithModelFallback(
+                        preferLite = preferLite,
+                        standardModel = bookGradePdfModelStandard,
+                        liteModel = bookGradePdfModelLite
+                    ) { model ->
+                        val localSb = StringBuilder()
+                        model.generateContentStream(prompt).collect { chunk ->
+                            val piece = chunk.text
+                            if (!piece.isNullOrEmpty()) {
+                                localSb.append(piece)
+                                onDelta(piece)
+                            }
+                        }
+                        localSb.toString()
+                    }
+                }
+            )
+            val cleaned = cleanBookGradeBanglaProse(rawText)
+            if (cleaned.isBlank()) {
+                throw IllegalStateException("AI returned an empty page translation.")
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            _perfMetrics.update {
+                it.copy(
+                    totalAiCalls = it.totalAiCalls + 1,
+                    lastTranslationMs = elapsed
+                )
+            }
+            Result.success(
+                PageTranslationResult(
+                    englishExcerpt = cleanSource,
+                    banglaTranslation = cleaned.take(12000),
+                    literaryNotes = "",
+                    suggestedWords = emptyList(),
+                    latencyMs = elapsed
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Stream-first page translation timed out", e)
+            Result.failure(Exception("Translation timed out after 60 seconds. Please check your connection and try again."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Stream-first page translation failed", e)
+            Result.failure(formatFriendlyError(e, "Failed to translate page. Please try again."))
+        }
+    }
+
+    /**
+     * Lightweight background call extracting Literary Notes and 4–5 Key Vocabulary items
+     * after the main page translation has already streamed onto screen.
+     */
+    suspend fun extractPageNotesAndVocab(
+        sourceText: String,
+        translatedText: String,
+        bookTitle: String,
+        pageNumber: Int,
+        targetLanguage: String = "bn"
+    ): Result<Pair<String, List<SuggestedWord>>> {
+        val cleanSource = sourceText.trim().take(3500)
+        if (cleanSource.length < 25) return Result.success("" to emptyList())
+        val targetLabel = LanguageRegistry.displayName(LanguageRegistry.canonicalize(targetLanguage), includeNative = true)
+        val sys = "You are BoiPoka Studio's vocabulary and literary note assistant. Return ONLY valid JSON with keys: literaryNotes (string), keyVocabulary (array of {word, partOfSpeech, banglaMeaning, literaryNote, contextSentence, pronunciation})."
+        val prompt = """
+            Book: "$bookTitle", Page ${pageNumber + 1}.
+            Target Language: $targetLabel (write literaryNotes and banglaMeaning strictly in $targetLabel).
+            Source excerpt:
+            "$cleanSource"
+            Translation snippet:
+            "${translatedText.trim().take(1200)}"
+            Return JSON with:
+            1. literaryNotes: 1–2 crisp sentences on notable imagery, idioms, or tone.
+            2. keyVocabulary: 4–5 notable difficult words/phrases with meanings, POS, pronunciation, and short context sentence.
+        """.trimIndent()
+
+        return try {
+            val rawJson = runViaActiveProvider(
+                task = SmartTask.TRANSLATION,
+                systemInstruction = sys,
+                prompt = prompt,
+                temperature = 0.2f,
+                maxOutputTokens = 1536,
+                expectJson = true,
+                disableThinking = true
+            ) {
+                executeWithModelFallback(
+                    preferLite = true,
+                    standardModel = textTranslationModelStandard,
+                    liteModel = textTranslationModelLite
+                ) { model ->
+                    model.generateContent(prompt).text.orEmpty()
+                }
+            }
+            if (rawJson.isBlank()) return Result.success("" to emptyList())
+            val json = JSONObject(extractCleanJsonObject(rawJson))
+            val notes = json.optString("literaryNotes").trim().take(3000)
+            val vocabArray = json.optJSONArray("keyVocabulary") ?: JSONArray()
+            val words = buildList {
+                for (i in 0 until vocabArray.length()) {
+                    val item = vocabArray.optJSONObject(i) ?: continue
+                    val word = item.optString("word").trim()
+                    val meaning = item.optString("banglaMeaning").trim()
+                    if (word.isNotBlank() && meaning.isNotBlank()) {
+                        add(
+                            SuggestedWord(
+                                word = word.take(120),
+                                partOfSpeech = item.optString("partOfSpeech").trim().take(40),
+                                banglaMeaning = meaning.take(500),
+                                literaryNote = item.optString("literaryNote").trim().take(1000),
+                                contextSentence = item.optString("contextSentence").trim().take(1000),
+                                pronunciation = item.optString("pronunciation").trim().take(120)
+                            )
+                        )
+                    }
+                }
+            }
+            Result.success(notes to words)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.w(TAG, "Background page notes/vocab extraction skipped: ${e.message}")
+            Result.failure(e)
         }
     }
 
@@ -3325,42 +3795,50 @@ class BoiPokaAiRepository(
 
         return try {
             val emittedSentences = mutableListOf<String>()
-            val fullTranslation = runViaActiveProvider(
+            val fullBuffer = StringBuilder()
+            val pending = StringBuilder()
+            val fullTranslation = runStreamingViaActiveProvider(
                 task = SmartTask.TRANSLATION,
                 systemInstruction = buildLiterarySystemInstruction(),
                 prompt = prompt,
                 temperature = 0.25f,
                 maxOutputTokens = 4096,
-                expectJson = false,
-                disableThinking = true
-            ) {
-                executeWithModelFallback(
-                    preferLite = true,
-                    standardModel = passageStreamModelStandard,
-                    liteModel = passageStreamModelLite
-                ) { model ->
-                    emittedSentences.clear()
-                    val fullBuffer = StringBuilder()
-                    val pending = StringBuilder()
-                    model.generateContentStream(prompt).collect { chunk ->
-                        val delta = chunk.text
-                        if (!delta.isNullOrEmpty()) {
-                            fullBuffer.append(delta)
-                            pending.append(delta)
-                            val readyList = drainCompleteAudiobookSentences(pending)
-                            for (sentence in readyList) {
-                                emittedSentences.add(sentence)
-                                onSentenceReady(sentence)
+                disableThinking = true,
+                onStreamReset = {
+                    fullBuffer.setLength(0)
+                    pending.setLength(0)
+                },
+                onDelta = { delta ->
+                    fullBuffer.append(delta)
+                    pending.append(delta)
+                    val readyList = drainCompleteAudiobookSentences(pending)
+                    for (sentence in readyList) {
+                        emittedSentences.add(sentence)
+                        onSentenceReady(sentence)
+                    }
+                },
+                builtInStreamBlock = { onDelta ->
+                    executeWithModelFallback(
+                        preferLite = true,
+                        standardModel = passageStreamModelStandard,
+                        liteModel = passageStreamModelLite
+                    ) { model ->
+                        val localSb = StringBuilder()
+                        model.generateContentStream(prompt).collect { chunk ->
+                            val delta = chunk.text
+                            if (!delta.isNullOrEmpty()) {
+                                localSb.append(delta)
+                                onDelta(delta)
                             }
                         }
+                        localSb.toString().trim()
                     }
-                    val tail = pending.toString().trim()
-                    if (tail.isNotBlank()) {
-                        emittedSentences.add(tail)
-                        onSentenceReady(tail)
-                    }
-                    fullBuffer.toString().trim()
                 }
+            )
+            val tail = pending.toString().trim()
+            if (tail.isNotBlank()) {
+                emittedSentences.add(tail)
+                onSentenceReady(tail)
             }
 
             if (emittedSentences.isEmpty() && fullTranslation.isNotBlank()) {
@@ -3460,61 +3938,70 @@ class BoiPokaAiRepository(
 
         return try {
             val alignedPairs = mutableListOf<Pair<Int, String>>()
-            val rawOrClean = runViaActiveProvider(
+            val pending = StringBuilder()
+            val cursor = IntArray(1) { 0 }
+            val rawOrClean = runStreamingViaActiveProvider(
                 task = SmartTask.TRANSLATION,
                 systemInstruction = buildLiterarySystemInstruction(),
                 prompt = prompt,
                 temperature = 0.2f,
                 maxOutputTokens = 4096,
-                expectJson = false,
-                disableThinking = true
-            ) {
-                executeWithModelFallback(
-                    preferLite = true,
-                    standardModel = passageStreamModelStandard,
-                    liteModel = passageStreamModelLite
-                ) { model ->
-                    alignedPairs.clear()
-                    val pending = StringBuilder()
-                    val cursor = IntArray(1) { 0 }
-                    model.generateContentStream(prompt).collect { chunk ->
-                        val delta = chunk.text
-                        if (!delta.isNullOrEmpty()) {
-                            pending.append(delta)
-                            val ready = drainCompleteAlignedAudiobookLines(pending, orderedIds, cursor)
-                            for ((pdfId, translatedLine) in ready) {
-                                alignedPairs.add(pdfId to translatedLine)
-                                onAlignedSentenceReady(pdfId, translatedLine)
+                disableThinking = true,
+                onStreamReset = {
+                    pending.setLength(0)
+                },
+                onDelta = { delta ->
+                    pending.append(delta)
+                    val ready = drainCompleteAlignedAudiobookLines(pending, orderedIds, cursor)
+                    for ((pdfId, translatedLine) in ready) {
+                        alignedPairs.add(pdfId to translatedLine)
+                        onAlignedSentenceReady(pdfId, translatedLine)
+                    }
+                },
+                builtInStreamBlock = { onDelta ->
+                    executeWithModelFallback(
+                        preferLite = true,
+                        standardModel = passageStreamModelStandard,
+                        liteModel = passageStreamModelLite
+                    ) { model ->
+                        val localSb = StringBuilder()
+                        model.generateContentStream(prompt).collect { chunk ->
+                            val delta = chunk.text
+                            if (!delta.isNullOrEmpty()) {
+                                localSb.append(delta)
+                                onDelta(delta)
                             }
                         }
+                        localSb.toString()
                     }
-                    val tail = pending.toString().trim()
-                    if (tail.isNotBlank()) {
-                        parseAlignedAudiobookLine(tail, orderedIds, cursor)?.let { (pdfId, translatedLine) ->
-                            alignedPairs.add(pdfId to translatedLine)
-                            onAlignedSentenceReady(pdfId, translatedLine)
-                        }
-                    }
-                    alignedPairs.joinToString(" ") { it.second }.trim()
                 }
-            }
-            val fullClean = if (alignedPairs.isEmpty() && rawOrClean.isNotBlank()) {
-                val pending = StringBuilder(rawOrClean)
-                val cursor = IntArray(1) { 0 }
-                for ((pdfId, translatedLine) in drainCompleteAlignedAudiobookLines(pending, orderedIds, cursor)) {
+            )
+            val tail = pending.toString().trim()
+            if (tail.isNotBlank()) {
+                parseAlignedAudiobookLine(tail, orderedIds, cursor)?.let { (pdfId, translatedLine) ->
                     alignedPairs.add(pdfId to translatedLine)
                     onAlignedSentenceReady(pdfId, translatedLine)
                 }
-                val tail = pending.toString().trim()
-                if (tail.isNotBlank()) {
-                    parseAlignedAudiobookLine(tail, orderedIds, cursor)?.let { (pdfId, translatedLine) ->
+            }
+            val fullClean = if (alignedPairs.isNotEmpty()) {
+                alignedPairs.joinToString(" ") { it.second }.trim()
+            } else if (rawOrClean.isNotBlank()) {
+                val retryPending = StringBuilder(rawOrClean)
+                val retryCursor = IntArray(1) { 0 }
+                for ((pdfId, translatedLine) in drainCompleteAlignedAudiobookLines(retryPending, orderedIds, retryCursor)) {
+                    alignedPairs.add(pdfId to translatedLine)
+                    onAlignedSentenceReady(pdfId, translatedLine)
+                }
+                val retryTail = retryPending.toString().trim()
+                if (retryTail.isNotBlank()) {
+                    parseAlignedAudiobookLine(retryTail, orderedIds, retryCursor)?.let { (pdfId, translatedLine) ->
                         alignedPairs.add(pdfId to translatedLine)
                         onAlignedSentenceReady(pdfId, translatedLine)
                     }
                 }
                 alignedPairs.joinToString(" ") { it.second }.trim()
             } else {
-                rawOrClean
+                ""
             }
 
             if (fullClean.isBlank() || alignedPairs.isEmpty()) {
@@ -3793,34 +4280,44 @@ class BoiPokaAiRepository(
             val preferLite = aiSpeed != "deep"
             return try {
                 var streamedAny = false
-                val rawAccumulated = runViaActiveProvider(
+                val streamSb = StringBuilder()
+                val rawAccumulated = runStreamingViaActiveProvider(
                     systemInstruction = buildLiterarySystemInstruction(),
                     prompt = streamPrompt,
                     temperature = 0.25f,
                     maxOutputTokens = 4096,
-                    expectJson = false,
-                    disableThinking = preferLite
-                ) {
-                    executeWithModelFallback(
-                        preferLite = preferLite,
-                        standardModel = passageStreamModelStandard,
-                        liteModel = passageStreamModelLite
-                    ) { model ->
-                        val sb = StringBuilder()
-                        model.generateContentStream(streamPrompt).collect { chunk ->
-                            val piece = chunk.text
-                            if (!piece.isNullOrEmpty()) {
-                                sb.append(piece)
-                                val liveDisplay = extractStreamingTranslationDisplay(sb.toString())
-                                if (liveDisplay.isNotBlank()) {
-                                    streamedAny = true
-                                    onStreamPartial(liveDisplay)
+                    disableThinking = preferLite,
+                    task = SmartTask.TRANSLATION,
+                    onStreamReset = {
+                        streamSb.setLength(0)
+                        onStreamPartial("")
+                    },
+                    onDelta = { piece ->
+                        streamSb.append(piece)
+                        val liveDisplay = extractStreamingTranslationDisplay(streamSb.toString())
+                        if (liveDisplay.isNotBlank()) {
+                            streamedAny = true
+                            onStreamPartial(liveDisplay)
+                        }
+                    },
+                    builtInStreamBlock = { onDelta ->
+                        executeWithModelFallback(
+                            preferLite = preferLite,
+                            standardModel = passageStreamModelStandard,
+                            liteModel = passageStreamModelLite
+                        ) { model ->
+                            val sb = StringBuilder()
+                            model.generateContentStream(streamPrompt).collect { chunk ->
+                                val piece = chunk.text
+                                if (!piece.isNullOrEmpty()) {
+                                    sb.append(piece)
+                                    onDelta(piece)
                                 }
                             }
+                            sb.toString()
                         }
-                        sb.toString()
                     }
-                }
+                )
                 if (!streamedAny && rawAccumulated.isNotBlank()) {
                     val liveDisplay = extractStreamingTranslationDisplay(rawAccumulated)
                     if (liveDisplay.isNotBlank()) {
