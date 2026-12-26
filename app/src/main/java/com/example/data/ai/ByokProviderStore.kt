@@ -60,6 +60,7 @@ data class ByokConfig(
     val mode: AiProviderMode = AiProviderMode.BUILT_IN,
     val hasGeminiKey: Boolean = false,
     val maskedGeminiKey: String = "",
+    val geminiKeySlots: List<String> = List(ByokProviderStore.MAX_GEMINI_KEYS) { "" },
     val geminiModelId: String = ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL,
     val hasOpenRouterKey: Boolean = false,
     val maskedOpenRouterKey: String = "",
@@ -71,6 +72,9 @@ data class ByokConfig(
      */
     val autoTaskRouting: Boolean = true
 ) {
+    val geminiKeyCount: Int
+        get() = geminiKeySlots.count { it.isNotBlank() }.coerceAtLeast(if (hasGeminiKey) 1 else 0)
+
     val isCustomProviderActive: Boolean
         get() = when (mode) {
             AiProviderMode.BUILT_IN -> false
@@ -80,6 +84,8 @@ data class ByokConfig(
 
     val activeBadgeLabel: String
         get() = when {
+            geminiKeyCount >= 2 && hasOpenRouterKey && autoTaskRouting -> "${geminiKeyCount}× Gemini + OR"
+            geminiKeyCount >= 2 -> "${geminiKeyCount}× Gemini Turbo"
             hasGeminiKey && hasOpenRouterKey && autoTaskRouting -> "Dual Turbo (Gemini + OR)"
             mode == AiProviderMode.GOOGLE_GEMINI && hasGeminiKey -> "Gemini BYOK"
             mode == AiProviderMode.OPENROUTER && hasOpenRouterKey -> "OpenRouter BYOK"
@@ -105,7 +111,7 @@ class ByokProviderStore(context: Context) {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     // In-memory cache only for unit tests when AndroidKeyStore isn't available
-    private var memoryGeminiKey: String? = null
+    private val memoryGeminiKeys = arrayOfNulls<String>(MAX_GEMINI_KEYS)
     private var memoryOpenRouterKey: String? = null
 
     private val _config = MutableStateFlow(loadConfigSnapshot())
@@ -148,33 +154,66 @@ class ByokProviderStore(context: Context) {
             clearGeminiApiKey()
             return
         }
+        saveGeminiApiKeyAtSlot(0, trimmed)
+    }
+
+    /**
+     * Saves a Google Gemini API key into one of the 4 encrypted multi-key slots (`slotIndex` in `0..3`)
+     * for parallel multi-key PDF conversion & failover.
+     */
+    fun saveGeminiApiKeyAtSlot(slotIndex: Int, rawKey: String) {
+        val slot = slotIndex.coerceIn(0, MAX_GEMINI_KEYS - 1)
+        val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) {
+            clearGeminiApiKeyAtSlot(slot)
+            return
+        }
+        val encKeyPref = geminiEncPrefKey(slot)
+        val maskedKeyPref = geminiMaskedPrefKey(slot)
         val encrypted = encryptSecret(trimmed)
         if (encrypted != null) {
-            memoryGeminiKey = null
+            memoryGeminiKeys[slot] = null
             prefs.edit()
-                .putString(KEY_GEMINI_SECRET_ENC, encrypted)
-                .putString(KEY_GEMINI_MASKED, maskApiKey(trimmed))
+                .putString(encKeyPref, encrypted)
+                .putString(maskedKeyPref, maskApiKey(trimmed))
                 .apply()
         } else {
             // JVM test environment without AndroidKeyStore: keep strictly in memory (never plaintext on disk)
-            memoryGeminiKey = trimmed
+            memoryGeminiKeys[slot] = trimmed
             prefs.edit()
-                .remove(KEY_GEMINI_SECRET_ENC)
-                .putString(KEY_GEMINI_MASKED, maskApiKey(trimmed))
+                .remove(encKeyPref)
+                .putString(maskedKeyPref, maskApiKey(trimmed))
                 .apply()
         }
         refreshSnapshot()
     }
 
-    fun clearGeminiApiKey() {
-        memoryGeminiKey = null
+    fun clearGeminiApiKeyAtSlot(slotIndex: Int) {
+        val slot = slotIndex.coerceIn(0, MAX_GEMINI_KEYS - 1)
+        memoryGeminiKeys[slot] = null
         prefs.edit()
-            .remove(KEY_GEMINI_SECRET_ENC)
-            .remove(KEY_GEMINI_MASKED)
+            .remove(geminiEncPrefKey(slot))
+            .remove(geminiMaskedPrefKey(slot))
             .apply()
-        if (AiProviderMode.fromId(prefs.getString(KEY_PROVIDER_MODE, null)) == AiProviderMode.GOOGLE_GEMINI) {
+        if (getDecryptedGeminiKeys().isEmpty() &&
+            AiProviderMode.fromId(prefs.getString(KEY_PROVIDER_MODE, null)) == AiProviderMode.GOOGLE_GEMINI
+        ) {
             prefs.edit().putString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id).apply()
         }
+        refreshSnapshot()
+    }
+
+    fun clearGeminiApiKey() {
+        val editor = prefs.edit()
+        for (slot in 0 until MAX_GEMINI_KEYS) {
+            memoryGeminiKeys[slot] = null
+            editor.remove(geminiEncPrefKey(slot))
+            editor.remove(geminiMaskedPrefKey(slot))
+        }
+        if (AiProviderMode.fromId(prefs.getString(KEY_PROVIDER_MODE, null)) == AiProviderMode.GOOGLE_GEMINI) {
+            editor.putString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id)
+        }
+        editor.apply()
         refreshSnapshot()
     }
 
@@ -214,17 +253,32 @@ class ByokProviderStore(context: Context) {
     }
 
     fun clearAllKeysAndReset() {
-        memoryGeminiKey = null
+        for (slot in 0 until MAX_GEMINI_KEYS) {
+            memoryGeminiKeys[slot] = null
+        }
         memoryOpenRouterKey = null
         prefs.edit().clear().apply()
         refreshSnapshot()
     }
 
-    internal fun getDecryptedGeminiKey(): String {
-        memoryGeminiKey?.let { if (it.isNotBlank()) return it }
-        val enc = prefs.getString(KEY_GEMINI_SECRET_ENC, null) ?: return ""
+    internal fun getDecryptedGeminiKeyAtSlot(slotIndex: Int): String {
+        val slot = slotIndex.coerceIn(0, MAX_GEMINI_KEYS - 1)
+        memoryGeminiKeys[slot]?.let { if (it.isNotBlank()) return it }
+        val enc = prefs.getString(geminiEncPrefKey(slot), null) ?: return ""
         return decryptSecret(enc).orEmpty()
     }
+
+    /** Returns all unique non-blank decrypted Google Gemini API keys across slots 0..3. */
+    internal fun getDecryptedGeminiKeys(): List<String> {
+        val seen = linkedSetOf<String>()
+        for (slot in 0 until MAX_GEMINI_KEYS) {
+            val k = getDecryptedGeminiKeyAtSlot(slot).trim()
+            if (k.isNotBlank()) seen.add(k)
+        }
+        return seen.toList()
+    }
+
+    internal fun getDecryptedGeminiKey(): String = getDecryptedGeminiKeys().firstOrNull().orEmpty()
 
     internal fun getDecryptedOpenRouterKey(): String {
         memoryOpenRouterKey?.let { if (it.isNotBlank()) return it }
@@ -239,25 +293,36 @@ class ByokProviderStore(context: Context) {
     private fun loadConfigSnapshot(): ByokConfig {
         var mode = AiProviderMode.fromId(prefs.getString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id))
 
-        val gemEnc = prefs.getString(KEY_GEMINI_SECRET_ENC, null)
-        val hasGem = when {
-            !memoryGeminiKey.isNullOrBlank() -> true
-            !gemEnc.isNullOrBlank() -> {
-                val decrypted = decryptSecret(gemEnc)
-                if (!decrypted.isNullOrBlank()) {
-                    true
-                } else {
-                    // Self-heal stale/corrupt ciphertext after Keystore reset or backup restore
-                    prefs.edit().remove(KEY_GEMINI_SECRET_ENC).remove(KEY_GEMINI_MASKED).apply()
-                    if (mode == AiProviderMode.GOOGLE_GEMINI) {
-                        mode = AiProviderMode.BUILT_IN
-                        prefs.edit().putString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id).apply()
+        val maskedSlots = MutableList(MAX_GEMINI_KEYS) { "" }
+        for (slot in 0 until MAX_GEMINI_KEYS) {
+            val memKey = memoryGeminiKeys[slot]
+            val encKeyPref = geminiEncPrefKey(slot)
+            val maskedKeyPref = geminiMaskedPrefKey(slot)
+            val gemEnc = prefs.getString(encKeyPref, null)
+            val slotValid = when {
+                !memKey.isNullOrBlank() -> true
+                !gemEnc.isNullOrBlank() -> {
+                    val decrypted = decryptSecret(gemEnc)
+                    if (!decrypted.isNullOrBlank()) {
+                        true
+                    } else {
+                        // Self-heal stale/corrupt ciphertext after Keystore reset or backup restore
+                        prefs.edit().remove(encKeyPref).remove(maskedKeyPref).apply()
+                        false
                     }
-                    false
                 }
+                else -> false
             }
-            else -> false
+            if (slotValid) {
+                maskedSlots[slot] = prefs.getString(maskedKeyPref, "••••") ?: "••••"
+            }
         }
+        val hasGem = maskedSlots.any { it.isNotBlank() }
+        if (!hasGem && mode == AiProviderMode.GOOGLE_GEMINI) {
+            mode = AiProviderMode.BUILT_IN
+            prefs.edit().putString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id).apply()
+        }
+        val primaryMaskedGem = maskedSlots.firstOrNull { it.isNotBlank() }.orEmpty()
 
         val orEnc = prefs.getString(KEY_OPENROUTER_SECRET_ENC, null)
         val hasOr = when {
@@ -299,7 +364,8 @@ class ByokProviderStore(context: Context) {
         return ByokConfig(
             mode = mode,
             hasGeminiKey = hasGem,
-            maskedGeminiKey = if (hasGem) prefs.getString(KEY_GEMINI_MASKED, "••••") ?: "••••" else "",
+            maskedGeminiKey = primaryMaskedGem,
+            geminiKeySlots = maskedSlots.toList(),
             geminiModelId = migratedGeminiModel,
             hasOpenRouterKey = hasOr,
             maskedOpenRouterKey = if (hasOr) prefs.getString(KEY_OPENROUTER_MASKED, "••••") ?: "••••" else "",
@@ -361,6 +427,13 @@ class ByokProviderStore(context: Context) {
         private const val KEY_GEMINI_SECRET_ENC = "gemini_key_enc"
         private const val KEY_GEMINI_MASKED = "gemini_key_masked"
         private const val KEY_GEMINI_MODEL = "gemini_model_id"
+        const val MAX_GEMINI_KEYS = 4
+
+        private fun geminiEncPrefKey(slot: Int): String =
+            if (slot == 0) KEY_GEMINI_SECRET_ENC else "${KEY_GEMINI_SECRET_ENC}_$slot"
+
+        private fun geminiMaskedPrefKey(slot: Int): String =
+            if (slot == 0) KEY_GEMINI_MASKED else "${KEY_GEMINI_MASKED}_$slot"
         private const val KEY_OPENROUTER_SECRET_ENC = "openrouter_key_enc"
         private const val KEY_OPENROUTER_MASKED = "openrouter_key_masked"
         private const val KEY_OPENROUTER_MODEL = "openrouter_model_id"

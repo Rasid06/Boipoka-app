@@ -1703,9 +1703,30 @@ class BoiPokaAiRepository(
 
     fun hasOpenRouterKeyForSummary(): Boolean = hasOpenRouterLaneAvailable()
 
+    private val geminiPoolLock = Any()
+    private var cachedGeminiPoolKeys: List<String> = emptyList()
+    private var cachedGeminiPool: GeminiKeyPool? = null
+
+    fun activeGeminiKeyCount(): Int = byokStore?.getDecryptedGeminiKeys()?.size ?: 0
+
+    internal fun currentGeminiKeyPoolOrNull(): GeminiKeyPool? {
+        val keys = byokStore?.getDecryptedGeminiKeys().orEmpty()
+        if (keys.isEmpty()) return null
+        return synchronized(geminiPoolLock) {
+            val existing = cachedGeminiPool
+            if (existing != null && cachedGeminiPoolKeys == keys) {
+                existing
+            } else {
+                GeminiKeyPool(keys).also {
+                    cachedGeminiPoolKeys = keys
+                    cachedGeminiPool = it
+                }
+            }
+        }
+    }
+
     fun hasGeminiLaneAvailable(): Boolean {
-        val hasByokGem = byokStore?.currentConfig()?.hasGeminiKey == true &&
-            byokStore.getDecryptedGeminiKey().isNotBlank()
+        val hasByokGem = activeGeminiKeyCount() > 0
         return hasByokGem || isFirebaseInitialized()
     }
 
@@ -1732,9 +1753,12 @@ class BoiPokaAiRepository(
         val gemAvail = hasGeminiLaneAvailable()
         val orAvail = hasOpenRouterLaneAvailable()
         if (!gemAvail && !orAvail) return null
-        val hasByokGem = byokStore?.currentConfig()?.hasGeminiKey == true &&
-            byokStore.getDecryptedGeminiKey().isNotBlank()
-        val gemConcurrency = if (hasByokGem) DualApiOrchestrator.DEFAULT_GEMINI_CONCURRENCY else 1
+        val gemKeyCount = activeGeminiKeyCount()
+        val gemConcurrency = if (gemKeyCount > 0) {
+            (gemKeyCount * DualApiOrchestrator.DEFAULT_GEMINI_CONCURRENCY).coerceAtMost(8)
+        } else {
+            1
+        }
         val tier = activeOpenRouterTier(openRouterSlugOverride, syncedPricing)
         val orConcurrency = DualApiOrchestrator.recommendedOpenRouterConcurrency(tier)
         return DualApiOrchestrator(
@@ -1782,20 +1806,22 @@ class BoiPokaAiRepository(
                 )
             }
             DualProviderLane.GEMINI -> {
-                val gemKey = store?.getDecryptedGeminiKey().orEmpty()
+                val pool = currentGeminiKeyPoolOrNull()
                 val allowBuiltIn = cfg?.autoFallbackToBuiltIn ?: true
-                if (gemKey.isNotBlank()) {
+                if (pool != null) {
                     try {
-                        ByokRestClient.generateWithGoogleGemini(
-                            apiKey = gemKey,
-                            modelId = cfg?.geminiModelId ?: ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL,
-                            systemInstruction = systemInstruction,
-                            prompt = prompt,
-                            temperature = temperature,
-                            maxOutputTokens = maxOutputTokens,
-                            disableThinking = disableThinking,
-                            expectJson = expectJson
-                        )
+                        pool.executeWithRotation { apiKey, _ ->
+                            ByokRestClient.generateWithGoogleGemini(
+                                apiKey = apiKey,
+                                modelId = cfg?.geminiModelId ?: ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL,
+                                systemInstruction = systemInstruction,
+                                prompt = prompt,
+                                temperature = temperature,
+                                maxOutputTokens = maxOutputTokens,
+                                disableThinking = disableThinking,
+                                expectJson = expectJson
+                            )
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -2853,6 +2879,98 @@ class BoiPokaAiRepository(
     }
 
     /**
+     * Multi-page smart batch translation on a designated [DualProviderLane] (`GEMINI` or `OPENROUTER`)
+     * so parallel workers translate 2–3 short consecutive pages in ONE API call (2–3x faster + lower RPM).
+     * Throws [BatchParseFallbackException] if any `<<<PAGE_N>>>` delimiter is missing or blank.
+     */
+    suspend fun translateBatchedPagesForBanglaBookPdfOnLane(
+        lane: DualProviderLane,
+        pages: List<BanglaPdfBatchPageInput>,
+        bookTitle: String,
+        tone: String = "literary",
+        sourceLanguage: String = "en",
+        targetLanguage: String = "bn",
+        glossaryMatches: List<GlossaryEntity> = emptyList(),
+        openRouterModelOverride: String? = null
+    ): Map<Int, String> {
+        require(pages.isNotEmpty()) { "Batch is empty." }
+        val sourceCanon = LanguageRegistry.canonicalize(sourceLanguage)
+        val targetCanon = LanguageRegistry.canonicalize(targetLanguage)
+        val sourceLabel = if (sourceCanon == LanguageRegistry.AUTO) {
+            "Auto-detected source language"
+        } else {
+            LanguageRegistry.displayName(sourceCanon, includeNative = true)
+        }
+        val targetLabel = LanguageRegistry.displayName(targetCanon, includeNative = true)
+        val toneDirective = buildBookPdfToneDirective(tone, targetCanon)
+        val dynamicSystemPrompt = buildBookGradeSystemPrompt(sourceCanon, targetCanon)
+        val glossarySection = buildGlossaryPromptBlock(glossaryMatches)
+        val orOpts = openRouterModelOverride?.takeIf { it.isNotBlank() }?.let {
+            SummaryCallOptions(modelSlug = it, cacheStaticPrefix = true, fastThinking = true)
+        }
+
+        val pagesPayload = buildString {
+            pages.forEach { item ->
+                val pNum = item.pageZero + 1
+                appendLine("<<<PAGE_$pNum>>>")
+                appendLine(item.sourceText.trim())
+                appendLine("<<<END_PAGE_$pNum>>>")
+                appendLine()
+            }
+        }.trim()
+
+        val pageRangeLabel = if (pages.size == 1) {
+            "Page ${pages.first().pageZero + 1}"
+        } else {
+            "Pages ${pages.first().pageZero + 1}–${pages.last().pageZero + 1}"
+        }
+
+        val prompt = """
+            Book: "$bookTitle" — $pageRangeLabel (Batched Book-Grade Translation)
+            Source Language: $sourceLabel
+            Target Language: $targetLabel (STRICTLY write ALL translated pages in $targetLabel)
+            Style: $toneDirective
+            $glossarySection
+            Strict Book-Grade Multi-Page Requirements:
+            1. Translate EVERY sentence and paragraph inside each <<<PAGE_N>>> ... <<<END_PAGE_N>>> block completely into publication-quality $targetLabel. Do NOT omit, merge, or summarize any page.
+            2. Keep natural $targetLabel sentence structure and idioms with smooth continuity across consecutive pages.
+            3. Preserve exact paragraph breaks, headings, dialogue quotes, lists, dates, and numbers.
+            4. CRITICAL FORMAT: Wrap each translated page with the EXACT SAME markers:
+               <<<PAGE_N>>>
+               [pure $targetLabel translation of page N — no markdown ** or ##, no extra headers]
+               <<<END_PAGE_N>>>
+               Output ONLY the marked page blocks and nothing else.
+
+            Source Pages:
+            $pagesPayload
+        """.trimIndent()
+
+        val rawText = executeOnDualLane(
+            lane = lane,
+            systemInstruction = dynamicSystemPrompt,
+            prompt = prompt,
+            temperature = 0.28f,
+            maxOutputTokens = 8192,
+            disableThinking = true,
+            openRouterOptions = orOpts
+        )
+        val expectedOneBased = pages.map { it.pageZero + 1 }
+        val parsedOneBased = parseBatchedPagesResponse(rawText, expectedOneBased)
+            ?: throw BatchParseFallbackException("Batch markers incomplete for $pageRangeLabel on ${lane.name}.")
+
+        val cleanedByZero = LinkedHashMap<Int, String>(pages.size)
+        for (item in pages) {
+            val rawPage = parsedOneBased[item.pageZero + 1].orEmpty()
+            val cleaned = cleanBookGradeBanglaProse(rawPage)
+            if (cleaned.isBlank()) {
+                throw BatchParseFallbackException("Empty cleaned translation in batch for page ${item.pageZero + 1}.")
+            }
+            cleanedByZero[item.pageZero] = cleaned
+        }
+        return cleanedByZero
+    }
+
+    /**
      * Strictly Gemini Multimodal Vision OCR fallback for scanned / image-based PDF pages
      * when on-device ML Kit OCR returns empty or low-confidence text (e.g. non-Latin scripts or degraded scans).
      * Never routes OCR to OpenRouter.
@@ -2878,21 +2996,23 @@ class BoiPokaAiRepository(
         """.trimIndent()
 
         return try {
-            val gemKey = byokStore?.getDecryptedGeminiKey().orEmpty()
+            val pool = currentGeminiKeyPoolOrNull()
             val cfg = byokStore?.currentConfig()
-            val raw = if (gemKey.isNotBlank()) {
+            val raw = if (pool != null) {
                 val b64 = encodeBitmapToJpegBase64(scaled, quality = 82)
                 try {
-                    ByokRestClient.generateWithGoogleGemini(
-                        apiKey = gemKey,
-                        modelId = cfg?.geminiModelId ?: ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL,
-                        systemInstruction = sys,
-                        prompt = prompt,
-                        temperature = 0.1f,
-                        maxOutputTokens = 4096,
-                        disableThinking = true,
-                        imageJpegBase64 = b64
-                    )
+                    pool.executeWithRotation { apiKey, _ ->
+                        ByokRestClient.generateWithGoogleGemini(
+                            apiKey = apiKey,
+                            modelId = cfg?.geminiModelId ?: ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL,
+                            systemInstruction = sys,
+                            prompt = prompt,
+                            temperature = 0.1f,
+                            maxOutputTokens = 4096,
+                            disableThinking = true,
+                            imageJpegBase64 = b64
+                        )
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {

@@ -2,14 +2,19 @@ package com.example
 
 import com.example.data.ai.AiProviderMode
 import com.example.data.ai.ByokApiException
+import com.example.data.ai.ByokProviderStore
 import com.example.data.ai.ByokRestClient
 import com.example.data.ai.DualApiOrchestrator
 import com.example.data.ai.DualIndexedTask
 import com.example.data.ai.DualProviderLane
 import com.example.data.ai.DualRoutingPolicy
+import com.example.data.ai.GeminiKeyPool
 import com.example.data.ai.OpenRouterModelTier
+import com.example.data.pdf.BanglaPdfConversionEngine
 import com.example.data.summary.FullBookSummaryEngine
 import com.example.data.summary.ModelPricing
+import androidx.test.core.app.ApplicationProvider
+import android.content.Context
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -232,6 +237,125 @@ class DualApiOrchestratorTest {
         assertEquals(
             listOf("CACHED_0", "FRESH_1", "CACHED_2", "FRESH_3", "FRESH_4", "CACHED_5", "FRESH_6", "CACHED_7"),
             out
+        )
+    }
+
+    @Test
+    fun byokProviderStore_storesFourGeminiKeysAcrossSlots_deduplicatesAndClearsIndependently() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val store = ByokProviderStore(ctx)
+        store.clearAllKeysAndReset()
+
+        store.saveGeminiApiKeyAtSlot(0, "AIzaKeyOne00001111")
+        store.saveGeminiApiKeyAtSlot(1, "AIzaKeyTwo00002222")
+        store.saveGeminiApiKeyAtSlot(2, "AIzaKeyThree003333")
+        store.saveGeminiApiKeyAtSlot(3, "AIzaKeyFour0004444")
+
+        val cfg = store.currentConfig()
+        assertTrue(cfg.hasGeminiKey)
+        assertEquals(4, cfg.geminiKeyCount)
+        assertEquals(4, store.getDecryptedGeminiKeys().size)
+        assertEquals("4× Gemini Turbo", cfg.activeBadgeLabel)
+
+        // Duplicate key in slot 2 is deduplicated in getDecryptedGeminiKeys()
+        store.saveGeminiApiKeyAtSlot(2, "AIzaKeyOne00001111")
+        assertEquals(3, store.getDecryptedGeminiKeys().size)
+
+        // Clearing slot 1 preserves remaining keys
+        store.clearGeminiApiKeyAtSlot(1)
+        val remaining = store.getDecryptedGeminiKeys()
+        assertEquals(listOf("AIzaKeyOne00001111", "AIzaKeyFour0004444"), remaining)
+
+        store.clearAllKeysAndReset()
+    }
+
+    @Test
+    fun geminiKeyPool_rotatesAcrossFourKeys_coolsDown429KeyAndDisables401Key() = runBlocking {
+        var nowMs = 10_000L
+        val pool = GeminiKeyPool(
+            keys = listOf("K1", "K2", "K3", "K4"),
+            keyCooldownMs = 15_000L,
+            clockMs = { nowMs }
+        )
+        assertEquals(4, pool.size)
+
+        val picked = (0 until 4).map {
+            pool.executeWithRotation { apiKey, _ -> apiKey }
+        }
+        assertEquals(setOf("K1", "K2", "K3", "K4"), picked.toSet())
+
+        // Key K1 (slot 0) hits 429 -> cooled down; K2 (slot 1) returns 401 -> disabled; call succeeds on K3/K4
+        val rotatedEvents = mutableListOf<Pair<Int, Int>>()
+        val winner = pool.executeWithRotation(
+            onKeyRotated = { from, to, _ -> rotatedEvents.add(from to to) }
+        ) { apiKey, _ ->
+            when (apiKey) {
+                "K1" -> throw ByokApiException(429, AiProviderMode.GOOGLE_GEMINI, "HTTP 429 quota")
+                "K2" -> throw ByokApiException(401, AiProviderMode.GOOGLE_GEMINI, "HTTP 401 invalid api key")
+                else -> "OK_$apiKey"
+            }
+        }
+        assertTrue(winner == "OK_K3" || winner == "OK_K4")
+        assertTrue(pool.isSlotCoolingDown(0))
+        assertTrue(pool.isSlotDisabled(1))
+        assertTrue(rotatedEvents.isNotEmpty())
+
+        // Next call while K1 is cooling down & K2 is disabled must go straight to K3 or K4
+        val nextKey = pool.executeWithRotation { apiKey, _ -> apiKey }
+        assertTrue(nextKey == "K3" || nextKey == "K4")
+
+        // After cooldown expires, K1 becomes eligible again (while K2 stays disabled)
+        nowMs += 20_000L
+        assertFalse(pool.isSlotCoolingDown(0))
+        assertTrue(pool.isSlotDisabled(1))
+    }
+
+    @Test
+    fun pdfConverter_parallelSmartBatching_andMultiKeyPolicyRouting() {
+        val pending = listOf(
+            DualIndexedTask(0, "Short page zero content here."),
+            DualIndexedTask(1, "Short page one content here."),
+            DualIndexedTask(2, "Short page two content here."),
+            DualIndexedTask(3, "Short page three content here."),
+            DualIndexedTask(5, "Non-consecutive page five content."), // gap at page 4
+            DualIndexedTask(6, "A".repeat(2_200)) // long page > 1,550 chars
+        )
+        val units = BanglaPdfConversionEngine.groupPendingPagesIntoParallelUnits(pending)
+        assertEquals(4, units.size)
+        assertEquals(listOf(0, 1, 2), units[0].map { it.pageZero })
+        assertEquals(listOf(3), units[1].map { it.pageZero })
+        assertEquals(listOf(5), units[2].map { it.pageZero })
+        assertEquals(listOf(6), units[3].map { it.pageZero })
+
+        // Routing policy: 4 Gemini keys + OpenRouter FREE -> GEMINI_PRIMARY_WITH_FALLBACK (avoids :free bottleneck)
+        assertEquals(
+            DualRoutingPolicy.GEMINI_PRIMARY_WITH_FALLBACK,
+            BanglaPdfConversionEngine.resolvePdfParallelPolicy(
+                geminiKeyCount = 4,
+                openRouterAvailable = true,
+                openRouterTier = OpenRouterModelTier.FREE,
+                targetCanon = "bn"
+            )
+        )
+        // 4 Gemini keys + OpenRouter PAID -> SPLIT_BOTH (all lanes run together)
+        assertEquals(
+            DualRoutingPolicy.SPLIT_BOTH,
+            BanglaPdfConversionEngine.resolvePdfParallelPolicy(
+                geminiKeyCount = 4,
+                openRouterAvailable = true,
+                openRouterTier = OpenRouterModelTier.PAID,
+                targetCanon = "bn"
+            )
+        )
+        // 4 Gemini keys only -> GEMINI_ONLY
+        assertEquals(
+            DualRoutingPolicy.GEMINI_ONLY,
+            BanglaPdfConversionEngine.resolvePdfParallelPolicy(
+                geminiKeyCount = 4,
+                openRouterAvailable = false,
+                openRouterTier = OpenRouterModelTier.FREE,
+                targetCanon = "bn"
+            )
         )
     }
 }

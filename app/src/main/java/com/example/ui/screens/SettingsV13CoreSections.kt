@@ -427,6 +427,8 @@ internal fun AiTranslationSectionContent(
         onSelectMode = viewModel::setByokProviderMode,
         onSaveGeminiKey = { viewModel.saveByokGeminiKey(it) },
         onClearGeminiKey = viewModel::clearByokGeminiKey,
+        onSaveGeminiKeyAtSlot = { slot, key -> viewModel.saveByokGeminiKeyAtSlot(slot, key) },
+        onClearGeminiKeyAtSlot = viewModel::clearByokGeminiKeyAtSlot,
         onSelectGeminiModel = viewModel::setByokGeminiModel,
         onSaveOpenRouterKey = { viewModel.saveByokOpenRouterKey(it) },
         onClearOpenRouterKey = viewModel::clearByokOpenRouterKey,

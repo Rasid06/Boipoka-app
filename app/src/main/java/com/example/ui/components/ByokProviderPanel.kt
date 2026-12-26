@@ -99,6 +99,8 @@ fun ByokProviderConfigPanel(
     modelsStatusMessage: String? = null,
     onRefreshLiveModels: ((mode: AiProviderMode, candidateKey: String) -> Unit)? = null,
     builtInAiAvailabilityOverride: BuiltInAiAvailability? = null,
+    onSaveGeminiKeyAtSlot: ((slotIndex: Int, key: String) -> Unit)? = null,
+    onClearGeminiKeyAtSlot: ((slotIndex: Int) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val uriHandler = LocalUriHandler.current
@@ -106,6 +108,11 @@ fun ByokProviderConfigPanel(
     val builtInAvailability = builtInAiAvailabilityOverride ?: observedAvailability
 
     var geminiKeyDraft by remember { mutableStateOf("") }
+    var selectedGeminiSlot by remember {
+        mutableStateOf(
+            config.geminiKeySlots.indexOfFirst { it.isBlank() }.takeIf { it >= 0 } ?: 0
+        )
+    }
     var openRouterKeyDraft by remember { mutableStateOf("") }
     var showKeyText by remember { mutableStateOf(false) }
     val activeModelForMode = when (config.mode) {
@@ -292,15 +299,21 @@ fun ByokProviderConfigPanel(
                                         text = mode.titleBn,
                                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
                                     if (mode != AiProviderMode.BUILT_IN && hasSavedKeyForMode) {
+                                        val pillLabel = if (mode == AiProviderMode.GOOGLE_GEMINI && config.geminiKeyCount >= 2) {
+                                            "${config.geminiKeyCount} Keys ✓"
+                                        } else {
+                                            "Key ✓"
+                                        }
                                         Surface(
                                             color = MasteryEmerald.copy(alpha = 0.16f),
                                             shape = RoundedCornerShape(999.dp)
                                         ) {
                                             Text(
-                                                text = "Key ✓",
+                                                text = pillLabel,
                                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                                 color = MasteryEmerald,
                                                 maxLines = 1,
@@ -322,8 +335,16 @@ fun ByokProviderConfigPanel(
                 }
             }
 
-            // Dual-API Parallel Turbo status banner whenever BOTH Gemini & OpenRouter keys are saved!
-            if (config.isDualApiReady) {
+            // Multi-Key / Dual-API Parallel Turbo status banner
+            if (config.geminiKeyCount >= 2 || config.isDualApiReady) {
+                val turboText = when {
+                    config.geminiKeyCount >= 2 && config.hasOpenRouterKey ->
+                        "⚡ ${config.geminiKeyCount}× Gemini + OpenRouter Turbo সক্রিয়: PDF কনভার্টারে ${config.geminiKeyCount * 2}টি Gemini ওয়ার্কার + Smart Batchিং একসাথে চলবে"
+                    config.geminiKeyCount >= 2 ->
+                        "⚡ ${config.geminiKeyCount}× Gemini Multi-Key Turbo সক্রিয়: PDF কনভার্টারে ${config.geminiKeyCount * 2}টি প্যারালাল ওয়ার্কার + Smart Batchিং চলবে"
+                    else ->
+                        "⚡ Dual-API Parallel Turbo সক্রিয়: Gemini + OpenRouter (Free ও Paid) একসাথে দ্রুত সামারি ও PDF কনভার্ট করবে"
+                }
                 Surface(
                     color = MasteryEmerald.copy(alpha = 0.14f),
                     shape = RoundedCornerShape(12.dp),
@@ -344,7 +365,7 @@ fun ByokProviderConfigPanel(
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = "⚡ Dual-API Parallel Turbo সক্রিয়: Gemini + OpenRouter (Free ও Paid) একসাথে ২× দ্রুত সামারি ও PDF কনভার্ট করবে",
+                            text = turboText,
                             style = BanglaCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
                             color = MasteryEmerald
                         )
@@ -385,8 +406,113 @@ fun ByokProviderConfigPanel(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
-                // Encrypted saved status banner
-                if (hasKey) {
+                // Encrypted saved status banner (4-slot parallel pool for Gemini, single key for OpenRouter)
+                if (isGemini) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("byok_gemini_key_pool_section")
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Google Gemini কী পুল (${config.geminiKeyCount}/${ByokProviderStore.MAX_GEMINI_KEYS})",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                            Text(
+                                text = "PDF-এ একসাথে ${maxOf(1, config.geminiKeyCount) * 2}× গতি",
+                                style = BanglaCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
+                                color = MasteryEmerald
+                            )
+                        }
+                        Text(
+                            text = "একসাথে সর্বোচ্চ ৪টি আলাদা Google AI Studio কী যোগ করতে পারবেন — একটিতে 429 এলে বাকিগুলো থেমে থাকবে না।",
+                            style = BanglaCaptionStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        for (slotRow in (0 until ByokProviderStore.MAX_GEMINI_KEYS).chunked(2)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                slotRow.forEach { slotIdx ->
+                                    val slotMasked = config.geminiKeySlots.getOrNull(slotIdx).orEmpty()
+                                    val filled = slotMasked.isNotBlank()
+                                    val isSelectedSlot = selectedGeminiSlot == slotIdx
+                                    Surface(
+                                        onClick = { selectedGeminiSlot = slotIdx },
+                                        shape = RoundedCornerShape(11.dp),
+                                        color = when {
+                                            isSelectedSlot && filled -> MasteryEmerald.copy(alpha = 0.16f)
+                                            isSelectedSlot -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                            filled -> MasteryEmerald.copy(alpha = 0.08f)
+                                            else -> MaterialTheme.colorScheme.surfaceContainerLow
+                                        },
+                                        border = BorderStroke(
+                                            width = if (isSelectedSlot) 1.5.dp else 1.dp,
+                                            color = when {
+                                                isSelectedSlot -> MaterialTheme.colorScheme.primary
+                                                filled -> MasteryEmerald.copy(alpha = 0.35f)
+                                                else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                                            }
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("byok_gemini_slot_$slotIdx")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 8.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Key ${slotIdx + 1}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                    color = if (filled) MasteryEmerald else MaterialTheme.colorScheme.onSurface
+                                                )
+                                                Text(
+                                                    text = if (filled) slotMasked else "খালি (+ যোগ করুন)",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (filled) {
+                                                IconButton(
+                                                    onClick = {
+                                                        if (onClearGeminiKeyAtSlot != null) {
+                                                            onClearGeminiKeyAtSlot(slotIdx)
+                                                        } else {
+                                                            onClearGeminiKey()
+                                                        }
+                                                    },
+                                                    modifier = Modifier
+                                                        .size(28.dp)
+                                                        .testTag("byok_gemini_slot_clear_$slotIdx")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.DeleteOutline,
+                                                        contentDescription = "Delete Gemini key slot ${slotIdx + 1}",
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (hasKey) {
                     Surface(
                         color = MasteryEmerald.copy(alpha = 0.12f),
                         shape = RoundedCornerShape(12.dp),
@@ -416,13 +542,8 @@ fun ByokProviderConfigPanel(
                             )
                             IconButton(
                                 onClick = {
-                                    if (isGemini) {
-                                        geminiKeyDraft = ""
-                                        onClearGeminiKey()
-                                    } else {
-                                        openRouterKeyDraft = ""
-                                        onClearOpenRouterKey()
-                                    }
+                                    openRouterKeyDraft = ""
+                                    onClearOpenRouterKey()
                                 },
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
@@ -441,6 +562,7 @@ fun ByokProviderConfigPanel(
                 }
 
                 // API Key Input Field (Masked)
+                val selectedSlotHasKey = isGemini && config.geminiKeySlots.getOrNull(selectedGeminiSlot).orEmpty().isNotBlank()
                 OutlinedTextField(
                     value = keyDraft,
                     onValueChange = {
@@ -448,10 +570,16 @@ fun ByokProviderConfigPanel(
                     },
                     label = {
                         Text(
-                            text = if (hasKey) {
-                                "নতুন ${if (isGemini) "Gemini" else "OpenRouter"} Key (বদলাতে চাইলে)"
+                            text = if (isGemini) {
+                                if (selectedSlotHasKey) {
+                                    "Gemini Key ${selectedGeminiSlot + 1} (বদলাতে নতুন কী দিন)"
+                                } else {
+                                    "Gemini Key ${selectedGeminiSlot + 1} পেস্ট করুন"
+                                }
+                            } else if (hasKey) {
+                                "নতুন OpenRouter Key (বদলাতে চাইলে)"
                             } else {
-                                "${if (isGemini) "Google Gemini" else "OpenRouter"} API Key পেস্ট করুন"
+                                "OpenRouter API Key পেস্ট করুন"
                             },
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -665,8 +793,17 @@ fun ByokProviderConfigPanel(
                             val trimmed = keyDraft.trim()
                             if (trimmed.isNotEmpty()) {
                                 if (isGemini) {
-                                    onSaveGeminiKey(trimmed)
+                                    if (onSaveGeminiKeyAtSlot != null) {
+                                        onSaveGeminiKeyAtSlot(selectedGeminiSlot, trimmed)
+                                    } else {
+                                        onSaveGeminiKey(trimmed)
+                                    }
                                     geminiKeyDraft = ""
+                                    // Auto-advance to the next empty slot so adding 4 keys back-to-back is effortless
+                                    val nextEmpty = (0 until ByokProviderStore.MAX_GEMINI_KEYS).firstOrNull { idx ->
+                                        idx != selectedGeminiSlot && config.geminiKeySlots.getOrNull(idx).orEmpty().isBlank()
+                                    }
+                                    if (nextEmpty != null) selectedGeminiSlot = nextEmpty
                                 } else {
                                     onSaveOpenRouterKey(trimmed)
                                     openRouterKeyDraft = ""
@@ -841,6 +978,16 @@ fun ByokQuickSetupDialog(
                     },
                     onClearGeminiKey = {
                         store.clearGeminiApiKey()
+                        testResult = null
+                    },
+                    onSaveGeminiKeyAtSlot = { slot, key ->
+                        store.saveGeminiApiKeyAtSlot(slot, key)
+                        store.setProviderMode(AiProviderMode.GOOGLE_GEMINI)
+                        testResult = null
+                        onNotice("✓ Gemini Key ${slot + 1} এনক্রিপ্টেড সেভ হয়েছে (${store.currentConfig().geminiKeyCount}/4 সক্রিয়)")
+                    },
+                    onClearGeminiKeyAtSlot = { slot ->
+                        store.clearGeminiApiKeyAtSlot(slot)
                         testResult = null
                     },
                     onSelectGeminiModel = store::setGeminiModelId,

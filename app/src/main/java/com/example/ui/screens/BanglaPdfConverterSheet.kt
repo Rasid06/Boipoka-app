@@ -1385,7 +1385,10 @@ private fun ConversionStatusCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 if (state.isDualTurboActive) {
-                    ConverterStatChip("⚡ Dual Turbo (Gemini + OR)", MasteryEmerald)
+                    ConverterStatChip(
+                        state.activeProviderBadge.ifBlank { "⚡ Dual Turbo" },
+                        MasteryEmerald
+                    )
                 } else if (state.activeProviderBadge.isNotBlank()) {
                     ConverterStatChip(state.activeProviderBadge, MaterialTheme.colorScheme.primary)
                 }

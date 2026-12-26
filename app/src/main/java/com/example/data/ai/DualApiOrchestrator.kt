@@ -87,8 +87,8 @@ class DualApiOrchestrator(
     val isDualActive: Boolean
         get() = geminiAvailable && openRouterAvailable
 
-    private val geminiSemaphore = Semaphore(geminiMaxConcurrency.coerceIn(1, 6))
-    private val openRouterSemaphore = Semaphore(openRouterMaxConcurrency.coerceIn(1, 6))
+    private val geminiSemaphore = Semaphore(geminiMaxConcurrency.coerceIn(1, 12))
+    private val openRouterSemaphore = Semaphore(openRouterMaxConcurrency.coerceIn(1, 12))
 
     private val inFlightGemini = AtomicInteger(0)
     private val inFlightOpenRouter = AtomicInteger(0)
@@ -472,5 +472,117 @@ class DualApiOrchestrator(
             return msg.contains("timeout") || msg.contains("temporarily") ||
                 msg.contains("overloaded") || msg.contains("unavailable") || msg.contains("empty response")
         }
+    }
+}
+
+/**
+ * Thread-safe multi-key rotation & per-key cooldown pool for user-supplied Google Gemini API keys (up to 4 keys).
+ *
+ * - Distributes concurrent requests across all healthy keys using least-loaded + round-robin selection.
+ * - If key #k hits HTTP `429` / `503` / timeout, puts ONLY key #k into a temporary cooldown and immediately
+ *   rotates the call to the next healthy Gemini key in the pool with zero stall.
+ * - If key #k returns HTTP `401` / `403` (invalid key), disables only key #k for this pool while remaining
+ *   valid keys continue uninterrupted.
+ */
+class GeminiKeyPool(
+    keys: List<String>,
+    private val keyCooldownMs: Long = 15_000L,
+    private val clockMs: () -> Long = System::currentTimeMillis
+) {
+    private val normalizedKeys: List<String> = keys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    private val inFlight = Array(normalizedKeys.size) { AtomicInteger(0) }
+    private val cooldownUntilMs = ConcurrentHashMap<Int, Long>()
+    private val disabledSlots = ConcurrentHashMap.newKeySet<Int>()
+    private val rrCursor = AtomicInteger(0)
+
+    val size: Int get() = normalizedKeys.size
+
+    fun isSlotDisabled(slot: Int): Boolean = slot in disabledSlots
+
+    fun isSlotCoolingDown(slot: Int): Boolean {
+        val until = cooldownUntilMs[slot] ?: return false
+        return clockMs() < until
+    }
+
+    /**
+     * Picks the best available key slot:
+     * 1. Prefers non-disabled, non-cooling-down keys with lowest active in-flight count (round-robin tie-break).
+     * 2. If all non-disabled keys are cooling down, picks the one whose cooldown expires soonest.
+     */
+    internal fun pickNextSlot(excludedSlots: Set<Int> = emptySet()): Int {
+        if (normalizedKeys.isEmpty()) return -1
+        val start = Math.floorMod(rrCursor.getAndIncrement(), normalizedKeys.size)
+        var bestHealthy = -1
+        var bestHealthyLoad = Int.MAX_VALUE
+        var bestCooling = -1
+        var earliestCooldownEnd = Long.MAX_VALUE
+
+        for (offset in normalizedKeys.indices) {
+            val idx = (start + offset) % normalizedKeys.size
+            if (idx in excludedSlots || idx in disabledSlots) continue
+            val cooling = isSlotCoolingDown(idx)
+            if (!cooling) {
+                val load = inFlight[idx].get()
+                if (load < bestHealthyLoad) {
+                    bestHealthyLoad = load
+                    bestHealthy = idx
+                }
+            } else {
+                val endAt = cooldownUntilMs[idx] ?: Long.MAX_VALUE
+                if (endAt < earliestCooldownEnd) {
+                    earliestCooldownEnd = endAt
+                    bestCooling = idx
+                }
+            }
+        }
+        return if (bestHealthy >= 0) bestHealthy else bestCooling
+    }
+
+    /**
+     * Runs [block] using the best key in the pool, automatically rotating to another healthy Gemini key
+     * in the pool on `429`, `503`, timeout, or single-key `401/403` before failing outward.
+     */
+    suspend fun <R> executeWithRotation(
+        onKeyRotated: (fromSlot: Int, toSlot: Int, error: Throwable) -> Unit = { _, _, _ -> },
+        block: suspend (apiKey: String, slotIndex: Int) -> R
+    ): R {
+        require(normalizedKeys.isNotEmpty()) { "GeminiKeyPool has no API keys configured." }
+        val triedThisCall = mutableSetOf<Int>()
+        var lastError: Throwable? = null
+        var prevSlot = -1
+
+        while (triedThisCall.size < normalizedKeys.size) {
+            currentCoroutineContext().ensureActive()
+            val slot = pickNextSlot(excludedSlots = triedThisCall)
+            if (slot < 0) break
+            if (prevSlot >= 0 && lastError != null) {
+                onKeyRotated(prevSlot, slot, lastError)
+            }
+            triedThisCall.add(slot)
+            prevSlot = slot
+
+            inFlight[slot].incrementAndGet()
+            try {
+                val result = block(normalizedKeys[slot], slot)
+                cooldownUntilMs.remove(slot)
+                return result
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                lastError = e
+                if (DualApiOrchestrator.isPermanentAuthOrCreditError(e)) {
+                    disabledSlots.add(slot)
+                    continue
+                }
+                if (DualApiOrchestrator.isRateLimitOrServerBusy(e)) {
+                    cooldownUntilMs[slot] = clockMs() + keyCooldownMs
+                    continue
+                }
+                throw e
+            } finally {
+                inFlight[slot].decrementAndGet()
+            }
+        }
+        throw lastError ?: IllegalStateException("All ${normalizedKeys.size} Gemini API keys in pool failed or hit rate limit.")
     }
 }

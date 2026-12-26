@@ -1047,21 +1047,34 @@ class LibraryViewModel(
     }
 
     fun saveByokGeminiKey(rawKey: String, activateImmediately: Boolean = true) {
+        saveByokGeminiKeyAtSlot(0, rawKey, activateImmediately)
+    }
+
+    fun saveByokGeminiKeyAtSlot(slotIndex: Int, rawKey: String, activateImmediately: Boolean = true) {
         val store = aiRepository.byokStore ?: return
         val trimmed = rawKey.trim()
         if (trimmed.isEmpty()) return
-        store.saveGeminiApiKey(trimmed)
+        store.saveGeminiApiKeyAtSlot(slotIndex, trimmed)
         if (activateImmediately) {
             store.setProviderMode(AiProviderMode.GOOGLE_GEMINI)
         }
         _byokTestResult.value = null
-        _statusMessage.value = "✓ Google Gemini API Key ফোনে এনক্রিপ্টেড সেভ হয়েছে"
+        val count = store.currentConfig().geminiKeyCount
+        _statusMessage.value = "✓ Gemini Key ${slotIndex + 1} ফোনে এনক্রিপ্টেড সেভ হয়েছে ($count/4 কী সক্রিয়)"
     }
 
     fun clearByokGeminiKey() {
         aiRepository.byokStore?.clearGeminiApiKey()
         _byokTestResult.value = null
-        _statusMessage.value = "Google Gemini API Key মুছে ফেলা হয়েছে"
+        _statusMessage.value = "সব Google Gemini API Key মুছে ফেলা হয়েছে"
+    }
+
+    fun clearByokGeminiKeyAtSlot(slotIndex: Int) {
+        val store = aiRepository.byokStore ?: return
+        store.clearGeminiApiKeyAtSlot(slotIndex)
+        _byokTestResult.value = null
+        val remaining = store.currentConfig().geminiKeyCount
+        _statusMessage.value = "Gemini Key ${slotIndex + 1} মুছে ফেলা হয়েছে ($remaining/4 কী সক্রিয়)"
     }
 
     fun setByokGeminiModel(modelId: String) {
