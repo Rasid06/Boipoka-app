@@ -2064,7 +2064,8 @@ class BoiPokaAiRepository(
             geminiAvailable = gemAvail,
             openRouterAvailable = orAvail,
             geminiMaxConcurrency = gemConcurrency,
-            openRouterMaxConcurrency = orConcurrency
+            openRouterMaxConcurrency = orConcurrency,
+            perAttemptTimeoutMs = 45_000L
         )
     }
 
@@ -2080,7 +2081,9 @@ class BoiPokaAiRepository(
         maxOutputTokens: Int = 8192,
         disableThinking: Boolean = true,
         expectJson: Boolean = false,
-        openRouterOptions: SummaryCallOptions? = null
+        openRouterOptions: SummaryCallOptions? = null,
+        preferLiteFirst: Boolean = false,
+        allowBuiltInFallbackOverride: Boolean? = null
     ): String {
         val startMs = System.currentTimeMillis()
         val store = byokStore
@@ -2106,11 +2109,16 @@ class BoiPokaAiRepository(
             }
             DualProviderLane.GEMINI -> {
                 val pool = currentGeminiKeyPoolOrNull()
-                val allowBuiltIn = cfg?.autoFallbackToBuiltIn ?: true
+                val allowBuiltIn = allowBuiltInFallbackOverride ?: (cfg?.autoFallbackToBuiltIn ?: true)
                 if (pool != null) {
-                    val modelLadder = resolveGeminiFreeModelLadder(
+                    val baseLadder = resolveGeminiFreeModelLadder(
                         cfg?.geminiModelId ?: ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL
                     )
+                    val modelLadder = if (preferLiteFirst) {
+                        (listOf(AiModelConstants.BYOK_FREE_FLASH_LITE) + baseLadder).distinctBy { it.lowercase() }
+                    } else {
+                        baseLadder
+                    }
                     try {
                         pool.executeWithModelLadder(models = modelLadder) { apiKey, _, modelId ->
                             ByokRestClient.generateWithGoogleGemini(
@@ -3604,15 +3612,19 @@ class BoiPokaAiRepository(
         """.trimIndent()
 
         return try {
-            val raw = executeOnDualLane(
-                lane = DualProviderLane.GEMINI,
-                systemInstruction = sys,
-                prompt = prompt,
-                temperature = 0.15f,
-                maxOutputTokens = 1536,
-                disableThinking = true,
-                expectJson = true
-            )
+            val raw = kotlinx.coroutines.withTimeoutOrNull(9_000L) {
+                executeOnDualLane(
+                    lane = DualProviderLane.GEMINI,
+                    systemInstruction = sys,
+                    prompt = prompt,
+                    temperature = 0.15f,
+                    maxOutputTokens = 1024,
+                    disableThinking = true,
+                    expectJson = true,
+                    preferLiteFirst = true,
+                    allowBuiltInFallbackOverride = false
+                )
+            } ?: return emptyList()
             val json = JSONObject(extractCleanJsonObject(raw))
             val arr = json.optJSONArray("terms") ?: return emptyList()
             val out = mutableListOf<GlossaryEntity>()

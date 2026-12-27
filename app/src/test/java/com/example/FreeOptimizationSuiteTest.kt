@@ -10,6 +10,7 @@ import com.example.data.ai.GeminiKeyPool
 import com.example.data.language.OfflineDictionary
 import com.example.data.local.BoiPokaDatabase
 import com.example.data.local.PageAiCacheEntity
+import com.example.data.pdf.BanglaPdfConversionEngine
 import com.example.data.pdf.PdfTranslationQualityGuard
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -164,5 +165,12 @@ class FreeOptimizationSuiteTest {
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun pdfConverter_resolveStreamingBatchLimits_usesFast2PageBatchesForMultiKey() {
+        assertEquals(2 to 3_600, BanglaPdfConversionEngine.resolveStreamingBatchLimits(4))
+        assertEquals(2 to 3_600, BanglaPdfConversionEngine.resolveStreamingBatchLimits(2))
+        assertEquals(3 to 4_800, BanglaPdfConversionEngine.resolveStreamingBatchLimits(1))
     }
 }

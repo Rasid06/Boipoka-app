@@ -718,12 +718,14 @@ class BanglaPdfConversionEngine(
                         it.copy(statusDetail = "চরিত্র ও নামের বানান ঠিক রাখতে গ্লসারি লক তৈরি হচ্ছে...")
                     }
                     val openingSample = primedAiPages.joinToString("\n\n") { it.payload }
-                    val autoTerms = aiRepository.extractQuickBookGlossary(
-                        openingPagesText = openingSample,
-                        bookId = config.book.id,
-                        sourceLanguage = sourceCanon,
-                        targetLanguage = targetCanon
-                    )
+                    val autoTerms = withTimeoutOrNull(10_000L) {
+                        aiRepository.extractQuickBookGlossary(
+                            openingPagesText = openingSample,
+                            bookId = config.book.id,
+                            sourceLanguage = sourceCanon,
+                            targetLanguage = targetCanon
+                        )
+                    }.orEmpty()
                     if (autoTerms.isNotEmpty()) {
                         effectiveGlossary = autoTerms
                         effectiveGlossaryHash = PageAiCacheEntity.computeGlossaryHash(config.book.id, targetCanon, effectiveGlossary)
@@ -746,6 +748,12 @@ class BanglaPdfConversionEngine(
                         chunkedLongPages = chunkedCounter.get(),
                         detail = "${resultsByPageZero.size}/$totalJobPages পাতা ক্যাশ থেকে রেডি • স্ট্রিমিং প্যারালাল অনুবাদ শুরু হচ্ছে..."
                     )
+                } else {
+                    _state.update {
+                        it.copy(
+                            statusDetail = "⚡ প্যারালাল অনুবাদ শুরু হয়েছে ($providerBadge) • পাতা ${config.startPageOneBased} অনুবাদ হচ্ছে..."
+                        )
+                    }
                 }
 
                 // Streaming Producer–Consumer Pipeline: extract pages cursorZero..endZero concurrently
@@ -772,11 +780,14 @@ class BanglaPdfConversionEngine(
 
                     try {
                         coroutineScope {
+                            val (maxBatchPages, maxBatchChars) = resolveStreamingBatchLimits(gemKeyCount)
+                            val producerScope = this
                             val producerJob = launch(Dispatchers.IO) {
                                 val batchBuffer = mutableListOf<BanglaPdfBatchPageInput>()
                                 var batchChars = 0
                                 var lastSourceTail = ""
                                 var extractedAiCount = 0
+                                var sentFirstKickoffUnit = false
                                 var midBookGlossaryRefreshed = false
                                 val rollingProperNouns = java.util.concurrent.ConcurrentHashMap<String, Int>()
                                 val recentSampleForGlossary = StringBuilder()
@@ -801,7 +812,7 @@ class BanglaPdfConversionEngine(
                                     )
                                     lastSourceTail = PdfTranslationQualityGuard.extractTrailingSourceContext(task.payload)
 
-                                    // Zero-cost mid-book rolling proper-noun scan: enrich glossary once when >= 5 new recurring names appear
+                                    // Non-blocking mid-book rolling proper-noun scan so page extraction never stalls
                                     if (!midBookGlossaryRefreshed && extractedAiCount >= 4) {
                                         if (recentSampleForGlossary.length < 3_500) {
                                             recentSampleForGlossary.append(task.payload.take(1_200)).append("\n\n")
@@ -818,27 +829,44 @@ class BanglaPdfConversionEngine(
                                         val recurringNew = rollingProperNouns.entries.count { it.value >= 2 }
                                         if (extractedAiCount >= 8 && recurringNew >= 5 && recentSampleForGlossary.length >= 600) {
                                             midBookGlossaryRefreshed = true
-                                            val extraTerms = runCatching {
-                                                aiRepository.extractQuickBookGlossary(
-                                                    openingPagesText = recentSampleForGlossary.toString(),
-                                                    bookId = config.book.id,
-                                                    sourceLanguage = sourceCanon,
-                                                    targetLanguage = targetCanon
-                                                )
-                                            }.getOrDefault(emptyList())
-                                            if (extraTerms.isNotEmpty()) {
-                                                val merged = (currentGlossary + extraTerms)
-                                                    .distinctBy { it.sourceTerm.trim().lowercase() }
-                                                effectiveGlossaryRef.set(merged)
-                                                val mergedHash = PageAiCacheEntity.computeGlossaryHash(
-                                                    config.book.id,
-                                                    targetCanon,
-                                                    merged
-                                                )
-                                                effectiveGlossaryHashRef.set(mergedHash)
-                                                runCatching { extraTerms.forEach { term -> glossaryDao?.upsertGlossary(term) } }
+                                            val sampleSnapshot = recentSampleForGlossary.toString()
+                                            producerScope.launch(Dispatchers.IO) {
+                                                val extraTerms = runCatching {
+                                                    withTimeoutOrNull(8_000L) {
+                                                        aiRepository.extractQuickBookGlossary(
+                                                            openingPagesText = sampleSnapshot,
+                                                            bookId = config.book.id,
+                                                            sourceLanguage = sourceCanon,
+                                                            targetLanguage = targetCanon
+                                                        )
+                                                    }.orEmpty()
+                                                }.getOrDefault(emptyList())
+                                                if (extraTerms.isNotEmpty()) {
+                                                    val latest = effectiveGlossaryRef.get()
+                                                    val merged = (latest + extraTerms)
+                                                        .distinctBy { it.sourceTerm.trim().lowercase() }
+                                                    effectiveGlossaryRef.set(merged)
+                                                    val mergedHash = PageAiCacheEntity.computeGlossaryHash(
+                                                        config.book.id,
+                                                        targetCanon,
+                                                        merged
+                                                    )
+                                                    effectiveGlossaryHashRef.set(mergedHash)
+                                                    runCatching { extraTerms.forEach { term -> glossaryDao?.upsertGlossary(term) } }
+                                                }
                                             }
                                         }
+                                    }
+
+                                    // Fast Kick-Off: dispatch the very first page solo so UI advances to 1/N in seconds
+                                    if (!sentFirstKickoffUnit) {
+                                        sentFirstKickoffUnit = true
+                                        flushBatch()
+                                        val unitIdx = unitSeq.getAndIncrement()
+                                        val singleUnit = listOf(pageInput)
+                                        unitMetaByIndex[unitIdx] = singleUnit
+                                        unitChannel.send(DualIndexedTask(index = unitIdx, payload = singleUnit))
+                                        return
                                     }
 
                                     val len = task.payload.length
@@ -851,17 +879,17 @@ class BanglaPdfConversionEngine(
                                         return
                                     }
                                     val canAppend = batchBuffer.isEmpty() || (
-                                        batchBuffer.size < MAX_PAGES_PER_SMART_BATCH &&
+                                        batchBuffer.size < maxBatchPages &&
                                             task.index == batchBuffer.last().pageZero + 1 &&
-                                            batchChars + len <= SMART_BATCH_COMBINED_MAX_CHARS
+                                            batchChars + len <= maxBatchChars
                                         )
                                     if (!canAppend) {
                                         flushBatch()
                                     }
                                     batchBuffer.add(pageInput)
                                     batchChars += len
-                                    if (batchBuffer.size >= MAX_PAGES_PER_SMART_BATCH ||
-                                        batchChars >= SMART_BATCH_COMBINED_MAX_CHARS
+                                    if (batchBuffer.size >= maxBatchPages ||
+                                        batchChars >= maxBatchChars
                                     ) {
                                         flushBatch()
                                     }
@@ -967,6 +995,13 @@ class BanglaPdfConversionEngine(
                                     }
                                 ) { lane, task ->
                                     val unitPages = task.payload
+                                    if (aiCounter.get() == 0) {
+                                        _state.update {
+                                            it.copy(
+                                                statusDetail = "পাতা ${unitPages.first().pageZero + 1} অনুবাদ হচ্ছে ($providerBadge)..."
+                                            )
+                                        }
+                                    }
                                     val activeGlossarySnapshot = effectiveGlossaryRef.get()
                                     val combinedText = unitPages.joinToString("\n\n") { it.sourceText }
                                     val matchedTerms = matchGlossaryForPage(combinedText, activeGlossarySnapshot)
@@ -2102,6 +2137,19 @@ class BanglaPdfConversionEngine(
         const val MAX_PAGES_PER_SMART_BATCH = 4
         const val SHORT_PAGE_BATCH_MAX_CHARS = 2_600
         const val SMART_BATCH_COMBINED_MAX_CHARS = 6_500
+
+        /**
+         * Adaptive batch limits for streaming parallel PDF conversion:
+         * - Multi-key pools (2–4 keys, 4–8 workers) use compact 2-page / 3,600-char batches
+         *   so every worker returns fast with zero socket timeouts while translating 8–16 pages concurrently.
+         * - Single-key / single-lane mode uses larger 3-page / 4,800-char batches to reduce RPM calls.
+         */
+        internal fun resolveStreamingBatchLimits(geminiKeyCount: Int): Pair<Int, Int> =
+            if (geminiKeyCount >= 2) {
+                2 to 3_600
+            } else {
+                3 to 4_800
+            }
 
         /**
          * Groups consecutive short pending PDF pages (up to [MAX_PAGES_PER_SMART_BATCH] = 3 pages,

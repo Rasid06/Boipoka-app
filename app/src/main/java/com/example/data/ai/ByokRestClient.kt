@@ -2,24 +2,35 @@ package com.example.data.ai
 
 import com.example.data.summary.ModelPricing
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher as OkHttpDispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class ByokTestResult(
     val success: Boolean,
@@ -50,15 +61,21 @@ object ByokRestClient {
     private const val OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
     private const val OPENROUTER_MODELS_LIST_URL = "https://openrouter.ai/api/v1/models"
     private const val CONNECT_TIMEOUT_MS = 15_000
-    private const val READ_TIMEOUT_MS = 55_000
+    private const val READ_TIMEOUT_MS = 35_000
     private const val WRITE_TIMEOUT_MS = 30_000
     private const val MAX_RESPONSE_BYTES = 512 * 1024
     private const val MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
     internal const val MAX_AUDIO_RESPONSE_BYTES = 4 * 1024 * 1024
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    private val modelsRejectingThinkingConfig = ConcurrentHashMap.newKeySet<String>()
 
     private val okHttpClient: OkHttpClient by lazy {
+        val dispatcher = OkHttpDispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 16
+        }
         OkHttpClient.Builder()
+            .dispatcher(dispatcher)
             .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
             .connectTimeout(CONNECT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
             .readTimeout(READ_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
@@ -87,17 +104,95 @@ object ByokRestClient {
         expectJson: Boolean = false,
         imageJpegBase64: String? = null
     ): String = withContext(Dispatchers.IO) {
-        generateWithGoogleGeminiInternal(
-            apiKey = apiKey,
-            modelId = modelId,
-            systemInstruction = systemInstruction,
-            prompt = prompt,
-            temperature = temperature,
-            maxOutputTokens = maxOutputTokens,
-            disableThinking = disableThinking,
-            expectJson = expectJson,
-            imageJpegBase64 = imageJpegBase64,
-            postExecutor = ::executePostJson
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotEmpty()) { "Google Gemini API key is empty." }
+        val migrated = ByokProviderStore.migrateRetiredModelId(modelId, AiProviderMode.GOOGLE_GEMINI)
+        val primaryModel = ByokProviderStore.sanitizeModelId(migrated, ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL)
+            .substringAfterLast('/')
+
+        val modelsToTry = buildList {
+            add(primaryModel)
+            GEMINI_404_FALLBACK_MODELS.forEach { fallback ->
+                if (!fallback.equals(primaryModel, ignoreCase = true)) {
+                    add(fallback)
+                }
+            }
+        }
+
+        val headers = mapOf("x-goog-api-key" to cleanKey)
+        var lastException: ByokApiException? = null
+
+        for ((index, candidateModel) in modelsToTry.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val modelLower = candidateModel.lowercase()
+            val endpoint = URL("$GEMINI_API_BASE$candidateModel:generateContent")
+            val thinkingSpec = if (modelLower in modelsRejectingThinkingConfig) {
+                null
+            } else {
+                resolveGeminiThinkingSpec(candidateModel, disableThinking)
+            }
+            val includeThinkingInitially = thinkingSpec != null
+
+            var payload = buildGeminiGeneratePayload(
+                systemInstruction = systemInstruction,
+                prompt = prompt,
+                temperature = temperature,
+                maxOutputTokens = maxOutputTokens,
+                thinkingSpec = thinkingSpec,
+                expectJson = expectJson,
+                imageJpegBase64 = imageJpegBase64
+            )
+            var (status, body) = executePostJsonCancellable(endpoint, headers, payload.toString(), MAX_RESPONSE_BYTES)
+
+            // If a model rejects thinkingConfig or responseMimeType with HTTP 400, remember & retry cleanly.
+            if (status == 400 && (includeThinkingInitially || expectJson)) {
+                if (includeThinkingInitially) {
+                    modelsRejectingThinkingConfig.add(modelLower)
+                }
+                payload = buildGeminiGeneratePayload(
+                    systemInstruction = systemInstruction,
+                    prompt = prompt,
+                    temperature = temperature,
+                    maxOutputTokens = maxOutputTokens,
+                    thinkingSpec = null,
+                    expectJson = false,
+                    imageJpegBase64 = imageJpegBase64
+                )
+                val retryRes = executePostJsonCancellable(endpoint, headers, payload.toString(), MAX_RESPONSE_BYTES)
+                status = retryRes.first
+                body = retryRes.second
+            }
+
+            if (status in 200..299) {
+                val text = parseGeminiGenerateContentResponse(body)
+                if (text.isBlank()) {
+                    throw ByokApiException(
+                        httpStatusCode = 200,
+                        provider = AiProviderMode.GOOGLE_GEMINI,
+                        message = "Gemini API returned an empty response."
+                    )
+                }
+                return@withContext text
+            }
+
+            val detail = extractApiErrorMessage(body)
+            val apiError = ByokApiException(
+                httpStatusCode = status,
+                provider = AiProviderMode.GOOGLE_GEMINI,
+                message = formatHttpError(AiProviderMode.GOOGLE_GEMINI, status, detail)
+            )
+            lastException = apiError
+
+            if (status == 404 && index < modelsToTry.lastIndex) {
+                continue
+            }
+            throw apiError
+        }
+
+        throw lastException ?: ByokApiException(
+            httpStatusCode = 404,
+            provider = AiProviderMode.GOOGLE_GEMINI,
+            message = formatHttpError(AiProviderMode.GOOGLE_GEMINI, 404, "")
         )
     }
 
@@ -230,8 +325,13 @@ object ByokRestClient {
 
         for ((index, candidateModel) in modelsToTry.withIndex()) {
             currentCoroutineContext().ensureActive()
+            val modelLower = candidateModel.lowercase()
             val endpoint = URL("$GEMINI_API_BASE$candidateModel:streamGenerateContent?alt=sse")
-            val thinkingSpec = resolveGeminiThinkingSpec(candidateModel, disableThinking)
+            val thinkingSpec = if (modelLower in modelsRejectingThinkingConfig) {
+                null
+            } else {
+                resolveGeminiThinkingSpec(candidateModel, disableThinking)
+            }
             val includeThinkingInitially = thinkingSpec != null
 
             var payload = buildGeminiGeneratePayload(
@@ -251,8 +351,9 @@ object ByokRestClient {
                 onDelta = onDelta
             )
 
-            // Retry cleanly without thinkingConfig if the model rejects it with HTTP 400.
+            // Retry cleanly without thinkingConfig if the model rejects it with HTTP 400 and cache preference.
             if (result.statusCode == 400 && includeThinkingInitially && result.text.isEmpty()) {
+                modelsRejectingThinkingConfig.add(modelLower)
                 payload = buildGeminiGeneratePayload(
                     systemInstruction = systemInstruction,
                     prompt = prompt,
@@ -421,7 +522,7 @@ object ByokRestClient {
                 lowReasoning = lowReasoning
             )
 
-            val (status, body) = executePostJson(
+            val (status, body) = executePostJsonCancellable(
                 url = URL(OPENROUTER_API_URL),
                 headers = mapOf(
                     "Authorization" to "Bearer $cleanKey",
@@ -982,31 +1083,81 @@ object ByokRestClient {
         headers.forEach { (k, v) -> reqBuilder.header(k, v) }
 
         val call = okHttpClient.newCall(reqBuilder.build())
-        call.execute().use { response ->
-            val status = response.code
-            val body = response.body
-            if (status !in 200..299 || body == null) {
-                val errText = body?.byteStream()?.let { readBoundedUtf8(it, MAX_RESPONSE_BYTES) }.orEmpty()
-                return SseStreamResult(statusCode = status, text = "", errorBody = errText)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                call.cancel()
             }
-            val acc = StringBuilder()
-            BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val line = reader.readLine() ?: break
-                    val trimmed = line.trim()
-                    if (trimmed.isEmpty() || !trimmed.startsWith("data:")) continue
-                    val payload = trimmed.removePrefix("data:").trim()
-                    if (payload == "[DONE]") break
-                    val delta = lineParser(trimmed)
-                    if (!delta.isNullOrEmpty()) {
-                        acc.append(delta)
-                        onDelta(delta)
+        }
+        try {
+            call.execute().use { response ->
+                val status = response.code
+                val body = response.body
+                if (status !in 200..299 || body == null) {
+                    val errText = body?.byteStream()?.let { readBoundedUtf8(it, MAX_RESPONSE_BYTES) }.orEmpty()
+                    return SseStreamResult(statusCode = status, text = "", errorBody = errText)
+                }
+                val acc = StringBuilder()
+                BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val line = reader.readLine() ?: break
+                        val trimmed = line.trim()
+                        if (trimmed.isEmpty() || !trimmed.startsWith("data:")) continue
+                        val payload = trimmed.removePrefix("data:").trim()
+                        if (payload == "[DONE]") break
+                        val delta = lineParser(trimmed)
+                        if (!delta.isNullOrEmpty()) {
+                            acc.append(delta)
+                            onDelta(delta)
+                        }
+                    }
+                }
+                return SseStreamResult(statusCode = status, text = acc.toString())
+            }
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private suspend fun executePostJsonCancellable(
+        url: URL,
+        headers: Map<String, String>,
+        jsonBody: String,
+        maxResponseBytes: Int = MAX_RESPONSE_BYTES
+    ): Pair<Int, String> = suspendCancellableCoroutine { cont ->
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+
+        val call = okHttpClient.newCall(reqBuilder.build())
+        cont.invokeOnCancellation {
+            call.cancel()
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    response.use { res ->
+                        val status = res.code
+                        val text = res.body?.byteStream()?.let { readBoundedUtf8(it, maxResponseBytes) }.orEmpty()
+                        if (cont.isActive) {
+                            cont.resume(status to text)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(t)
                     }
                 }
             }
-            return SseStreamResult(statusCode = status, text = acc.toString())
-        }
+        })
     }
 
     private fun executeGetJson(
