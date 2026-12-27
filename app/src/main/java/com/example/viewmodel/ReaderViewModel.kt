@@ -213,6 +213,8 @@ class ReaderViewModel(
     val enableAsyncQc: StateFlow<Boolean> = _enableAsyncQc.asStateFlow()
 
     private var lookupJob: Job? = null
+    private var lookupRequestSeq: Long = 0L
+    private var pageTranslateJob: Job? = null
     private var pageNotesJob: Job? = null
     private var persistPageJob: Job? = null
     private var sleepTimerJob: Job? = null
@@ -456,6 +458,7 @@ class ReaderViewModel(
             stopReadAlong()
         }
         _currentPage.value = clamped
+        pageTranslateJob?.cancel()
         _streamingPageTranslation.value = ""
         _translationState.value = AiTaskState.Idle
         _summaryState.value = AiTaskState.Idle
@@ -490,6 +493,7 @@ class ReaderViewModel(
         val clamped = pageIndex.coerceIn(0, (currentBook.totalPages - 1).coerceAtLeast(0))
         if (clamped == _currentPage.value) return
         _currentPage.value = clamped
+        pageTranslateJob?.cancel()
         _streamingPageTranslation.value = ""
         _translationState.value = AiTaskState.Idle
         _summaryState.value = AiTaskState.Idle
@@ -551,8 +555,10 @@ class ReaderViewModel(
     }
 
     fun dismissFloatingLookup() {
+        lookupRequestSeq += 1
         lookupJob?.cancel()
         _streamingLookupText.value = ""
+        _lookupState.value = AiTaskState.Idle
         _showFloatingLookup.value = false
         _activePdfSelection.value = null
     }
@@ -577,6 +583,7 @@ class ReaderViewModel(
     fun setTargetLanguage(langId: String, variant: String = "") {
         _targetLanguage.value = langId
         _targetVariant.value = variant
+        pageTranslateJob?.cancel()
         _streamingPageTranslation.value = ""
         _translationState.value = AiTaskState.Idle
         _summaryState.value = AiTaskState.Idle
@@ -626,6 +633,7 @@ class ReaderViewModel(
     fun selectTone(tone: String) {
         if (tone == _selectedTone.value) return
         _selectedTone.value = tone
+        pageTranslateJob?.cancel()
         _streamingPageTranslation.value = ""
         _translationState.value = AiTaskState.Idle
         viewModelScope.launch { preferencesRepository.setPreferredTone(tone) }
@@ -729,7 +737,8 @@ class ReaderViewModel(
         val sourceTag = effectiveSourceTag
         val glossaryHash = PageAiCacheEntity.computeGlossaryHash(bookId, targetTag, glossaryTerms.value)
 
-        viewModelScope.launch {
+        pageTranslateJob?.cancel()
+        pageTranslateJob = viewModelScope.launch {
             if (!forceRegenerate) {
                 val existing = pageAiCacheDao.getPageCache(bookId, page, targetTag, tone, glossaryHash)
                 if (existing != null && existing.banglaTranslation.isNotBlank()) {
@@ -1082,10 +1091,12 @@ class ReaderViewModel(
         simplify: Boolean = false,
         forceRefresh: Boolean = false
     ) {
-        val trimmed = queryText.trim()
+        val trimmed = PdfBookSession.normalizeLeadingDropCapText(queryText.trim())
         if (trimmed.isBlank()) return
+        val normalizedContext = PdfBookSession.normalizeLeadingDropCapText(contextSnippet.trim())
 
-        // Cancel any previous in-flight lookup and clear stale result so old words never linger
+        // Cancel any previous in-flight lookup and advance sequence token so stale callbacks are ignored
+        val reqId = ++lookupRequestSeq
         lookupJob?.cancel()
         _activeLookup.value = null
         _streamingLookupText.value = ""
@@ -1209,15 +1220,22 @@ class ReaderViewModel(
 
                 val fastResult = aiRepository.lookupWordOrPassage(
                     queryText = trimmed,
-                    contextSentence = contextSnippet.trim(),
+                    contextSentence = normalizedContext,
                     bookTitle = title,
                     sourceLanguage = resolvedSource,
                     targetLanguage = targetTag,
                     profile = _translationProfile.value,
                     simplify = false,
                     aiSpeed = "fast",
-                    forceRefresh = forceRefresh
+                    forceRefresh = forceRefresh,
+                    onStreamPartial = { liveText ->
+                        if (lookupRequestSeq == reqId) {
+                            _streamingLookupText.value = liveText
+                        }
+                    }
                 )
+                if (lookupRequestSeq != reqId) return@launch
+                _streamingLookupText.value = ""
                 fastResult.fold(
                     onSuccess = { res ->
                         val item = LookupCardItem(
@@ -1232,7 +1250,7 @@ class ReaderViewModel(
                             literaryNote = res.literaryNote.ifBlank {
                                 "Fast AI online translation. Switch to Book-Grade AI for deep literary nuance."
                             },
-                            contextSentence = contextSnippet.trim(),
+                            contextSentence = normalizedContext,
                             engineLabel = "Fast AI (Online)",
                             latencyMs = res.latencyMs
                         )
@@ -1246,9 +1264,11 @@ class ReaderViewModel(
                             ttsManager.speakForLanguage(item.translatedText, targetTag, "lk_${item.id}")
                         }
                     },
-                    onFailure = {
+                    onFailure = { err ->
+                        val detail = err.localizedMessage?.takeIf { it.isNotBlank() }
+                            ?: OfflineDictionary.INTERNET_REQUIRED_MESSAGE
                         _lookupState.value = AiTaskState.Error(
-                            "${OfflineDictionary.INTERNET_REQUIRED_MESSAGE} (Settings → AI & Translation থেকে ৩০ MB অফলাইন প্যাক ডাউনলোড করুন।)"
+                            "$detail (অফলাইনে দ্রুত অনুবাদের জন্য Settings → AI & Translation থেকে ৩০ MB প্যাক ডাউনলোড করুন।)"
                         )
                     }
                 )
@@ -1268,7 +1288,7 @@ class ReaderViewModel(
 
             val result = aiRepository.lookupWordOrPassage(
                 queryText = trimmed,
-                contextSentence = contextSnippet.trim(),
+                contextSentence = normalizedContext,
                 bookTitle = title,
                 sourceLanguage = resolvedSource,
                 targetLanguage = targetTag,
@@ -1278,9 +1298,12 @@ class ReaderViewModel(
                 glossaryMatches = matchingGlossary,
                 forceRefresh = forceRefresh,
                 onStreamPartial = { liveText ->
-                    _streamingLookupText.value = liveText
+                    if (lookupRequestSeq == reqId) {
+                        _streamingLookupText.value = liveText
+                    }
                 }
             )
+            if (lookupRequestSeq != reqId) return@launch
 
             result.fold(
                 onSuccess = { res ->

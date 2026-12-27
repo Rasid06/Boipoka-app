@@ -579,10 +579,72 @@ class PdfBookSession(
         }
     }
 
+    internal data class RawWordToken(
+        val text: String,
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float
+    )
+
     companion object {
         private val pdfBoxInitialized = AtomicBoolean(false)
         private val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         internal val WHITESPACE_REGEX = Regex("\\s+")
+        private val LEADING_DROP_CAP_TEXT_REGEX = Regex("(?m)^([B-HJ-Z])\\s+([a-z]{2,}\\b)")
+
+        /**
+         * Joins decorative chapter-opening Drop-Cap initials split by kerning/baseline offsets
+         * (e.g. `"M ariam"` -> `"Mariam"`), while never touching valid words `"A"` or `"I"`.
+         */
+        internal fun normalizeLeadingDropCapText(text: String): String {
+            if (text.length < 4) return text
+            return LEADING_DROP_CAP_TEXT_REGEX.replace(text, "$1$2")
+        }
+
+        /**
+         * Merges Drop-Cap initial glyph tokens (`"M"` + `"ariam"` -> `"Mariam"`, or tall 2-line `"A"` + `"fter"` -> `"After"`)
+         * before word indices and sentence maps are constructed, without merging normal `"A book"` or `"I remember"`.
+         */
+        internal fun mergeDropCapTokens(tokens: List<RawWordToken>): List<RawWordToken> {
+            if (tokens.size < 2) return tokens
+            val merged = ArrayList<RawWordToken>(tokens.size)
+            var i = 0
+            while (i < tokens.size) {
+                val cur = tokens[i]
+                if (i + 1 < tokens.size && cur.text.length == 1 && cur.text[0] in 'A'..'Z') {
+                    val next = tokens[i + 1]
+                    val nextFirst = next.text.firstOrNull()
+                    if (nextFirst != null && nextFirst in 'a'..'z' && next.text.length >= 2) {
+                        val gapX = next.left - cur.right
+                        val curH = (cur.bottom - cur.top).coerceAtLeast(0.004f)
+                        val nextH = (next.bottom - next.top).coerceAtLeast(0.004f)
+                        val verticallyAligned = min(cur.bottom, next.bottom) >= max(cur.top, next.top) - 0.015f ||
+                            abs(cur.top - next.top) <= 0.055f
+                        val horizontallyAdjacent = gapX in -0.025f..0.045f
+                        val ch = cur.text[0]
+                        val isTallDropCapVowel = (ch == 'A' || ch == 'I') && (curH >= nextH * 1.38f)
+                        val isConsonantOrNonWordInitial = ch != 'A' && ch != 'I'
+                        if (verticallyAligned && horizontallyAdjacent && (isConsonantOrNonWordInitial || isTallDropCapVowel)) {
+                            merged.add(
+                                RawWordToken(
+                                    text = cur.text + next.text,
+                                    left = min(cur.left, next.left),
+                                    top = min(cur.top, next.top),
+                                    right = max(cur.right, next.right),
+                                    bottom = max(cur.bottom, next.bottom)
+                                )
+                            )
+                            i += 2
+                            continue
+                        }
+                    }
+                }
+                merged.add(cur)
+                i += 1
+            }
+            return merged
+        }
 
         private fun ensurePdfBoxInit(context: Context) {
             if (pdfBoxInitialized.compareAndSet(false, true)) {
@@ -660,14 +722,21 @@ class PdfBookSession(
 
             stripper.getText(doc)
 
-            val builtWords = ArrayList<PdfWordBox>(rawWords.size)
+            val mergedTokens = mergeDropCapTokens(
+                rawWords.mapNotNull { rw ->
+                    val txt = rw.chars.toString().trim()
+                    if (txt.isEmpty()) null else RawWordToken(txt, rw.left, rw.top, rw.right, rw.bottom)
+                }
+            )
+
+            val builtWords = ArrayList<PdfWordBox>(mergedTokens.size)
             val sentenceBuckets = LinkedHashMap<Int, StringBuilder>()
             var sentenceIdx = 0
             var prevBottom = -1f
             var prevHeight = 0.015f
 
-            rawWords.forEach { rw ->
-                val raw = rw.chars.toString().trim()
+            mergedTokens.forEach { rw ->
+                val raw = rw.text
                 if (raw.isEmpty()) return@forEach
 
                 if (prevBottom > 0f && (rw.top - prevBottom) > max(prevHeight * 2.1f, 0.025f)) {

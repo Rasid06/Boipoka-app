@@ -677,6 +677,7 @@ fun ReaderScreen(
                         lookupState = lookupState,
                         activeLookup = activeLookup,
                         streamingLookupText = streamingLookupText,
+                        loadingStatusHint = viewModel.providerFallbackStatus.collectAsStateWithLifecycle().value.orEmpty(),
                         translationMode = translationMode,
                         bnFontSize = bnFontSize,
                         bnLineHeightMultiplier = bnLineHeightMultiplier,

@@ -69,9 +69,33 @@ object SmartTaskRouter {
         task: SmartTask,
         hasByokGeminiKey: Boolean,
         allowBuiltInFallback: Boolean = true,
-        firebaseAvailable: Boolean = true
+        firebaseAvailable: Boolean = true,
+        preferLiteFirst: Boolean = false,
+        preferredByokModelId: String? = null
     ): List<SmartRoute> {
-        val byok = if (hasByokGeminiKey) BYOK_ROUTES else emptyList()
+        val byok = if (!hasByokGeminiKey) {
+            emptyList()
+        } else {
+            val baseModels = if (preferLiteFirst) {
+                listOf(AiModelConstants.BYOK_FREE_FLASH_LITE, AiModelConstants.BYOK_FREE_FLASH)
+            } else {
+                listOf(AiModelConstants.BYOK_FREE_FLASH, AiModelConstants.BYOK_FREE_FLASH_LITE)
+            }
+            val cleanPreferred = preferredByokModelId
+                ?.trim()
+                ?.substringAfterLast('/')
+                ?.takeIf {
+                    it.isNotEmpty() && !it.equals(AiModelConstants.FIREBASE_HYDROGEN_4, ignoreCase = true)
+                }
+            val orderedModels = if (cleanPreferred != null &&
+                (!preferLiteFirst || !cleanPreferred.equals(AiModelConstants.BYOK_FREE_FLASH, ignoreCase = true))
+            ) {
+                (listOf(cleanPreferred) + baseModels).distinctBy { it.lowercase() }
+            } else {
+                baseModels
+            }
+            orderedModels.map { SmartRoute(SmartProvider.GOOGLE_AI_STUDIO_BYOK, it) }
+        }
         return when (task) {
             SmartTask.SUMMARY -> buildList {
                 if (firebaseAvailable) add(FIREBASE_ROUTE)

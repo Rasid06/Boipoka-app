@@ -6,12 +6,17 @@ import com.example.data.ai.AiModelConstants
 import com.example.data.ai.AiProviderMode
 import com.example.data.ai.BoiPokaAiRepository
 import com.example.data.ai.ByokApiException
+import com.example.data.ai.ByokRestClient
 import com.example.data.ai.GeminiKeyPool
+import com.example.data.ai.SmartTask
+import com.example.data.ai.SmartTaskRouter
 import com.example.data.language.OfflineDictionary
 import com.example.data.local.BoiPokaDatabase
 import com.example.data.local.PageAiCacheEntity
 import com.example.data.pdf.BanglaPdfConversionEngine
+import com.example.data.pdf.PdfBookSession
 import com.example.data.pdf.PdfTranslationQualityGuard
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -172,5 +177,144 @@ class FreeOptimizationSuiteTest {
         assertEquals(2 to 3_600, BanglaPdfConversionEngine.resolveStreamingBatchLimits(4))
         assertEquals(2 to 3_600, BanglaPdfConversionEngine.resolveStreamingBatchLimits(2))
         assertEquals(3 to 4_800, BanglaPdfConversionEngine.resolveStreamingBatchLimits(1))
+    }
+
+    @Test
+    fun geminiKeyPool_timeoutSkips4KeyMultiplication_while429StillRotatesAllKeys() = runTest {
+        val pool = GeminiKeyPool(keys = listOf("k0", "k1", "k2", "k3"))
+
+        // 1. With rotateOnTimeoutOrServerError = false, a SocketTimeoutException fails fast after 1 attempt
+        var timeoutCalls = 0
+        try {
+            pool.executeWithRotation(rotateOnTimeoutOrServerError = false) { _, _ ->
+                timeoutCalls += 1
+                throw SocketTimeoutException("Model hung")
+            }
+        } catch (_: SocketTimeoutException) {
+            // expected
+        }
+        assertEquals(1, timeoutCalls)
+
+        // 2. HTTP 429 still rotates across all 4 keys to utilize remaining key quotas
+        var rateLimitCalls = 0
+        val ok = pool.executeWithRotation(rotateOnTimeoutOrServerError = false) { _, slot ->
+            rateLimitCalls += 1
+            if (rateLimitCalls < 4) {
+                throw ByokApiException(429, AiProviderMode.GOOGLE_GEMINI, "Quota hit on $slot")
+            }
+            "recovered_on_4th_key"
+        }
+        assertEquals(4, rateLimitCalls)
+        assertEquals("recovered_on_4th_key", ok)
+
+        // 3. In executeWithModelLadder, a model timeout on Flash jumps IMMEDIATELY to Flash-Lite on attempt #2
+        val ladderPool = GeminiKeyPool(keys = listOf("k0", "k1", "k2", "k3"))
+        val ladderCalls = mutableListOf<String>()
+        val ladderRes = ladderPool.executeWithModelLadder(
+            models = listOf(AiModelConstants.BYOK_FREE_FLASH, AiModelConstants.BYOK_FREE_FLASH_LITE)
+        ) { _, _, modelId ->
+            ladderCalls += modelId
+            if (modelId == AiModelConstants.BYOK_FREE_FLASH) {
+                throw SocketTimeoutException("Flash stalled")
+            }
+            "fast_lite_ok"
+        }
+        assertEquals(
+            listOf(AiModelConstants.BYOK_FREE_FLASH, AiModelConstants.BYOK_FREE_FLASH_LITE),
+            ladderCalls
+        )
+        assertEquals("fast_lite_ok", ladderRes)
+    }
+
+    @Test
+    fun smartTaskRouter_respectsPreferLiteCustomModel_andSlowModelMemory() = runTest {
+        ByokRestClient.clearAllSlowModelMarksForTest()
+        try {
+            val fastPipeline = SmartTaskRouter.resolveFreePipeline(
+                task = SmartTask.TRANSLATION,
+                hasByokGeminiKey = true,
+                preferLiteFirst = true
+            )
+            assertEquals(AiModelConstants.BYOK_FREE_FLASH_LITE, fastPipeline.first().modelId)
+
+            val customPipeline = SmartTaskRouter.resolveFreePipeline(
+                task = SmartTask.TRANSLATION,
+                hasByokGeminiKey = true,
+                preferredByokModelId = "gemini-3.5-flash"
+            )
+            assertEquals("gemini-3.5-flash", customPipeline.first().modelId)
+            assertTrue(customPipeline.any { it.modelId == AiModelConstants.BYOK_FREE_FLASH_LITE })
+
+            // Test Key marks slow/timed-out primary model so the next lookup/test skips it in 0ms
+            val firstProbeCalls = mutableListOf<String>()
+            val firstRes = ByokRestClient.testGoogleKeyOnFreeModels { modelId ->
+                firstProbeCalls += modelId
+                if (modelId == AiModelConstants.BYOK_FREE_FLASH) {
+                    throw SocketTimeoutException("35s stall")
+                }
+                "OK"
+            }
+            assertTrue(firstRes.success)
+            assertEquals(
+                listOf(AiModelConstants.BYOK_FREE_FLASH, AiModelConstants.BYOK_FREE_FLASH_LITE),
+                firstProbeCalls
+            )
+            assertTrue(ByokRestClient.isModelTemporarilySlow(AiModelConstants.BYOK_FREE_FLASH))
+
+            // Reader pipeline consults isModelTemporarilySlow and skips stalled Flash in 0ms
+            val readerCalls = mutableListOf<String>()
+            val readerPipeline = SmartTaskRouter.resolveFreePipeline(
+                task = SmartTask.TRANSLATION,
+                hasByokGeminiKey = true,
+                allowBuiltInFallback = false
+            )
+            val readerRes = SmartTaskRouter.executeFreeWithFallback(
+                pipeline = readerPipeline,
+                isCoolingDown = { ByokRestClient.isModelTemporarilySlow(it.modelId) }
+            ) { route ->
+                readerCalls += route.modelId
+                "translated_fast"
+            }
+            assertEquals("translated_fast", readerRes.value)
+            assertEquals(listOf(AiModelConstants.BYOK_FREE_FLASH_LITE), readerCalls)
+        } finally {
+            ByokRestClient.clearAllSlowModelMarksForTest()
+        }
+    }
+
+    @Test
+    fun pdfBookSession_mergeDropCapTokens_fixesMariamWithoutMergingArticles() {
+        assertEquals(
+            "Mariam was five years old",
+            PdfBookSession.normalizeLeadingDropCapText("M ariam was five years old")
+        )
+        assertEquals(
+            "A book and I remember",
+            PdfBookSession.normalizeLeadingDropCapText("A book and I remember")
+        )
+
+        val dropCapMariam = listOf(
+            PdfBookSession.RawWordToken("M", left = 0.10f, top = 0.18f, right = 0.15f, bottom = 0.24f),
+            PdfBookSession.RawWordToken("ariam", left = 0.155f, top = 0.185f, right = 0.23f, bottom = 0.205f),
+            PdfBookSession.RawWordToken("was", left = 0.25f, top = 0.185f, right = 0.29f, bottom = 0.205f)
+        )
+        assertEquals(listOf("Mariam", "was"), PdfBookSession.mergeDropCapTokens(dropCapMariam).map { it.text })
+
+        val tallDropCapAfter = listOf(
+            PdfBookSession.RawWordToken("A", left = 0.10f, top = 0.18f, right = 0.145f, bottom = 0.24f),
+            PdfBookSession.RawWordToken("fter", left = 0.15f, top = 0.185f, right = 0.20f, bottom = 0.205f)
+        )
+        assertEquals(listOf("After"), PdfBookSession.mergeDropCapTokens(tallDropCapAfter).map { it.text })
+
+        val normalArticleAndPronoun = listOf(
+            PdfBookSession.RawWordToken("A", left = 0.10f, top = 0.185f, right = 0.115f, bottom = 0.205f),
+            PdfBookSession.RawWordToken("thousand", left = 0.125f, top = 0.185f, right = 0.22f, bottom = 0.205f),
+            PdfBookSession.RawWordToken("I", left = 0.24f, top = 0.185f, right = 0.25f, bottom = 0.205f),
+            PdfBookSession.RawWordToken("remember", left = 0.26f, top = 0.185f, right = 0.36f, bottom = 0.205f)
+        )
+        assertEquals(
+            listOf("A", "thousand", "I", "remember"),
+            PdfBookSession.mergeDropCapTokens(normalArticleAndPronoun).map { it.text }
+        )
     }
 }

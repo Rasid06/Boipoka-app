@@ -530,6 +530,12 @@ class DualApiOrchestrator(
             return SmartTaskRouter.isRateLimitError(t)
         }
 
+        fun isModelTimeoutOrServerOverload(t: Throwable): Boolean {
+            if (t is SocketTimeoutException || t is TimeoutCancellationException) return true
+            if (t is ByokApiException && t.httpStatusCode in setOf(404, 408, 500, 502, 503, 504)) return true
+            return false
+        }
+
         fun isRetryableOrFailoverEligible(t: Throwable): Boolean {
             if (isPermanentAuthOrCreditError(t)) return false
             if (isRateLimitOrServerBusy(t)) return true
@@ -613,6 +619,15 @@ class GeminiKeyPool(
                 onKeyOrModelRotated(slot, modelId, e)
                 if (DualApiOrchestrator.isPermanentAuthOrCreditError(e)) {
                     disabledSlots.add(slot)
+                    return null
+                }
+                if (DualApiOrchestrator.isModelTimeoutOrServerOverload(e)) {
+                    // Model/server-wide stall or timeout: mark this model cooling down across all slots
+                    // so we immediately drop to the next faster model (e.g. Flash-Lite) instead of waiting 4x timeout!
+                    val coolUntil = clockMs() + keyCooldownMs
+                    for (s in normalizedKeys.indices) {
+                        modelCooldownUntilMs[slotModelKey(s, modelId)] = coolUntil
+                    }
                     return null
                 }
                 if (DualApiOrchestrator.isRateLimitOrServerBusy(e)) {
@@ -711,9 +726,12 @@ class GeminiKeyPool(
 
     /**
      * Runs [block] using the best key in the pool, automatically rotating to another healthy Gemini key
-     * in the pool on `429`, `503`, timeout, or single-key `401/403` before failing outward.
+     * in the pool on `429` or single-key `401/403` (and optionally `503`/timeout when [rotateOnTimeoutOrServerError] is true).
+     * Set [rotateOnTimeoutOrServerError] = false when an outer model router (`SmartTaskRouter`) will immediately
+     * fail over to a faster model (e.g. `gemini-3.5-flash-lite`), avoiding `4 keys × timeout` multiplication!
      */
     suspend fun <R> executeWithRotation(
+        rotateOnTimeoutOrServerError: Boolean = true,
         onKeyRotated: (fromSlot: Int, toSlot: Int, error: Throwable) -> Unit = { _, _, _ -> },
         block: suspend (apiKey: String, slotIndex: Int) -> R
     ): R {
@@ -744,6 +762,9 @@ class GeminiKeyPool(
                 if (DualApiOrchestrator.isPermanentAuthOrCreditError(e)) {
                     disabledSlots.add(slot)
                     continue
+                }
+                if (!rotateOnTimeoutOrServerError && DualApiOrchestrator.isModelTimeoutOrServerOverload(e)) {
+                    throw e
                 }
                 if (DualApiOrchestrator.isRateLimitOrServerBusy(e)) {
                     cooldownUntilMs[slot] = clockMs() + keyCooldownMs

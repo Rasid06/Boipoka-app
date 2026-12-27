@@ -993,6 +993,7 @@ fun FloatingLookupPopoverCard(
     lookupState: AiTaskState,
     activeLookup: LookupCardItem?,
     streamingLookupText: String = "",
+    loadingStatusHint: String = "",
     translationMode: String,
     bnFontSize: Int,
     bnLineHeightMultiplier: Float = 1.6f,
@@ -1623,15 +1624,28 @@ fun FloatingLookupPopoverCard(
                                         strokeWidth = 2.dp,
                                         color = PopoverEmeraldAccent
                                     )
-                                    Text(
-                                        text = if (translationMode == "book-ai") {
-                                            "Crafting literary Bangla translation..."
-                                        } else {
-                                            "Fetching instant translation..."
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = Color(0xFFB7E4D8)
-                                    )
+                                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Text(
+                                            text = if (translationMode == "book-ai") {
+                                                "Crafting literary Bangla translation..."
+                                            } else {
+                                                "Fetching instant translation..."
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color(0xFFB7E4D8)
+                                        )
+                                        if (loadingStatusHint.isNotBlank()) {
+                                            Text(
+                                                text = loadingStatusHint,
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = resolvedBanglaFont
+                                                ),
+                                                color = Color(0xFFFDE68A),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1916,7 +1930,7 @@ fun FloatingLookupPopoverCard(
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, Color(0xFF2E3C4C)),
                         modifier = Modifier
-                            .clickable(enabled = lookupState !is AiTaskState.Loading && queryText.isNotBlank()) {
+                            .clickable(enabled = queryText.isNotBlank()) {
                                 onSimplify()
                             }
                             .testTag("popover_simplify")
@@ -1945,7 +1959,7 @@ fun FloatingLookupPopoverCard(
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, Color(0xFF2E3C4C)),
                         modifier = Modifier
-                            .clickable(enabled = lookupState !is AiTaskState.Loading && queryText.isNotBlank()) {
+                            .clickable(enabled = queryText.isNotBlank()) {
                                 onRetranslate()
                             }
                             .testTag("popover_retranslate")

@@ -5,10 +5,14 @@ import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
@@ -26,9 +30,11 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -60,14 +66,56 @@ object ByokRestClient {
     private const val GEMINI_MODELS_LIST_URL = "https://generativelanguage.googleapis.com/v1beta/models"
     private const val OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
     private const val OPENROUTER_MODELS_LIST_URL = "https://openrouter.ai/api/v1/models"
-    private const val CONNECT_TIMEOUT_MS = 15_000
-    private const val READ_TIMEOUT_MS = 35_000
-    private const val WRITE_TIMEOUT_MS = 30_000
+    private const val CONNECT_TIMEOUT_MS = 10_000
+    private const val READ_TIMEOUT_MS = 28_000
+    private const val WRITE_TIMEOUT_MS = 20_000
+    internal const val DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 11_000L
+    internal const val DEFAULT_STREAM_TOTAL_TIMEOUT_MS = 32_000L
+    internal const val KEY_TEST_PROBE_TIMEOUT_MS = 8_500L
+    private const val SLOW_MODEL_COOLDOWN_MS = 75_000L
     private const val MAX_RESPONSE_BYTES = 512 * 1024
     private const val MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
     internal const val MAX_AUDIO_RESPONSE_BYTES = 4 * 1024 * 1024
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val modelsRejectingThinkingConfig = ConcurrentHashMap.newKeySet<String>()
+    private val slowModelsCooldownUntilMs = ConcurrentHashMap<String, Long>()
+
+    /** Records that [modelId] just timed out or returned 5xx/overload so subsequent calls skip it immediately. */
+    internal fun markModelTemporarilySlow(
+        modelId: String,
+        cooldownMs: Long = SLOW_MODEL_COOLDOWN_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val clean = modelId.trim().substringAfterLast('/').lowercase()
+        if (clean.isNotEmpty()) {
+            slowModelsCooldownUntilMs[clean] = nowMs + cooldownMs
+        }
+    }
+
+    internal fun clearModelSlowMark(modelId: String) {
+        val clean = modelId.trim().substringAfterLast('/').lowercase()
+        if (clean.isNotEmpty()) {
+            slowModelsCooldownUntilMs.remove(clean)
+        }
+    }
+
+    internal fun isModelTemporarilySlow(
+        modelId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val clean = modelId.trim().substringAfterLast('/').lowercase()
+        if (clean.isEmpty()) return false
+        val until = slowModelsCooldownUntilMs[clean] ?: return false
+        if (nowMs >= until) {
+            slowModelsCooldownUntilMs.remove(clean)
+            return false
+        }
+        return true
+    }
+
+    internal fun clearAllSlowModelMarksForTest() {
+        slowModelsCooldownUntilMs.clear()
+    }
 
     private val okHttpClient: OkHttpClient by lazy {
         val dispatcher = OkHttpDispatcher().apply {
@@ -102,7 +150,8 @@ object ByokRestClient {
         maxOutputTokens: Int = 8192,
         disableThinking: Boolean = false,
         expectJson: Boolean = false,
-        imageJpegBase64: String? = null
+        imageJpegBase64: String? = null,
+        timeoutMs: Long = 0L
     ): String = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotEmpty()) { "Google Gemini API key is empty." }
@@ -121,6 +170,21 @@ object ByokRestClient {
 
         val headers = mapOf("x-goog-api-key" to cleanKey)
         var lastException: ByokApiException? = null
+
+        suspend fun postWithOptionalTimeout(endpoint: URL, payloadStr: String): Pair<Int, String> {
+            return if (timeoutMs > 0L) {
+                try {
+                    withTimeout(timeoutMs) {
+                        executePostJsonCancellable(endpoint, headers, payloadStr, MAX_RESPONSE_BYTES)
+                    }
+                } catch (te: kotlinx.coroutines.TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    throw SocketTimeoutException("Gemini request timed out after ${timeoutMs}ms")
+                }
+            } else {
+                executePostJsonCancellable(endpoint, headers, payloadStr, MAX_RESPONSE_BYTES)
+            }
+        }
 
         for ((index, candidateModel) in modelsToTry.withIndex()) {
             currentCoroutineContext().ensureActive()
@@ -142,7 +206,12 @@ object ByokRestClient {
                 expectJson = expectJson,
                 imageJpegBase64 = imageJpegBase64
             )
-            var (status, body) = executePostJsonCancellable(endpoint, headers, payload.toString(), MAX_RESPONSE_BYTES)
+            var (status, body) = try {
+                postWithOptionalTimeout(endpoint, payload.toString())
+            } catch (e: SocketTimeoutException) {
+                markModelTemporarilySlow(candidateModel)
+                throw e
+            }
 
             // If a model rejects thinkingConfig or responseMimeType with HTTP 400, remember & retry cleanly.
             if (status == 400 && (includeThinkingInitially || expectJson)) {
@@ -158,12 +227,18 @@ object ByokRestClient {
                     expectJson = false,
                     imageJpegBase64 = imageJpegBase64
                 )
-                val retryRes = executePostJsonCancellable(endpoint, headers, payload.toString(), MAX_RESPONSE_BYTES)
+                val retryRes = try {
+                    postWithOptionalTimeout(endpoint, payload.toString())
+                } catch (e: SocketTimeoutException) {
+                    markModelTemporarilySlow(candidateModel)
+                    throw e
+                }
                 status = retryRes.first
                 body = retryRes.second
             }
 
             if (status in 200..299) {
+                clearModelSlowMark(candidateModel)
                 val text = parseGeminiGenerateContentResponse(body)
                 if (text.isBlank()) {
                     throw ByokApiException(
@@ -175,6 +250,10 @@ object ByokRestClient {
                 return@withContext text
             }
 
+            if (status in listOf(408, 500, 502, 503, 504)) {
+                markModelTemporarilySlow(candidateModel)
+            }
+
             val detail = extractApiErrorMessage(body)
             val apiError = ByokApiException(
                 httpStatusCode = status,
@@ -184,6 +263,7 @@ object ByokRestClient {
             lastException = apiError
 
             if (status == 404 && index < modelsToTry.lastIndex) {
+                markModelTemporarilySlow(candidateModel)
                 continue
             }
             throw apiError
@@ -300,6 +380,8 @@ object ByokRestClient {
         temperature: Float = 0.28f,
         maxOutputTokens: Int = 8192,
         disableThinking: Boolean = true,
+        firstTokenTimeoutMs: Long = DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
+        totalTimeoutMs: Long = DEFAULT_STREAM_TOTAL_TIMEOUT_MS,
         onDelta: suspend (String) -> Unit
     ): String = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
@@ -343,13 +425,20 @@ object ByokRestClient {
                 expectJson = false
             )
 
-            var result = executeSseStreamRequest(
-                url = endpoint,
-                headers = headers,
-                jsonBody = payload.toString(),
-                lineParser = ::parseGeminiSseDataLine,
-                onDelta = onDelta
-            )
+            var result = try {
+                executeSseStreamRequest(
+                    url = endpoint,
+                    headers = headers,
+                    jsonBody = payload.toString(),
+                    lineParser = ::parseGeminiSseDataLine,
+                    firstTokenTimeoutMs = firstTokenTimeoutMs,
+                    totalTimeoutMs = totalTimeoutMs,
+                    onDelta = onDelta
+                )
+            } catch (e: SocketTimeoutException) {
+                markModelTemporarilySlow(candidateModel)
+                throw e
+            }
 
             // Retry cleanly without thinkingConfig if the model rejects it with HTTP 400 and cache preference.
             if (result.statusCode == 400 && includeThinkingInitially && result.text.isEmpty()) {
@@ -362,16 +451,24 @@ object ByokRestClient {
                     thinkingSpec = null,
                     expectJson = false
                 )
-                result = executeSseStreamRequest(
-                    url = endpoint,
-                    headers = headers,
-                    jsonBody = payload.toString(),
-                    lineParser = ::parseGeminiSseDataLine,
-                    onDelta = onDelta
-                )
+                result = try {
+                    executeSseStreamRequest(
+                        url = endpoint,
+                        headers = headers,
+                        jsonBody = payload.toString(),
+                        lineParser = ::parseGeminiSseDataLine,
+                        firstTokenTimeoutMs = firstTokenTimeoutMs,
+                        totalTimeoutMs = totalTimeoutMs,
+                        onDelta = onDelta
+                    )
+                } catch (e: SocketTimeoutException) {
+                    markModelTemporarilySlow(candidateModel)
+                    throw e
+                }
             }
 
             if (result.statusCode in 200..299) {
+                clearModelSlowMark(candidateModel)
                 val text = result.text.trim()
                 if (text.isBlank()) {
                     throw ByokApiException(
@@ -383,6 +480,10 @@ object ByokRestClient {
                 return@withContext text
             }
 
+            if (result.statusCode in listOf(408, 500, 502, 503, 504)) {
+                markModelTemporarilySlow(candidateModel)
+            }
+
             val detail = extractApiErrorMessage(result.errorBody)
             val apiError = ByokApiException(
                 httpStatusCode = result.statusCode,
@@ -391,6 +492,7 @@ object ByokRestClient {
             )
             lastException = apiError
             if (result.statusCode == 404 && index < modelsToTry.lastIndex) {
+                markModelTemporarilySlow(candidateModel)
                 continue
             }
             throw apiError
@@ -977,7 +1079,7 @@ object ByokRestClient {
             )
         }
         if (mode == AiProviderMode.GOOGLE_GEMINI) {
-            // Never test against gemini-4-hydrogen: it has 0 free-tier quota on AI Studio (false HTTP 429).
+            // Fast 8.5s per-model probe so a congested primary model fails over to Flash-Lite in <9s instead of 38s!
             return testGoogleKeyOnFreeModels { testModel ->
                 generateWithGoogleGemini(
                     apiKey = trimmed,
@@ -985,8 +1087,9 @@ object ByokRestClient {
                     systemInstruction = "Reply concisely.",
                     prompt = "Reply with only: OK",
                     temperature = 0f,
-                    maxOutputTokens = 128,
-                    disableThinking = true
+                    maxOutputTokens = 64,
+                    disableThinking = true,
+                    timeoutMs = KEY_TEST_PROBE_TIMEOUT_MS
                 )
             }
         }
@@ -1034,9 +1137,17 @@ object ByokRestClient {
             firebaseAvailable = false
         )
         return try {
-            val result = SmartTaskRouter.executeFreeWithFallback(pipeline) { route ->
+            val result = SmartTaskRouter.executeFreeWithFallback(
+                pipeline = pipeline,
+                onRouteFailed = { route, err ->
+                    if (DualApiOrchestrator.isModelTimeoutOrServerOverload(err)) {
+                        markModelTemporarilySlow(route.modelId)
+                    }
+                }
+            ) { route ->
                 val reply = generate(route.modelId)
                 if (reply.isBlank()) throw IllegalStateException("Empty response from ${route.modelId}")
+                clearModelSlowMark(route.modelId)
                 reply
             }
             val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
@@ -1069,13 +1180,36 @@ object ByokRestClient {
         val errorBody: String = ""
     )
 
+    private suspend fun awaitOkHttpResponse(call: Call): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation {
+            call.cancel()
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) {
+                    cont.resume(response)
+                } else {
+                    response.close()
+                }
+            }
+        })
+    }
+
     private suspend fun executeSseStreamRequest(
         url: URL,
         headers: Map<String, String>,
         jsonBody: String,
         lineParser: (String) -> String?,
+        firstTokenTimeoutMs: Long = DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
+        totalTimeoutMs: Long = DEFAULT_STREAM_TOTAL_TIMEOUT_MS,
         onDelta: suspend (String) -> Unit
-    ): SseStreamResult {
+    ): SseStreamResult = coroutineScope {
         val reqBuilder = Request.Builder()
             .url(url)
             .header("Accept", "text/event-stream")
@@ -1083,18 +1217,41 @@ object ByokRestClient {
         headers.forEach { (k, v) -> reqBuilder.header(k, v) }
 
         val call = okHttpClient.newCall(reqBuilder.build())
+        val firstTokenReceived = AtomicBoolean(false)
+        val timedOutFirstToken = AtomicBoolean(false)
+        val timedOutTotal = AtomicBoolean(false)
+
+        val firstTokenWatchdog = if (firstTokenTimeoutMs > 0L) {
+            launch {
+                delay(firstTokenTimeoutMs)
+                if (!firstTokenReceived.get()) {
+                    timedOutFirstToken.set(true)
+                    call.cancel()
+                }
+            }
+        } else null
+
+        val totalWatchdog = if (totalTimeoutMs > 0L) {
+            launch {
+                delay(totalTimeoutMs)
+                timedOutTotal.set(true)
+                call.cancel()
+            }
+        } else null
+
         val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
             if (cause is CancellationException) {
                 call.cancel()
             }
         }
         try {
-            call.execute().use { response ->
+            awaitOkHttpResponse(call).use { response ->
                 val status = response.code
                 val body = response.body
                 if (status !in 200..299 || body == null) {
+                    firstTokenWatchdog?.cancel()
                     val errText = body?.byteStream()?.let { readBoundedUtf8(it, MAX_RESPONSE_BYTES) }.orEmpty()
-                    return SseStreamResult(statusCode = status, text = "", errorBody = errText)
+                    return@coroutineScope SseStreamResult(statusCode = status, text = "", errorBody = errText)
                 }
                 val acc = StringBuilder()
                 BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
@@ -1107,14 +1264,28 @@ object ByokRestClient {
                         if (payload == "[DONE]") break
                         val delta = lineParser(trimmed)
                         if (!delta.isNullOrEmpty()) {
+                            if (firstTokenReceived.compareAndSet(false, true)) {
+                                firstTokenWatchdog?.cancel()
+                            }
                             acc.append(delta)
                             onDelta(delta)
                         }
                     }
                 }
-                return SseStreamResult(statusCode = status, text = acc.toString())
+                return@coroutineScope SseStreamResult(statusCode = status, text = acc.toString())
+            }
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
+            when {
+                timedOutFirstToken.get() ->
+                    throw SocketTimeoutException("SSE stream timed out waiting for first token (${firstTokenTimeoutMs}ms)")
+                timedOutTotal.get() ->
+                    throw SocketTimeoutException("SSE stream exceeded total deadline (${totalTimeoutMs}ms)")
+                else -> throw e
             }
         } finally {
+            firstTokenWatchdog?.cancel()
+            totalWatchdog?.cancel()
             cancelHandle?.dispose()
         }
     }

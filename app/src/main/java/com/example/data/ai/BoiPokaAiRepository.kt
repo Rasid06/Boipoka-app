@@ -1070,6 +1070,27 @@ class BoiPokaAiRepository(
      * @return the model text, or null when auto routing is OFF or no BYOK Google key is saved
      *   (the caller then keeps the legacy single-provider path, which is Built-in Firebase AI by default).
      */
+    private fun isRouteCoolingDown(route: SmartRoute): Boolean {
+        if (isTextModelOnCooldown(route.label)) return true
+        if (route.provider == SmartProvider.GOOGLE_AI_STUDIO_BYOK &&
+            ByokRestClient.isModelTemporarilySlow(route.modelId)
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun recordRouteFailureCooldown(route: SmartRoute, e: Throwable) {
+        if (isQuotaError(e) || DualApiOrchestrator.isModelTimeoutOrServerOverload(e)) {
+            recordTextModelQuotaCooldown(route.label, isDailyQuotaExhaustedError(e))
+            if (route.provider == SmartProvider.GOOGLE_AI_STUDIO_BYOK &&
+                DualApiOrchestrator.isModelTimeoutOrServerOverload(e)
+            ) {
+                ByokRestClient.markModelTemporarilySlow(route.modelId)
+            }
+        }
+    }
+
     private suspend fun runTaskRoutesOrNull(
         task: SmartTask,
         systemInstruction: String,
@@ -1079,6 +1100,8 @@ class BoiPokaAiRepository(
         expectJson: Boolean = false,
         imageBitmap: Bitmap? = null,
         disableThinking: Boolean = false,
+        preferLiteFirst: Boolean = false,
+        perAttemptTimeoutMs: Long = 0L,
         builtInBlock: (suspend () -> String)? = null
     ): String? {
         val store = byokStore ?: return null
@@ -1090,24 +1113,27 @@ class BoiPokaAiRepository(
             task = task,
             hasByokGeminiKey = true,
             allowBuiltInFallback = cfg.autoFallbackToBuiltIn,
-            firebaseAvailable = builtInBlock != null && isFirebaseInitialized()
+            firebaseAvailable = builtInBlock != null && isFirebaseInitialized(),
+            preferLiteFirst = preferLiteFirst,
+            preferredByokModelId = cfg.geminiModelId
         )
         if (pipeline.isEmpty()) return null
 
         val imageB64 = imageBitmap?.let { encodeBitmapToJpegBase64(it) }
         val result = SmartTaskRouter.executeFreeWithFallback(
             pipeline = pipeline,
-            isCoolingDown = { isTextModelOnCooldown(it.label) },
+            isCoolingDown = { isRouteCoolingDown(it) },
             onRouteFailed = { route, e ->
-                if (isQuotaError(e)) {
-                    recordTextModelQuotaCooldown(route.label, isDailyQuotaExhaustedError(e))
-                }
+                recordRouteFailureCooldown(route, e)
+                _providerFallbackStatus.value = "প্রধান মডেল ধীর বা ব্যস্ত — দ্রুত ফলব্যাক মডেলে সুইচ করা হচ্ছে..."
                 val status = (e as? ByokApiException)?.httpStatusCode
                 Log.w(TAG, "Free route ${task.name} via ${route.label} failed (HTTP ${status ?: "-"}): ${e.message}")
             }
         ) { route ->
             val text = when (route.provider) {
-                SmartProvider.GOOGLE_AI_STUDIO_BYOK -> pool.executeWithRotation { apiKey, _ ->
+                SmartProvider.GOOGLE_AI_STUDIO_BYOK -> pool.executeWithRotation(
+                    rotateOnTimeoutOrServerError = false
+                ) { apiKey, _ ->
                     ByokRestClient.generateWithGoogleGemini(
                         apiKey = apiKey,
                         modelId = route.modelId,
@@ -1117,20 +1143,30 @@ class BoiPokaAiRepository(
                         maxOutputTokens = maxOutputTokens,
                         disableThinking = disableThinking,
                         expectJson = expectJson,
-                        imageJpegBase64 = imageB64
+                        imageJpegBase64 = imageB64,
+                        timeoutMs = perAttemptTimeoutMs
                     )
                 }
-                SmartProvider.FIREBASE_BUILT_IN -> builtInBlock?.invoke()
-                    ?: throw IllegalStateException("Built-in AI is not available.")
+                SmartProvider.FIREBASE_BUILT_IN -> {
+                    val block = builtInBlock ?: throw IllegalStateException("Built-in AI is not available.")
+                    if (perAttemptTimeoutMs > 0L) {
+                        withTimeout(perAttemptTimeoutMs + 4_000L) { block() }
+                    } else {
+                        block()
+                    }
+                }
             }
             if (text.isBlank()) throw IllegalStateException("Empty response from ${route.label}")
             clearTextModelCooldown(route.label)
+            if (route.provider == SmartProvider.GOOGLE_AI_STUDIO_BYOK) {
+                ByokRestClient.clearModelSlowMark(route.modelId)
+            }
             text
         }
         _providerFallbackStatus.value = if (result.failures.isEmpty()) {
             null
         } else {
-            "প্রধান মডেল ব্যস্ত (কোটা/এরর) — স্বয়ংক্রিয়ভাবে ${result.route.label}-এ সুইচ করা হয়েছে।"
+            "প্রধান মডেল ব্যস্ত (কোটা/টাইমআউট) — স্বয়ংক্রিয়ভাবে ${result.route.label}-এ সুইচ করা হয়েছে।"
         }
         return result.value
     }
@@ -1138,7 +1174,7 @@ class BoiPokaAiRepository(
     /**
      * Live SSE Streaming provider router for Reader passage lookups, full-page translation, and audiobook TTS.
      * - Streams directly over OkHttp SSE on BYOK Google Gemini (using all up to 4 pooled keys) and OpenRouter.
-     * - Falls back cleanly to Built-in Firebase AI streaming on permanent errors or when no BYOK key is saved.
+     * - Fails fast on first-token stall without multiplying `4 keys × timeout`, switching immediately to Flash-Lite.
      * - Deduplicates partial output if a mid-stream retry/failover occurs by invoking [onStreamReset] before retrying.
      */
     private suspend fun runStreamingViaActiveProvider(
@@ -1147,6 +1183,9 @@ class BoiPokaAiRepository(
         temperature: Float,
         maxOutputTokens: Int,
         disableThinking: Boolean = true,
+        preferLiteFirst: Boolean = false,
+        firstTokenTimeoutMs: Long = ByokRestClient.DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
+        totalStreamTimeoutMs: Long = ByokRestClient.DEFAULT_STREAM_TOTAL_TIMEOUT_MS,
         task: SmartTask = SmartTask.TRANSLATION,
         onStreamReset: suspend () -> Unit = {},
         onDelta: suspend (String) -> Unit,
@@ -1163,17 +1202,18 @@ class BoiPokaAiRepository(
                     task = task,
                     hasByokGeminiKey = true,
                     allowBuiltInFallback = cfg.autoFallbackToBuiltIn,
-                    firebaseAvailable = isFirebaseInitialized()
+                    firebaseAvailable = isFirebaseInitialized(),
+                    preferLiteFirst = preferLiteFirst,
+                    preferredByokModelId = cfg.geminiModelId
                 )
                 if (pipeline.isNotEmpty()) {
                     var emittedBeforeAttempt = false
                     val result = SmartTaskRouter.executeFreeWithFallback(
                         pipeline = pipeline,
-                        isCoolingDown = { isTextModelOnCooldown(it.label) },
+                        isCoolingDown = { isRouteCoolingDown(it) },
                         onRouteFailed = { route, e ->
-                            if (isQuotaError(e)) {
-                                recordTextModelQuotaCooldown(route.label, isDailyQuotaExhaustedError(e))
-                            }
+                            recordRouteFailureCooldown(route, e)
+                            _providerFallbackStatus.value = "প্রধান মডেল ধীর বা ব্যস্ত — দ্রুত ফলব্যাক মডেলে সুইচ করা হচ্ছে..."
                             Log.w(TAG, "Streaming free route ${task.name} via ${route.label} failed: ${e.message}")
                         }
                     ) { route ->
@@ -1189,7 +1229,9 @@ class BoiPokaAiRepository(
                             }
                         }
                         val text = when (route.provider) {
-                            SmartProvider.GOOGLE_AI_STUDIO_BYOK -> pool.executeWithRotation { apiKey, _ ->
+                            SmartProvider.GOOGLE_AI_STUDIO_BYOK -> pool.executeWithRotation(
+                                rotateOnTimeoutOrServerError = false
+                            ) { apiKey, _ ->
                                 if (emittedThisAttempt) {
                                     onStreamReset()
                                     emittedThisAttempt = false
@@ -1202,26 +1244,33 @@ class BoiPokaAiRepository(
                                     temperature = temperature,
                                     maxOutputTokens = maxOutputTokens,
                                     disableThinking = disableThinking,
+                                    firstTokenTimeoutMs = firstTokenTimeoutMs,
+                                    totalTimeoutMs = totalStreamTimeoutMs,
                                     onDelta = guardedOnDelta
                                 )
                             }
-                            SmartProvider.FIREBASE_BUILT_IN -> builtInStreamBlock(guardedOnDelta)
+                            SmartProvider.FIREBASE_BUILT_IN -> withTimeout(totalStreamTimeoutMs) {
+                                builtInStreamBlock(guardedOnDelta)
+                            }
                         }
                         if (text.isBlank()) throw IllegalStateException("Empty streamed response from ${route.label}")
                         clearTextModelCooldown(route.label)
+                        if (route.provider == SmartProvider.GOOGLE_AI_STUDIO_BYOK) {
+                            ByokRestClient.clearModelSlowMark(route.modelId)
+                        }
                         text
                     }
                     _providerFallbackStatus.value = if (result.failures.isEmpty()) {
                         null
                     } else {
-                        "প্রধান মডেল ব্যস্ত (কোটা/এরর) — স্বয়ংক্রিয়ভাবে ${result.route.label}-এ সুইচ করা হয়েছে।"
+                        "প্রধান মডেল ব্যস্ত (কোটা/টাইমআউট) — স্বয়ংক্রিয়ভাবে ${result.route.label}-এ সুইচ করা হয়েছে।"
                     }
                     return result.value
                 }
             }
         }
 
-        // 2. Explicit custom BYOK provider streaming (Gemini Key Pool or OpenRouter SSE)
+        // 2. Explicit custom BYOK provider streaming (Gemini Key Pool with Model Ladder or OpenRouter SSE)
         if (store != null && cfg != null && cfg.isCustomProviderActive) {
             var emittedAny = false
             val guardedOnDelta: suspend (String) -> Unit = { delta ->
@@ -1235,19 +1284,22 @@ class BoiPokaAiRepository(
                     AiProviderMode.GOOGLE_GEMINI -> {
                         val pool = currentGeminiKeyPoolOrNull()
                             ?: throw IllegalStateException("Google Gemini BYOK key missing.")
-                        pool.executeWithRotation { apiKey, _ ->
+                        val ladder = resolveGeminiFreeModelLadder(cfg.geminiModelId)
+                        pool.executeWithModelLadder(models = ladder) { apiKey, _, modelId ->
                             if (emittedAny) {
                                 onStreamReset()
                                 emittedAny = false
                             }
                             ByokRestClient.streamWithGoogleGemini(
                                 apiKey = apiKey,
-                                modelId = cfg.geminiModelId,
+                                modelId = modelId,
                                 systemInstruction = systemInstruction,
                                 prompt = prompt,
                                 temperature = temperature,
                                 maxOutputTokens = maxOutputTokens,
                                 disableThinking = disableThinking,
+                                firstTokenTimeoutMs = firstTokenTimeoutMs,
+                                totalTimeoutMs = totalStreamTimeoutMs,
                                 onDelta = guardedOnDelta
                             )
                         }
@@ -1416,6 +1468,8 @@ class BoiPokaAiRepository(
         expectJson: Boolean = false,
         imageBitmap: Bitmap? = null,
         disableThinking: Boolean = false,
+        preferLiteFirst: Boolean = false,
+        perAttemptTimeoutMs: Long = 0L,
         task: SmartTask = SmartTask.GENERAL,
         builtInBlock: suspend () -> String
     ): String {
@@ -1428,6 +1482,8 @@ class BoiPokaAiRepository(
             expectJson = expectJson,
             imageBitmap = imageBitmap,
             disableThinking = disableThinking,
+            preferLiteFirst = preferLiteFirst,
+            perAttemptTimeoutMs = perAttemptTimeoutMs,
             builtInBlock = builtInBlock
         )?.let { return it }
 
@@ -1440,17 +1496,19 @@ class BoiPokaAiRepository(
                     AiProviderMode.GOOGLE_GEMINI -> {
                         val pool = currentGeminiKeyPoolOrNull()
                             ?: throw IllegalStateException("Google Gemini BYOK key missing.")
-                        pool.executeWithRotation { apiKey, _ ->
+                        val ladder = resolveGeminiFreeModelLadder(cfg.geminiModelId)
+                        pool.executeWithModelLadder(models = ladder) { apiKey, _, modelId ->
                             ByokRestClient.generateWithGoogleGemini(
                                 apiKey = apiKey,
-                                modelId = cfg.geminiModelId,
+                                modelId = modelId,
                                 systemInstruction = systemInstruction,
                                 prompt = prompt,
                                 temperature = temperature,
                                 maxOutputTokens = maxOutputTokens,
                                 disableThinking = disableThinking,
                                 expectJson = expectJson,
-                                imageJpegBase64 = imageB64
+                                imageJpegBase64 = imageB64,
+                                timeoutMs = perAttemptTimeoutMs
                             )
                         }
                     }
@@ -3042,42 +3100,50 @@ class BoiPokaAiRepository(
 
         val systemPrompt = buildBookGradeSystemPrompt(sourceCanon, targetCanon)
         val preferLite = aiSpeed != "deep"
+        val preferLiteFirst = aiSpeed == "fast"
 
         return try {
             val streamBuf = StringBuilder()
-            val rawText = runStreamingViaActiveProvider(
-                systemInstruction = systemPrompt,
-                prompt = prompt,
-                temperature = 0.25f,
-                maxOutputTokens = 8192,
-                disableThinking = preferLite,
-                task = SmartTask.TRANSLATION,
-                onStreamReset = {
-                    streamBuf.setLength(0)
-                    onStreamPartial("")
-                },
-                onDelta = { delta ->
-                    streamBuf.append(delta)
-                    onStreamPartial(cleanBookGradeBanglaProse(streamBuf.toString()))
-                },
-                builtInStreamBlock = { onDelta ->
-                    executeWithModelFallback(
-                        preferLite = preferLite,
-                        standardModel = bookGradePdfModelStandard,
-                        liteModel = bookGradePdfModelLite
-                    ) { model ->
-                        val localSb = StringBuilder()
-                        model.generateContentStream(prompt).collect { chunk ->
-                            val piece = chunk.text
-                            if (!piece.isNullOrEmpty()) {
-                                localSb.append(piece)
-                                onDelta(piece)
+            val rawText = withTimeout(34_000L) {
+                runStreamingViaActiveProvider(
+                    systemInstruction = systemPrompt,
+                    prompt = prompt,
+                    temperature = 0.25f,
+                    maxOutputTokens = 8192,
+                    disableThinking = preferLite,
+                    preferLiteFirst = preferLiteFirst,
+                    firstTokenTimeoutMs = 9_500L,
+                    totalStreamTimeoutMs = 28_000L,
+                    task = SmartTask.TRANSLATION,
+                    onStreamReset = {
+                        streamBuf.setLength(0)
+                        onStreamPartial("")
+                    },
+                    onDelta = { delta ->
+                        streamBuf.append(delta)
+                        onStreamPartial(cleanBookGradeBanglaProse(streamBuf.toString()))
+                    },
+                    builtInStreamBlock = { onDelta ->
+                        executeWithModelFallback(
+                            preferLite = preferLite,
+                            standardModel = bookGradePdfModelStandard,
+                            liteModel = bookGradePdfModelLite,
+                            primaryTimeoutMs = 15_000L,
+                            fallbackTimeoutMs = 20_000L
+                        ) { model ->
+                            val localSb = StringBuilder()
+                            model.generateContentStream(prompt).collect { chunk ->
+                                val piece = chunk.text
+                                if (!piece.isNullOrEmpty()) {
+                                    localSb.append(piece)
+                                    onDelta(piece)
+                                }
                             }
+                            localSb.toString()
                         }
-                        localSb.toString()
                     }
-                }
-            )
+                )
+            }
             val cleaned = cleanBookGradeBanglaProse(rawText)
             if (cleaned.isBlank()) {
                 throw IllegalStateException("AI returned an empty page translation.")
@@ -3099,8 +3165,9 @@ class BoiPokaAiRepository(
                 )
             )
         } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
             Log.e(TAG, "Stream-first page translation timed out", e)
-            Result.failure(Exception("Translation timed out after 60 seconds. Please check your connection and try again."))
+            Result.failure(Exception("পাতা অনুবাদে সার্ভারে বেশি সময় লাগছে (টাইমআউট)। অনুগ্রহ করে আবার চেষ্টা করুন।"))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -4323,7 +4390,7 @@ class BoiPokaAiRepository(
             }
         }
 
-        // FAST LIVE STREAMING PATH for multi-word passages (0.5-0.9s time-to-first-word, no JSON blocking, no echoed source text!)
+        // FAST LIVE STREAMING PATH for multi-word passages (0.5-0.9s time-to-first-word, strict 8.5s first-token & 26s total deadline!)
         if (isPassage && onStreamPartial != null) {
             val streamPrompt = buildStreamingPassagePrompt(
                 queryText = queryText,
@@ -4336,46 +4403,54 @@ class BoiPokaAiRepository(
                 glossaryMatches = glossaryMatches
             )
             val preferLite = aiSpeed != "deep"
+            val preferLiteFirst = aiSpeed == "fast"
             return try {
                 var streamedAny = false
                 val streamSb = StringBuilder()
-                val rawAccumulated = runStreamingViaActiveProvider(
-                    systemInstruction = buildLiterarySystemInstruction(),
-                    prompt = streamPrompt,
-                    temperature = 0.25f,
-                    maxOutputTokens = 4096,
-                    disableThinking = preferLite,
-                    task = SmartTask.TRANSLATION,
-                    onStreamReset = {
-                        streamSb.setLength(0)
-                        onStreamPartial("")
-                    },
-                    onDelta = { piece ->
-                        streamSb.append(piece)
-                        val liveDisplay = extractStreamingTranslationDisplay(streamSb.toString())
-                        if (liveDisplay.isNotBlank()) {
-                            streamedAny = true
-                            onStreamPartial(liveDisplay)
-                        }
-                    },
-                    builtInStreamBlock = { onDelta ->
-                        executeWithModelFallback(
-                            preferLite = preferLite,
-                            standardModel = passageStreamModelStandard,
-                            liteModel = passageStreamModelLite
-                        ) { model ->
-                            val sb = StringBuilder()
-                            model.generateContentStream(streamPrompt).collect { chunk ->
-                                val piece = chunk.text
-                                if (!piece.isNullOrEmpty()) {
-                                    sb.append(piece)
-                                    onDelta(piece)
-                                }
+                val rawAccumulated = withTimeout(26_000L) {
+                    runStreamingViaActiveProvider(
+                        systemInstruction = buildLiterarySystemInstruction(),
+                        prompt = streamPrompt,
+                        temperature = 0.25f,
+                        maxOutputTokens = 4096,
+                        disableThinking = preferLite,
+                        preferLiteFirst = preferLiteFirst,
+                        firstTokenTimeoutMs = 8_500L,
+                        totalStreamTimeoutMs = 22_000L,
+                        task = SmartTask.TRANSLATION,
+                        onStreamReset = {
+                            streamSb.setLength(0)
+                            onStreamPartial("")
+                        },
+                        onDelta = { piece ->
+                            streamSb.append(piece)
+                            val liveDisplay = extractStreamingTranslationDisplay(streamSb.toString())
+                            if (liveDisplay.isNotBlank()) {
+                                streamedAny = true
+                                onStreamPartial(liveDisplay)
                             }
-                            sb.toString()
+                        },
+                        builtInStreamBlock = { onDelta ->
+                            executeWithModelFallback(
+                                preferLite = preferLite,
+                                standardModel = passageStreamModelStandard,
+                                liteModel = passageStreamModelLite,
+                                primaryTimeoutMs = 12_000L,
+                                fallbackTimeoutMs = 14_000L
+                            ) { model ->
+                                val sb = StringBuilder()
+                                model.generateContentStream(streamPrompt).collect { chunk ->
+                                    val piece = chunk.text
+                                    if (!piece.isNullOrEmpty()) {
+                                        sb.append(piece)
+                                        onDelta(piece)
+                                    }
+                                }
+                                sb.toString()
+                            }
                         }
-                    }
-                )
+                    )
+                }
                 if (!streamedAny && rawAccumulated.isNotBlank()) {
                     val liveDisplay = extractStreamingTranslationDisplay(rawAccumulated)
                     if (liveDisplay.isNotBlank()) {
@@ -4415,13 +4490,16 @@ class BoiPokaAiRepository(
                 )
                 Result.success(lookupResult)
             } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
                 Log.e(TAG, "Streaming passage lookup timed out", e)
-                Result.failure(Exception("Translation timed out. Please try again."))
+                Result.failure(
+                    Exception("অনুবাদ সার্ভারে বেশি সময় লাগছে (টাইমআউট)। Retry চাপুন অথবা Switch to Instant ব্যবহার করুন।")
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Streaming passage lookup failed", e)
-                Result.failure(formatFriendlyError(e, "Translation failed. Please try again."))
+                Result.failure(formatFriendlyError(e, "অনুবাদ সম্পন্ন করা যায়নি। Retry চাপুন অথবা Switch to Instant ব্যবহার করুন।"))
             }
         }
 
@@ -4436,28 +4514,36 @@ class BoiPokaAiRepository(
             glossaryMatches = glossaryMatches
         )
 
-        // Single-word lookups use ultra-fast Gemini 3.5 Flash-Lite with MINIMAL thinking (Deep mode uses gemini-4-hydrogen first)
+        // Single-word lookups & Fast mode route directly to ultra-fast Gemini Flash-Lite first!
         val preferLite = aiSpeed != "deep"
+        val preferLiteFirst = !isPassage || aiSpeed == "fast"
 
         return try {
             val byokSystem = buildLiterarySystemInstruction() +
                 "\nReturn ONLY valid JSON with keys: word (string), partOfSpeech (string), translatedText (string), coreMeanings (array of strings), literaryNote (string), contextSentence (string), pronunciation (string)."
-            val rawJson = runViaActiveProvider(
-                systemInstruction = byokSystem,
-                prompt = prompt,
-                temperature = 0.2f,
-                maxOutputTokens = 2048,
-                expectJson = true,
-                disableThinking = preferLite
-            ) {
-                val response = executeWithModelFallback(
-                    preferLite = preferLite,
-                    standardModel = lookupModelStandard,
-                    liteModel = lookupModelLite
-                ) { model ->
-                    model.generateContent(prompt)
+            val rawJson = withTimeout(24_000L) {
+                runViaActiveProvider(
+                    systemInstruction = byokSystem,
+                    prompt = prompt,
+                    temperature = 0.2f,
+                    maxOutputTokens = 2048,
+                    expectJson = true,
+                    disableThinking = preferLite,
+                    preferLiteFirst = preferLiteFirst,
+                    perAttemptTimeoutMs = 9_500L,
+                    task = SmartTask.TRANSLATION
+                ) {
+                    val response = executeWithModelFallback(
+                        preferLite = preferLite,
+                        standardModel = lookupModelStandard,
+                        liteModel = lookupModelLite,
+                        primaryTimeoutMs = 11_000L,
+                        fallbackTimeoutMs = 13_000L
+                    ) { model ->
+                        model.generateContent(prompt)
+                    }
+                    response.text.orEmpty()
                 }
-                response.text.orEmpty()
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             if (rawJson.isBlank()) throw IllegalStateException("Gemini returned an empty lookup response.")
@@ -4494,13 +4580,16 @@ class BoiPokaAiRepository(
             )
             Result.success(lookupResult)
         } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
             Log.e(TAG, "Lookup timed out", e)
-            Result.failure(Exception("Lookup timed out. Please try again."))
+            Result.failure(
+                Exception("অনুবাদ সার্ভারে বেশি সময় লাগছে (টাইমআউট)। Retry চাপুন অথবা Switch to Instant ব্যবহার করুন।")
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Lookup failed", e)
-            Result.failure(formatFriendlyError(e, "Translation failed. Please try again."))
+            Result.failure(formatFriendlyError(e, "অনুবাদ সম্পন্ন করা যায়নি। Retry চাপুন অথবা Switch to Instant ব্যবহার করুন।"))
         }
     }
 
