@@ -18,7 +18,9 @@ import com.tom_roush.pdfbox.text.TextPosition
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -151,6 +153,8 @@ class PdfBookSession(
     private val renderMutex = Mutex()
     private val textMutex = Mutex()
     private val closed = AtomicBoolean(false)
+    private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var prefetchJob: Job? = null
 
     private var pfd: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
@@ -222,6 +226,44 @@ class PdfBookSession(
     fun getCachedTextLayout(pageIndex: Int): PdfPageTextLayout? = textLayoutCache.get(pageIndex)
 
     fun getAspectRatio(pageIndex: Int): Float = aspectRatioMap[pageIndex] ?: defaultAspectRatio
+
+    /**
+     * Pre-renders adjacent pages (N+1, N-1, N+2) and warms their text layouts in the background
+     * so continuous scrolling and 3D Page Flip feel instantaneous at 120 Hz.
+     */
+    fun prefetchAdjacentPages(
+        centerPage: Int,
+        targetWidthPx: Int = 1200,
+        includeTextLayout: Boolean = true
+    ) {
+        if (closed.get() || pageCount <= 1) return
+        prefetchJob?.cancel()
+        val total = pageCount
+        val bitmapTargets = listOf(centerPage + 1, centerPage - 1, centerPage + 2)
+            .filter { it in 0 until total }
+        val textTargets = if (includeTextLayout) {
+            listOf(centerPage + 1, centerPage - 1).filter { it in 0 until total }
+        } else {
+            emptyList()
+        }
+        prefetchJob = prefetchScope.launch {
+            for (p in bitmapTargets) {
+                currentCoroutineContext().ensureActive()
+                if (closed.get()) return@launch
+                val cached = bitmapCache.get(p)
+                if (cached == null || cached.isRecycled) {
+                    renderPage(p, targetWidthPx = targetWidthPx)
+                }
+            }
+            for (p in textTargets) {
+                currentCoroutineContext().ensureActive()
+                if (closed.get()) return@launch
+                if (textLayoutCache.get(p) == null) {
+                    extractPageTextLayout(p)
+                }
+            }
+        }
+    }
 
     suspend fun renderPage(
         pageIndex: Int,
@@ -501,6 +543,8 @@ class PdfBookSession(
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        prefetchJob?.cancel()
+        prefetchScope.cancel()
         bitmapCache.evictAll()
         textLayoutCache.evictAll()
         plainPageTextCache.evictAll()

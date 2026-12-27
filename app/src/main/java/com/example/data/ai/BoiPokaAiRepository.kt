@@ -320,7 +320,8 @@ val BANGLA_VOICE_PERSONAS: List<BanglaVoicePersona> = listOf(
 
 data class BanglaPdfBatchPageInput(
     val pageZero: Int,
-    val sourceText: String
+    val sourceText: String,
+    val previousSourceTail: String = ""
 )
 
 internal class BatchParseFallbackException(message: String) : IllegalStateException(message)
@@ -464,7 +465,21 @@ class BoiPokaAiRepository(
                         targetLanguage = targetLanguage,
                         profile = profile,
                         simplify = simplify
-                    )
+                    ) ?: if (!normalizedQuery.contains(' ')) {
+                        com.example.data.language.OfflineDictionary
+                            .generateEnglishLemmaCandidates(normalizedQuery)
+                            .take(4)
+                            .firstNotNullOfOrNull { lemma ->
+                                dao.findBestMatch(
+                                    normalizedQuery = lemma,
+                                    targetLanguage = targetLanguage,
+                                    profile = profile,
+                                    simplify = simplify
+                                )
+                            }
+                    } else {
+                        null
+                    }
                 } else {
                     null
                 }
@@ -2000,6 +2015,20 @@ class BoiPokaAiRepository(
         return hasByokGem || isFirebaseInitialized()
     }
 
+    fun activeTtsKeyCount(): Int = activeGeminiKeyCount()
+
+    internal fun resolveGeminiFreeModelLadder(primaryModelId: String): List<String> {
+        val cleanPrimary = primaryModelId.trim().ifBlank { ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL }
+        return listOf(
+            cleanPrimary,
+            AiModelConstants.BYOK_FREE_FLASH_LITE,
+            AiModelConstants.BYOK_FREE_FLASH
+        )
+            .filter { !it.equals(AiModelConstants.FIREBASE_HYDROGEN_4, ignoreCase = true) }
+            .distinctBy { it.lowercase() }
+            .ifEmpty { listOf(AiModelConstants.BYOK_FREE_FLASH, AiModelConstants.BYOK_FREE_FLASH_LITE) }
+    }
+
     fun hasOpenRouterLaneAvailable(): Boolean {
         return byokStore?.currentConfig()?.hasOpenRouterKey == true &&
             byokStore.getDecryptedOpenRouterKey().isNotBlank()
@@ -2079,11 +2108,14 @@ class BoiPokaAiRepository(
                 val pool = currentGeminiKeyPoolOrNull()
                 val allowBuiltIn = cfg?.autoFallbackToBuiltIn ?: true
                 if (pool != null) {
+                    val modelLadder = resolveGeminiFreeModelLadder(
+                        cfg?.geminiModelId ?: ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL
+                    )
                     try {
-                        pool.executeWithRotation { apiKey, _ ->
+                        pool.executeWithModelLadder(models = modelLadder) { apiKey, _, modelId ->
                             ByokRestClient.generateWithGoogleGemini(
                                 apiKey = apiKey,
-                                modelId = cfg?.geminiModelId ?: ByokProviderStore.DEFAULT_GEMINI_BYOK_MODEL,
+                                modelId = modelId,
                                 systemInstruction = systemInstruction,
                                 prompt = prompt,
                                 temperature = temperature,
@@ -3273,7 +3305,9 @@ class BoiPokaAiRepository(
         targetLanguage: String = "bn",
         previousPageContext: String = "",
         glossaryMatches: List<GlossaryEntity> = emptyList(),
-        openRouterModelOverride: String? = null
+        openRouterModelOverride: String? = null,
+        previousSourceTail: String = "",
+        repairHint: String = ""
     ): String {
         val cleanSource = extractedText.trim()
         require(cleanSource.isNotBlank()) { "Page text is empty." }
@@ -3309,8 +3343,15 @@ class BoiPokaAiRepository(
             } else {
                 "character register, honorifics, and pronoun continuity"
             }
-            val continuitySection = if (rollingContext.isNotBlank()) {
-                "\nPrevious translated ending (strictly maintain narrative flow, $continuityHint):\n\"$rollingContext\"\n"
+            val continuitySection = when {
+                rollingContext.isNotBlank() ->
+                    "\nPrevious translated ending (strictly maintain narrative flow, $continuityHint):\n\"$rollingContext\"\n"
+                idx == 0 && previousSourceTail.isNotBlank() ->
+                    "\nPrevious page ending (context ONLY for pronoun/tone continuity — do NOT re-translate):\n\"${previousSourceTail.take(220)}\"\n"
+                else -> ""
+            }
+            val repairSection = if (repairHint.isNotBlank()) {
+                "\nQUALITY REPAIR NOTE: $repairHint\n"
             } else ""
 
             val prompt = """
@@ -3318,7 +3359,7 @@ class BoiPokaAiRepository(
                 Source Language: $sourceLabel
                 Target Language: $targetLabel (STRICTLY write the ENTIRE translation in $targetLabel)
                 Style: $toneDirective
-                $glossarySection$continuitySection
+                $glossarySection$continuitySection$repairSection
                 Strict Book-Grade Requirements:
                 1. Translate EVERY sentence and paragraph below completely into publication-quality $targetLabel. Do NOT omit, skip, or summarize any sentence.
                 2. Keep natural $targetLabel sentence structure and idioms (avoid literal robotic source-language word order).
@@ -3395,12 +3436,17 @@ class BoiPokaAiRepository(
             "Pages ${pages.first().pageZero + 1}–${pages.last().pageZero + 1}"
         }
 
+        val leadingTail = pages.firstOrNull()?.previousSourceTail.orEmpty().trim()
+        val leadingContinuitySection = if (leadingTail.isNotBlank()) {
+            "\nPrevious page ending (context ONLY for pronoun/tone continuity — do NOT re-translate):\n\"${leadingTail.take(220)}\"\n"
+        } else ""
+
         val prompt = """
             Book: "$bookTitle" — $pageRangeLabel (Batched Book-Grade Translation)
             Source Language: $sourceLabel
             Target Language: $targetLabel (STRICTLY write ALL translated pages in $targetLabel)
             Style: $toneDirective
-            $glossarySection
+            $glossarySection$leadingContinuitySection
             Strict Book-Grade Multi-Page Requirements:
             1. Translate EVERY sentence and paragraph inside each <<<PAGE_N>>> ... <<<END_PAGE_N>>> block completely into publication-quality $targetLabel. Do NOT omit, merge, or summarize any page.
             2. Keep natural $targetLabel sentence structure and idioms with smooth continuity across consecutive pages.
@@ -4695,8 +4741,8 @@ class BoiPokaAiRepository(
         }
 
         val byokCfg = byokStore?.currentConfig()
-        val savedGeminiKey = byokStore?.getDecryptedGeminiKey().orEmpty().trim()
-        val preferGeminiByok = byokCfg?.mode == AiProviderMode.GOOGLE_GEMINI && savedGeminiKey.isNotEmpty()
+        val geminiTtsPool = currentGeminiKeyPoolOrNull()
+        val preferGeminiByok = byokCfg?.mode == AiProviderMode.GOOGLE_GEMINI && geminiTtsPool != null
         val voiceName = resolveTtsVoiceName(voicePersona)
         val resolvedBcp47 = resolveTtsLanguageCode(languageCode, banglaAccent)
         val styleDirective = buildTtsStyleDirective(voicePersona, narrationStyle)
@@ -4709,19 +4755,20 @@ class BoiPokaAiRepository(
 
         return ttsNetworkMutex.withLock {
             suspend fun trySynthesizeViaGeminiByok(): Result<SynthesizedSpeechAudio> {
-                if (savedGeminiKey.isEmpty()) {
-                    return Result.failure(IllegalStateException("No saved Google Gemini BYOK key."))
-                }
+                val pool = geminiTtsPool
+                    ?: return Result.failure(IllegalStateException("No saved Google Gemini BYOK key."))
                 return try {
                     val audio = withTimeout(TTS_FALLBACK_TIMEOUT_MS + 10_000L) {
-                        ByokRestClient.synthesizeSpeechWithGoogleGemini(
-                            apiKey = savedGeminiKey,
-                            text = cleaned,
-                            voiceName = voiceName,
-                            languageCode = resolvedBcp47.orEmpty(),
-                            styleDirective = styleDirective,
-                            preferLiteModel = preferLiteModel
-                        )
+                        pool.executeWithRotation { apiKey, _ ->
+                            ByokRestClient.synthesizeSpeechWithGoogleGemini(
+                                apiKey = apiKey,
+                                text = cleaned,
+                                voiceName = voiceName,
+                                languageCode = resolvedBcp47.orEmpty(),
+                                styleDirective = styleDirective,
+                                preferLiteModel = preferLiteModel
+                            )
+                        }
                     }
                     _perfMetrics.update { it.copy(totalAiCalls = it.totalAiCalls + 1) }
                     Result.success(audio.copy(usedByok = true))
@@ -4733,7 +4780,7 @@ class BoiPokaAiRepository(
                 }
             }
 
-            // Tier 1A: User's own Google Gemini BYOK key when GOOGLE_GEMINI provider is active
+            // Tier 1A: User's own Google Gemini BYOK key pool when GOOGLE_GEMINI provider is active
             if (preferGeminiByok) {
                 val byokRes = trySynthesizeViaGeminiByok()
                 if (byokRes.isSuccess) {
@@ -4748,7 +4795,7 @@ class BoiPokaAiRepository(
             var nowMs = System.currentTimeMillis()
             val nonUnavailable = candidateNames.filter { it !in unavailableTtsModels }
             if (nonUnavailable.isEmpty()) {
-                if (!preferGeminiByok && savedGeminiKey.isNotEmpty()) {
+                if (!preferGeminiByok && geminiTtsPool != null) {
                     val byokFallback = trySynthesizeViaGeminiByok()
                     if (byokFallback.isSuccess) return@withLock byokFallback
                 }
@@ -4766,8 +4813,8 @@ class BoiPokaAiRepository(
             }
 
             if (readyNames.isEmpty()) {
-                if (!preferGeminiByok && savedGeminiKey.isNotEmpty()) {
-                    Log.w(TAG, "Built-in Firebase TTS cooling down; falling back to saved Gemini BYOK key")
+                if (!preferGeminiByok && geminiTtsPool != null) {
+                    Log.w(TAG, "Built-in Firebase TTS cooling down; falling back to saved Gemini BYOK key pool")
                     val byokFallback = trySynthesizeViaGeminiByok()
                     if (byokFallback.isSuccess) return@withLock byokFallback
                 }
@@ -4892,9 +4939,9 @@ class BoiPokaAiRepository(
                 }
             }
 
-            // Tier 1B: Built-in Firebase TTS hit quota/unavailability -> fall back to saved Gemini BYOK key before dropping to Android Device TTS
-            if (!preferGeminiByok && savedGeminiKey.isNotEmpty()) {
-                Log.w(TAG, "Built-in Firebase TTS failed (${lastError.message}); falling back to saved Gemini BYOK key")
+            // Tier 1B: Built-in Firebase TTS hit quota/unavailability -> fall back to saved Gemini BYOK key pool before dropping to Android Device TTS
+            if (!preferGeminiByok && geminiTtsPool != null) {
+                Log.w(TAG, "Built-in Firebase TTS failed (${lastError.message}); falling back to saved Gemini BYOK key pool")
                 val byokFallback = trySynthesizeViaGeminiByok()
                 if (byokFallback.isSuccess) {
                     return@withLock byokFallback

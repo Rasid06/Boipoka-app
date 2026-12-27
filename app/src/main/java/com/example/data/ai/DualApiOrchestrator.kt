@@ -559,16 +559,120 @@ class GeminiKeyPool(
     private val normalizedKeys: List<String> = keys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
     private val inFlight = Array(normalizedKeys.size) { AtomicInteger(0) }
     private val cooldownUntilMs = ConcurrentHashMap<Int, Long>()
+    private val modelCooldownUntilMs = ConcurrentHashMap<String, Long>()
     private val disabledSlots = ConcurrentHashMap.newKeySet<Int>()
     private val rrCursor = AtomicInteger(0)
 
     val size: Int get() = normalizedKeys.size
+
+    private fun slotModelKey(slot: Int, modelId: String): String = "$slot|${modelId.lowercase()}"
 
     fun isSlotDisabled(slot: Int): Boolean = slot in disabledSlots
 
     fun isSlotCoolingDown(slot: Int): Boolean {
         val until = cooldownUntilMs[slot] ?: return false
         return clockMs() < until
+    }
+
+    fun isSlotModelCoolingDown(slot: Int, modelId: String): Boolean {
+        val until = modelCooldownUntilMs[slotModelKey(slot, modelId)] ?: return false
+        return clockMs() < until
+    }
+
+    /**
+     * Key × Model Free Quota Matrix: tries all healthy non-disabled key slots for `models[0]`
+     * first (least in-flight + round-robin). If EVERY key hits `429`/`503`/timeout on `models[0]`,
+     * drops down the ladder to `models[1]` (e.g., `gemini-3.5-flash-lite`) across those SAME keys —
+     * unlocking separate Google AI Studio free RPM/RPD quota buckets with zero extra cost.
+     */
+    suspend fun <R> executeWithModelLadder(
+        models: List<String>,
+        onKeyOrModelRotated: (slot: Int, modelId: String, error: Throwable) -> Unit = { _, _, _ -> },
+        block: suspend (apiKey: String, slotIndex: Int, modelId: String) -> R
+    ): R {
+        require(normalizedKeys.isNotEmpty()) { "GeminiKeyPool has no API keys configured." }
+        val distinctModels = models.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        require(distinctModels.isNotEmpty()) { "Model ladder must contain at least one model ID." }
+
+        val attemptedPairs = mutableSetOf<String>()
+        var lastError: Throwable? = null
+
+        suspend fun attemptPair(slot: Int, modelId: String): R? {
+            val pairKey = slotModelKey(slot, modelId)
+            attemptedPairs.add(pairKey)
+            inFlight[slot].incrementAndGet()
+            try {
+                val res = block(normalizedKeys[slot], slot, modelId)
+                modelCooldownUntilMs.remove(pairKey)
+                cooldownUntilMs.remove(slot)
+                return res
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                lastError = e
+                onKeyOrModelRotated(slot, modelId, e)
+                if (DualApiOrchestrator.isPermanentAuthOrCreditError(e)) {
+                    disabledSlots.add(slot)
+                    return null
+                }
+                if (DualApiOrchestrator.isRateLimitOrServerBusy(e)) {
+                    modelCooldownUntilMs[pairKey] = clockMs() + keyCooldownMs
+                    return null
+                }
+                throw e
+            } finally {
+                inFlight[slot].decrementAndGet()
+            }
+        }
+
+        // Pass 1: healthy (non-disabled, non-cooling) pairs ordered by model priority then least-loaded key
+        for (modelId in distinctModels) {
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val start = Math.floorMod(rrCursor.getAndIncrement(), normalizedKeys.size)
+                var bestSlot = -1
+                var bestLoad = Int.MAX_VALUE
+                for (offset in normalizedKeys.indices) {
+                    val slot = (start + offset) % normalizedKeys.size
+                    if (slot in disabledSlots) continue
+                    val pairKey = slotModelKey(slot, modelId)
+                    if (pairKey in attemptedPairs) continue
+                    if (isSlotModelCoolingDown(slot, modelId)) continue
+                    val load = inFlight[slot].get()
+                    if (load < bestLoad) {
+                        bestLoad = load
+                        bestSlot = slot
+                    }
+                }
+                if (bestSlot < 0) break
+                attemptPair(bestSlot, modelId)?.let { return it }
+            }
+        }
+
+        // Pass 2: if every healthy pair was already cooling down, try soonest-expiring cooling pair
+        var bestCoolingSlot = -1
+        var bestCoolingModel: String? = null
+        var earliestEnd = Long.MAX_VALUE
+        for (modelId in distinctModels) {
+            for (slot in normalizedKeys.indices) {
+                if (slot in disabledSlots) continue
+                val pairKey = slotModelKey(slot, modelId)
+                if (pairKey in attemptedPairs) continue
+                val endAt = modelCooldownUntilMs[pairKey] ?: Long.MAX_VALUE
+                if (endAt < earliestEnd) {
+                    earliestEnd = endAt
+                    bestCoolingSlot = slot
+                    bestCoolingModel = modelId
+                }
+            }
+        }
+        if (bestCoolingSlot >= 0 && bestCoolingModel != null) {
+            attemptPair(bestCoolingSlot, bestCoolingModel)?.let { return it }
+        }
+
+        throw lastError ?: IllegalStateException(
+            "All ${normalizedKeys.size} Gemini API keys across ${distinctModels.size} models failed or hit rate limit."
+        )
     }
 
     /**

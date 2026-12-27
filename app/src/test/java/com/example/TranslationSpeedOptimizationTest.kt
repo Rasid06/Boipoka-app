@@ -1,8 +1,10 @@
 package com.example
 
-import com.example.data.ai.ByokApiException
-import com.example.data.ai.ByokRestClient
+import androidx.test.core.app.ApplicationProvider
 import com.example.data.ai.AiProviderMode
+import com.example.data.ai.ByokApiException
+import com.example.data.ai.ByokProviderStore
+import com.example.data.ai.ByokRestClient
 import com.example.data.ai.DualApiOrchestrator
 import com.example.data.ai.DualIndexedTask
 import com.example.data.ai.DualProviderLane
@@ -174,5 +176,35 @@ class TranslationSpeedOptimizationTest {
         } finally {
             producer.cancel()
         }
+    }
+
+    @Test
+    fun byokProviderStore_allowsSelectingGoogleGeminiModeWithNoSavedKey_andSupports4Slots() {
+        val store = ByokProviderStore(ApplicationProvider.getApplicationContext())
+        store.clearAllKeysAndReset()
+
+        // Selecting Google Gemini with 0 keys saved must stay on GOOGLE_GEMINI so the user can enter keys
+        store.setProviderMode(AiProviderMode.GOOGLE_GEMINI)
+        val initial = store.currentConfig()
+        assertEquals(AiProviderMode.GOOGLE_GEMINI, initial.mode)
+        assertFalse(initial.hasGeminiKey)
+        assertFalse(initial.isCustomProviderActive)
+
+        // Save 4 distinct keys across slots 0..3
+        for (slot in 0 until ByokProviderStore.MAX_GEMINI_KEYS) {
+            store.saveGeminiApiKeyAtSlot(slot, "AIzaSyTestKeySlot${slot}123456")
+        }
+        val populated = store.currentConfig()
+        assertEquals(4, populated.geminiKeyCount)
+        assertTrue(populated.hasGeminiKey)
+        assertTrue(populated.isCustomProviderActive)
+        assertEquals(4, store.getDecryptedGeminiKeys().size)
+
+        // Clearing all keys resets mode to BUILT_IN, and re-selecting GOOGLE_GEMINI still works cleanly
+        store.clearGeminiApiKey()
+        assertEquals(AiProviderMode.BUILT_IN, store.currentConfig().mode)
+        store.setProviderMode(AiProviderMode.GOOGLE_GEMINI)
+        assertEquals(AiProviderMode.GOOGLE_GEMINI, store.currentConfig().mode)
+        assertFalse(store.currentConfig().hasGeminiKey)
     }
 }

@@ -750,6 +750,8 @@ class BanglaPdfConversionEngine(
 
                 // Streaming Producer–Consumer Pipeline: extract pages cursorZero..endZero concurrently
                 // while parallel Gemini/OpenRouter workers start translating Page 1 immediately.
+                val effectiveGlossaryRef = java.util.concurrent.atomic.AtomicReference(effectiveGlossary)
+                val effectiveGlossaryHashRef = java.util.concurrent.atomic.AtomicReference(effectiveGlossaryHash)
                 val hasWorkRemaining = primedAiPages.isNotEmpty() || cursorZero <= endZero
                 if (hasWorkRemaining) {
                     val orchestrator = aiRepository.createDualOrchestrator()
@@ -773,6 +775,11 @@ class BanglaPdfConversionEngine(
                             val producerJob = launch(Dispatchers.IO) {
                                 val batchBuffer = mutableListOf<BanglaPdfBatchPageInput>()
                                 var batchChars = 0
+                                var lastSourceTail = ""
+                                var extractedAiCount = 0
+                                var midBookGlossaryRefreshed = false
+                                val rollingProperNouns = java.util.concurrent.ConcurrentHashMap<String, Int>()
+                                val recentSampleForGlossary = StringBuilder()
 
                                 suspend fun flushBatch() {
                                     if (batchBuffer.isEmpty()) return
@@ -785,7 +792,55 @@ class BanglaPdfConversionEngine(
                                 }
 
                                 suspend fun enqueuePendingPage(task: DualIndexedTask<String>) {
-                                    val pageInput = BanglaPdfBatchPageInput(task.index, task.payload)
+                                    extractedAiCount += 1
+                                    val currentGlossary = effectiveGlossaryRef.get()
+                                    val pageInput = BanglaPdfBatchPageInput(
+                                        pageZero = task.index,
+                                        sourceText = task.payload,
+                                        previousSourceTail = lastSourceTail
+                                    )
+                                    lastSourceTail = PdfTranslationQualityGuard.extractTrailingSourceContext(task.payload)
+
+                                    // Zero-cost mid-book rolling proper-noun scan: enrich glossary once when >= 5 new recurring names appear
+                                    if (!midBookGlossaryRefreshed && extractedAiCount >= 4) {
+                                        if (recentSampleForGlossary.length < 3_500) {
+                                            recentSampleForGlossary.append(task.payload.take(1_200)).append("\n\n")
+                                        }
+                                        val existingLower = currentGlossary.map { it.sourceTerm.lowercase() }.toSet()
+                                        PdfTranslationQualityGuard.extractFrequentProperNouns(
+                                            text = task.payload,
+                                            excludeLower = existingLower,
+                                            minOccurrences = 1,
+                                            maxNames = 10
+                                        ).forEach { name ->
+                                            rollingProperNouns[name] = (rollingProperNouns[name] ?: 0) + 1
+                                        }
+                                        val recurringNew = rollingProperNouns.entries.count { it.value >= 2 }
+                                        if (extractedAiCount >= 8 && recurringNew >= 5 && recentSampleForGlossary.length >= 600) {
+                                            midBookGlossaryRefreshed = true
+                                            val extraTerms = runCatching {
+                                                aiRepository.extractQuickBookGlossary(
+                                                    openingPagesText = recentSampleForGlossary.toString(),
+                                                    bookId = config.book.id,
+                                                    sourceLanguage = sourceCanon,
+                                                    targetLanguage = targetCanon
+                                                )
+                                            }.getOrDefault(emptyList())
+                                            if (extraTerms.isNotEmpty()) {
+                                                val merged = (currentGlossary + extraTerms)
+                                                    .distinctBy { it.sourceTerm.trim().lowercase() }
+                                                effectiveGlossaryRef.set(merged)
+                                                val mergedHash = PageAiCacheEntity.computeGlossaryHash(
+                                                    config.book.id,
+                                                    targetCanon,
+                                                    merged
+                                                )
+                                                effectiveGlossaryHashRef.set(mergedHash)
+                                                runCatching { extraTerms.forEach { term -> glossaryDao?.upsertGlossary(term) } }
+                                            }
+                                        }
+                                    }
+
                                     val len = task.payload.length
                                     if (len !in 15..SHORT_PAGE_BATCH_MAX_CHARS) {
                                         flushBatch()
@@ -879,7 +934,7 @@ class BanglaPdfConversionEngine(
                                                 sourceText = srcText,
                                                 banglaText = translatedText,
                                                 modelLabel = modelTag,
-                                                glossaryHash = effectiveGlossaryHash
+                                                glossaryHash = effectiveGlossaryHashRef.get()
                                             )
                                             resultsByPageZero[pZero] = ConvertedPageContent(
                                                 sourcePageNumberOneBased = pOne,
@@ -912,9 +967,10 @@ class BanglaPdfConversionEngine(
                                     }
                                 ) { lane, task ->
                                     val unitPages = task.payload
+                                    val activeGlossarySnapshot = effectiveGlossaryRef.get()
                                     val combinedText = unitPages.joinToString("\n\n") { it.sourceText }
-                                    val matchedTerms = matchGlossaryForPage(combinedText, effectiveGlossary)
-                                    val resultPair: Pair<Map<Int, String>, Boolean> = if (unitPages.size > 1) {
+                                    val matchedTerms = matchGlossaryForPage(combinedText, activeGlossarySnapshot)
+                                    val rawResultPair: Pair<Map<Int, String>, Boolean> = if (unitPages.size > 1) {
                                         try {
                                             val batchedMap = aiRepository.translateBatchedPagesForBanglaBookPdfOnLane(
                                                 lane = lane,
@@ -939,7 +995,7 @@ class BanglaPdfConversionEngine(
                                             // Delimiter mismatch -> gracefully fall back to per-page translation inside this worker
                                             val fallbackMap = LinkedHashMap<Int, String>(unitPages.size)
                                             for (single in unitPages) {
-                                                val singleTerms = matchGlossaryForPage(single.sourceText, effectiveGlossary)
+                                                val singleTerms = matchGlossaryForPage(single.sourceText, activeGlossarySnapshot)
                                                 val t = aiRepository.translatePageForBanglaBookPdfOnLane(
                                                     lane = lane,
                                                     extractedText = single.sourceText,
@@ -949,7 +1005,8 @@ class BanglaPdfConversionEngine(
                                                     sourceLanguage = sourceCanon,
                                                     targetLanguage = targetCanon,
                                                     previousPageContext = "",
-                                                    glossaryMatches = singleTerms
+                                                    glossaryMatches = singleTerms,
+                                                    previousSourceTail = single.previousSourceTail
                                                 )
                                                 fallbackMap[single.pageZero] = t
                                             }
@@ -966,7 +1023,8 @@ class BanglaPdfConversionEngine(
                                             sourceLanguage = sourceCanon,
                                             targetLanguage = targetCanon,
                                             previousPageContext = "",
-                                            glossaryMatches = matchedTerms
+                                            glossaryMatches = matchedTerms,
+                                            previousSourceTail = single.previousSourceTail
                                         )
                                         if (lane == DualProviderLane.OPENROUTER &&
                                             targetCanon == "bn" &&
@@ -978,7 +1036,54 @@ class BanglaPdfConversionEngine(
                                         }
                                         mapOf(single.pageZero to translated) to false
                                     }
-                                    resultPair
+
+                                    // Zero-cost local quality audit (<1 ms); auto-repairs ONLY the rare broken page (0 overhead on clean pages)
+                                    val auditedMap = LinkedHashMap<Int, String>(rawResultPair.first)
+                                    for (single in unitPages) {
+                                        val candidate = auditedMap[single.pageZero] ?: continue
+                                        val verdict = PdfTranslationQualityGuard.auditTranslatedPage(
+                                            sourceText = single.sourceText,
+                                            translatedText = candidate,
+                                            targetCanon = targetCanon
+                                        )
+                                        if (!verdict.passed) {
+                                            val repairLane = if (targetCanon == "bn" && aiRepository.hasGeminiLaneAvailable()) {
+                                                DualProviderLane.GEMINI
+                                            } else {
+                                                lane
+                                            }
+                                            val repaired = runCatching {
+                                                val singleTerms = matchGlossaryForPage(single.sourceText, activeGlossarySnapshot)
+                                                aiRepository.translatePageForBanglaBookPdfOnLane(
+                                                    lane = repairLane,
+                                                    extractedText = single.sourceText,
+                                                    bookTitle = config.book.title,
+                                                    pageNumber = single.pageZero,
+                                                    tone = desiredTone,
+                                                    sourceLanguage = sourceCanon,
+                                                    targetLanguage = targetCanon,
+                                                    previousPageContext = "",
+                                                    glossaryMatches = singleTerms,
+                                                    previousSourceTail = single.previousSourceTail,
+                                                    repairHint = "Previous output failed quality check (${verdict.reason}). Translate EVERY sentence faithfully into complete, natural $targetShortName without omitting text, leaving English untranslated, or repeating lines."
+                                                )
+                                            }.getOrNull()
+                                            if (!repaired.isNullOrBlank()) {
+                                                val repairedVerdict = PdfTranslationQualityGuard.auditTranslatedPage(
+                                                    sourceText = single.sourceText,
+                                                    translatedText = repaired,
+                                                    targetCanon = targetCanon
+                                                )
+                                                val shouldUseRepair = repairedVerdict.passed ||
+                                                    (verdict.reason == "truncated" && repaired.length > candidate.length)
+                                                if (shouldUseRepair) {
+                                                    auditedMap[single.pageZero] = repaired
+                                                    recoveryCounter.incrementAndGet()
+                                                }
+                                            }
+                                        }
+                                    }
+                                    auditedMap to rawResultPair.second
                                 }
                                 producerJob.join()
                             } catch (t: Throwable) {

@@ -98,6 +98,14 @@ interface PageAiCacheDao {
         glossaryHash: String = PageAiCacheEntity.DEFAULT_GLOSSARY_HASH
     ): PageAiCacheEntity?
 
+    @Query("SELECT * FROM page_ai_cache WHERE bookId = :bookId AND pageNumber = :pageNumber AND targetLanguage = :targetLanguage AND glossaryHash = :glossaryHash AND summaryBangla != '' ORDER BY updatedAtMillis DESC LIMIT 1")
+    fun observeAnyToneSummaryForPage(
+        bookId: String,
+        pageNumber: Int,
+        targetLanguage: String,
+        glossaryHash: String = PageAiCacheEntity.DEFAULT_GLOSSARY_HASH
+    ): Flow<PageAiCacheEntity?>
+
     @Query("SELECT * FROM page_ai_cache WHERE bookId = :bookId AND pageNumber = :pageNumber AND targetLanguage = :targetLanguage AND glossaryHash = :glossaryHash ORDER BY updatedAtMillis DESC LIMIT 1")
     suspend fun getPageCacheByGlossaryHash(
         bookId: String,

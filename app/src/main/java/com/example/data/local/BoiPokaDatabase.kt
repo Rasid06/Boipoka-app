@@ -243,6 +243,7 @@ abstract class BoiPokaDatabase : RoomDatabase() {
                     BoiPokaDatabase::class.java,
                     "boipoka_studio_v9.db"
                 )
+                    .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
                     .addMigrations(*ALL_MIGRATIONS)
                     .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                     .build()

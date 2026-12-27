@@ -1154,6 +1154,12 @@ class BanglaTtsManager(
                     readAlongCurrentIndex = idx
                     readAlongOnSentenceChanged(idx)
 
+                    // Release stale completed/skipped prefetch references during long chapters
+                    val staleKeys = prefetchedAudio.keys.filter { it < idx }
+                    for (sk in staleKeys) {
+                        prefetchedAudio.remove(sk)?.cancel()
+                    }
+
                     val repo = aiRepository
                     val cacheKey = sentenceCacheKey(sentence)
                     val cachedNow = if (preferredMode != "device" && sentence.length <= 420) {
@@ -1225,10 +1231,12 @@ class BanglaTtsManager(
                         }
 
                         if (audioFile != null && isActive) {
-                            // Start gentle 1-sentence lookahead prefetch ONLY after current sentence is ready
-                            // so audio plays seamlessly without bursting Gemini RPM quota.
+                            // Start gapless lookahead prefetch (2 sentences ahead with >= 2 Gemini keys)
                             if (repo.getTtsCooldownRemainingMs(preferLite) == 0L) {
                                 ensurePrefetched(idx + 1)
+                                if (repo.activeTtsKeyCount() >= 2) {
+                                    ensurePrefetched(idx + 2)
+                                }
                             }
                             _state.update {
                                 it.copy(
@@ -1254,6 +1262,9 @@ class BanglaTtsManager(
                             )
                             if (played && repo.getTtsCooldownRemainingMs(preferLite) == 0L) {
                                 ensurePrefetched(idx + 1)
+                                if (repo.activeTtsKeyCount() >= 2) {
+                                    ensurePrefetched(idx + 2)
+                                }
                             }
                         } else if (isActive) {
                             fallbackNotice = buildAiFallbackNotice(lastAiTtsFailureReason)

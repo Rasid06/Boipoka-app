@@ -215,6 +215,122 @@ object OfflineDictionary {
         "আশা" to OfflineDictEntry("আশা", "hope, expectation", "noun", "Optimistic expectation for the future.")
     )
 
+    private val irregularLemmas: Map<String, String> = mapOf(
+        "went" to "go", "gone" to "go",
+        "saw" to "see", "seen" to "see",
+        "thought" to "think",
+        "knew" to "know", "known" to "know",
+        "felt" to "feel",
+        "told" to "tell",
+        "found" to "find",
+        "spoke" to "speak", "spoken" to "speak",
+        "wrote" to "write", "written" to "write",
+        "began" to "begin", "begun" to "begin",
+        "broke" to "break", "broken" to "break",
+        "chose" to "choose", "chosen" to "choose",
+        "fell" to "fall", "fallen" to "fall",
+        "forgave" to "forgive",
+        "gave" to "give", "given" to "give",
+        "grew" to "grow", "grown" to "grow",
+        "held" to "hold",
+        "kept" to "keep",
+        "left" to "leave",
+        "lost" to "lose",
+        "made" to "make",
+        "meant" to "mean",
+        "met" to "meet",
+        "paid" to "pay",
+        "ran" to "run",
+        "sat" to "sit",
+        "slept" to "sleep",
+        "spent" to "spend",
+        "stood" to "stand",
+        "took" to "take", "taken" to "take",
+        "taught" to "teach",
+        "understood" to "understand",
+        "wept" to "weep",
+        "children" to "child",
+        "men" to "man",
+        "feet" to "foot",
+        "teeth" to "tooth",
+        "lives" to "life",
+        "leaves" to "leaf",
+        "wolves" to "wolf",
+        "knives" to "knife"
+    )
+
+    internal fun generateEnglishLemmaCandidates(lowerWord: String): List<String> {
+        val w = lowerWord.trim().lowercase()
+        if (w.length < 3) return emptyList()
+        val out = linkedSetOf<String>()
+
+        irregularLemmas[w]?.let { out.add(it) }
+
+        if (w.length > 4 && w.endsWith("ies")) {
+            out.add(w.dropLast(3) + "y")
+        }
+        if (w.length > 4 && w.endsWith("ves")) {
+            out.add(w.dropLast(3) + "f")
+            out.add(w.dropLast(3) + "fe")
+        }
+        if (w.length > 4 && w.endsWith("es")) {
+            out.add(w.dropLast(2))
+        }
+        if (w.length > 3 && w.endsWith("s") &&
+            !w.endsWith("ss") && !w.endsWith("us") && !w.endsWith("is")
+        ) {
+            out.add(w.dropLast(1))
+        }
+        if (w.length > 4 && w.endsWith("ied")) {
+            out.add(w.dropLast(3) + "y")
+        }
+        if (w.length > 5 && w.endsWith("ing")) {
+            val stem = w.dropLast(3)
+            if (stem.length >= 3 && stem.last() == stem[stem.length - 2] &&
+                stem.last() !in "aeiou"
+            ) {
+                out.add(stem.dropLast(1))
+            }
+            out.add(stem)
+            out.add(stem + "e")
+        }
+        if (w.length > 4 && w.endsWith("ed")) {
+            val stem = w.dropLast(2)
+            if (stem.length >= 3 && stem.last() == stem[stem.length - 2] &&
+                stem.last() !in "aeiou"
+            ) {
+                out.add(stem.dropLast(1))
+            }
+            out.add(stem)
+            out.add(w.dropLast(1))
+        }
+        if (w.length > 5 && w.endsWith("ily")) {
+            out.add(w.dropLast(3) + "y")
+        } else if (w.length > 5 && w.endsWith("ly")) {
+            out.add(w.dropLast(2))
+            out.add(w.dropLast(2) + "e")
+        }
+        if (w.length > 4 && w.endsWith("ier")) {
+            out.add(w.dropLast(3) + "y")
+        }
+        if (w.length > 5 && w.endsWith("iest")) {
+            out.add(w.dropLast(4) + "y")
+        }
+        if (w.length > 4 && w.endsWith("er")) {
+            out.add(w.dropLast(2))
+            out.add(w.dropLast(1))
+        }
+        if (w.length > 5 && w.endsWith("est")) {
+            out.add(w.dropLast(3))
+            out.add(w.dropLast(2))
+        }
+        if (w.length > 6 && w.endsWith("ness")) {
+            out.add(w.dropLast(4))
+        }
+
+        return out.filter { it.length >= 2 && it != w }
+    }
+
     fun totalOfflineEntries(): Int = e2b.size + b2e.size
 
     fun lookup(word: String, sourceLang: String, targetLang: String): OfflineDictEntry? {
@@ -226,17 +342,8 @@ object OfflineDictionary {
         if ((cSrc in setOf("en", "auto", "und")) && cTgt == "bn") {
             val lower = raw.lowercase()
             e2b[lower]?.let { return it }
-            // Basic English plural/verb inflection normalization for offline single-word hits
-            if (lower.length > 4 && lower.endsWith("s") && !lower.endsWith("ss")) {
-                e2b[lower.dropLast(1)]?.let { return it }
-            }
-            if (lower.length > 5 && lower.endsWith("ed")) {
-                e2b[lower.dropLast(2)]?.let { return it }
-                e2b[lower.dropLast(1)]?.let { return it }
-            }
-            if (lower.length > 5 && lower.endsWith("ing")) {
-                e2b[lower.dropLast(3)]?.let { return it }
-                e2b[lower.dropLast(3) + "e"]?.let { return it }
+            for (lemma in generateEnglishLemmaCandidates(lower)) {
+                e2b[lemma]?.let { return it }
             }
         }
         if ((cSrc in setOf("bn", "auto", "und")) && cTgt == "en") {

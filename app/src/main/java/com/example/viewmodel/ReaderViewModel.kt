@@ -353,13 +353,7 @@ class ReaderViewModel(
         val gHash = PageAiCacheEntity.computeGlossaryHash(bookId, resolvedTarget, glossary)
         Triple(page, resolvedTarget, gHash)
     }.flatMapLatest { (page, resolvedTarget, gHash) ->
-        combine(
-            pageAiCacheDao.observePageCache(bookId, page, resolvedTarget, "literary", gHash),
-            pageAiCacheDao.observePageCache(bookId, page, resolvedTarget, "modern", gHash),
-            pageAiCacheDao.observePageCache(bookId, page, resolvedTarget, "academic", gHash)
-        ) { lit, mod, acad ->
-            listOfNotNull(lit, mod, acad).firstOrNull { it.summaryBangla.isNotBlank() }
-        }
+        pageAiCacheDao.observeAnyToneSummaryForPage(bookId, page, resolvedTarget, gHash)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
 
     init {

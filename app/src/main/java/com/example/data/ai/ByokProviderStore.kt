@@ -294,6 +294,7 @@ class ByokProviderStore(context: Context) {
         var mode = AiProviderMode.fromId(prefs.getString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id))
 
         val maskedSlots = MutableList(MAX_GEMINI_KEYS) { "" }
+        var clearedCorruptGeminiKey = false
         for (slot in 0 until MAX_GEMINI_KEYS) {
             val memKey = memoryGeminiKeys[slot]
             val encKeyPref = geminiEncPrefKey(slot)
@@ -308,6 +309,7 @@ class ByokProviderStore(context: Context) {
                     } else {
                         // Self-heal stale/corrupt ciphertext after Keystore reset or backup restore
                         prefs.edit().remove(encKeyPref).remove(maskedKeyPref).apply()
+                        clearedCorruptGeminiKey = true
                         false
                     }
                 }
@@ -318,7 +320,7 @@ class ByokProviderStore(context: Context) {
             }
         }
         val hasGem = maskedSlots.any { it.isNotBlank() }
-        if (!hasGem && mode == AiProviderMode.GOOGLE_GEMINI) {
+        if (!hasGem && clearedCorruptGeminiKey && mode == AiProviderMode.GOOGLE_GEMINI) {
             mode = AiProviderMode.BUILT_IN
             prefs.edit().putString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id).apply()
         }

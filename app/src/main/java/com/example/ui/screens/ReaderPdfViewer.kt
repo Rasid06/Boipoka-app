@@ -225,6 +225,7 @@ fun ContinuousPdfCanvas(
         }
             .distinctUntilChanged()
             .collect { pageIdx ->
+                session?.prefetchAdjacentPages(pageIdx)
                 onVisiblePageChanged(pageIdx)
             }
     }
@@ -387,6 +388,7 @@ fun PageFlipPdfCanvas(
         snapshotFlow { pagerState.settledPage }
             .distinctUntilChanged()
             .collect { pageIdx ->
+                session?.prefetchAdjacentPages(pageIdx)
                 onVisiblePageChanged(pageIdx)
             }
     }
@@ -679,7 +681,12 @@ private fun PdfInteractivePageItem(
             bitmap = rendered
             aspectRatio = session.getAspectRatio(pageIndex)
         }
+    }
+
+    LaunchedEffect(session, pageIndex) {
         if (textLayout == null) {
+            // Brief deferral avoids burning PDFBox CPU on intermediate pages during rapid flings
+            kotlinx.coroutines.delay(45L)
             textLayout = session.extractPageTextLayout(pageIndex)
         }
     }
@@ -847,9 +854,12 @@ private fun PdfInteractivePageItem(
             }
     ) {
         val currentBitmap = bitmap
-        if (currentBitmap != null && !currentBitmap.isRecycled) {
+        val memoizedImageBitmap = remember(currentBitmap) {
+            currentBitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
+        }
+        if (memoizedImageBitmap != null) {
             Image(
-                bitmap = currentBitmap.asImageBitmap(),
+                bitmap = memoizedImageBitmap,
                 contentDescription = "PDF Page ${pageIndex + 1} of $totalPages",
                 contentScale = ContentScale.FillBounds,
                 colorFilter = colorFilter,
