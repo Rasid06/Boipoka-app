@@ -494,8 +494,8 @@ class ByokProviderStore(context: Context) {
                     val bare = lower.removePrefix("models/")
                     when {
                         bare.startsWith("gemini-2.5-flash-lite") -> AiModelConstants.BYOK_FREE_FLASH_LITE
-                        // Hydrogen has no AI Studio free quota -> always use free Flash on a BYOK key.
-                        bare == AiModelConstants.FIREBASE_HYDROGEN_4 -> DEFAULT_GEMINI_BYOK_MODEL
+                        // Firebase-only models (helium/hydrogen) have no AI Studio free quota -> always use free Flash on a BYOK key.
+                        AiModelConstants.isFirebaseOnlyBuiltInModel(bare) -> DEFAULT_GEMINI_BYOK_MODEL
                         bare.startsWith("gemini-2.0") ||
                             bare.startsWith("gemini-2.5") ||
                             bare.startsWith("gemini-1.5") ||

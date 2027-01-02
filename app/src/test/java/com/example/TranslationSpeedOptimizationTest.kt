@@ -36,6 +36,9 @@ class TranslationSpeedOptimizationTest {
         assertEquals("MINIMAL", spec38?.level)
         assertNull(spec38?.budget)
 
+        val specHelium = ByokRestClient.resolveGeminiThinkingSpec("gemini-helium", disableThinking = true)
+        assertEquals("MINIMAL", specHelium?.level)
+
         val spec4 = ByokRestClient.resolveGeminiThinkingSpec("gemini-4-hydrogen", disableThinking = true)
         assertEquals("MINIMAL", spec4?.level)
 

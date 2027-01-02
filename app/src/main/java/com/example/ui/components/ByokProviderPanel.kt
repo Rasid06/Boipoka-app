@@ -771,7 +771,7 @@ fun ByokProviderConfigPanel(
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
                         )
                         Text(
-                            text = "নিজের কী-তে কোটা (HTTP 429) শেষ হলে বা এরর হলে অটোমেটিক ফ্রি বিল্ট-ইন AI (gemini-4-hydrogen) ব্যবহার করবে",
+                            text = "নিজের কী-তে কোটা (HTTP 429) শেষ হলে বা এরর হলে অটোমেটিক ফ্রি বিল্ট-ইন AI (gemini-helium) ব্যবহার করবে",
                             style = BanglaCaptionStyle,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

@@ -510,7 +510,7 @@ object ByokRestClient {
         val lower = modelId.lowercase()
         return when {
             lower.contains("2.5") -> GeminiThinkingSpec(budget = 0)
-            lower.contains("3.5-flash-lite") || lower.startsWith("gemini-3.8") || lower.startsWith("gemini-4") ->
+            lower.contains("3.5-flash-lite") || lower.startsWith("gemini-3.8") || lower.startsWith("gemini-4") || lower.startsWith("gemini-helium") ->
                 GeminiThinkingSpec(level = "MINIMAL")
             else -> null
         }
@@ -994,10 +994,23 @@ object ByokRestClient {
 
         for (modelName in candidateModels) {
             val endpoint = URL("$GEMINI_API_BASE$modelName:generateContent")
-            val promptText = if (styleDirective.isNotBlank() && modelName != MODEL_TTS_PREVIEW_FALLBACK) {
-                "$styleDirective:\n$cleanText"
-            } else {
-                cleanText
+            val userPart = JSONObject().apply {
+                put("text", cleanText)
+                if (styleDirective.isNotBlank() && modelName != MODEL_TTS_PREVIEW_FALLBACK) {
+                    put("speechMetadata", JSONObject().put("style", styleDirective))
+                }
+            }
+            val speechConfigObj = JSONObject().apply {
+                if (languageCode.isNotBlank() && modelName != MODEL_TTS_PREVIEW_FALLBACK) {
+                    put("languageCode", languageCode)
+                }
+                put(
+                    "voiceConfig",
+                    JSONObject().put(
+                        "prebuiltVoiceConfig",
+                        JSONObject().put("voiceName", voiceName)
+                    )
+                )
             }
             val payload = JSONObject().apply {
                 put(
@@ -1005,7 +1018,7 @@ object ByokRestClient {
                     JSONArray().put(
                         JSONObject().apply {
                             put("role", "user")
-                            put("parts", JSONArray().put(JSONObject().put("text", promptText)))
+                            put("parts", JSONArray().put(userPart))
                         }
                     )
                 )
@@ -1013,18 +1026,7 @@ object ByokRestClient {
                     "generationConfig",
                     JSONObject().apply {
                         put("responseModalities", JSONArray().put("AUDIO"))
-                        put(
-                            "speechConfig",
-                            JSONObject().apply {
-                                put(
-                                    "voiceConfig",
-                                    JSONObject().put(
-                                        "prebuiltVoiceConfig",
-                                        JSONObject().put("voiceName", voiceName)
-                                    )
-                                )
-                            }
-                        )
+                        put("speechConfig", speechConfigObj)
                     }
                 )
             }
@@ -1408,8 +1410,8 @@ object ByokRestClient {
 
                 val lower = safeId.lowercase()
                 if (!lower.startsWith("gemini")) continue
-                // Hydrogen has 0 AI Studio free-tier quota (served free via Firebase Built-in AI only).
-                if (lower == AiModelConstants.FIREBASE_HYDROGEN_4) continue
+                // Firebase-only models (helium/hydrogen) have 0 AI Studio free-tier quota (served free via Firebase Built-in AI only).
+                if (AiModelConstants.isFirebaseOnlyBuiltInModel(lower)) continue
                 val excluded = lower.contains("embedding") ||
                     lower.contains("imagen") ||
                     lower.contains("aqa") ||

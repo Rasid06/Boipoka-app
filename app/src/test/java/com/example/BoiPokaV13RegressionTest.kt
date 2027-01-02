@@ -85,7 +85,8 @@ class BoiPokaV13RegressionTest {
 
     @Test
     fun `Gemini text and TTS models match officially supported Firebase AI Logic endpoints`() {
-        assertEquals("gemini-4-hydrogen", MODEL_STANDARD)
+        assertEquals("gemini-helium", MODEL_STANDARD)
+        assertEquals("gemini-4-hydrogen", com.example.data.ai.MODEL_HYDROGEN_FALLBACK)
         assertEquals("gemini-3.5-flash-lite", MODEL_LITE)
         assertEquals("gemini-3.8-flash-tts", MODEL_TTS)
         assertEquals("gemini-3.8-flash-lite-tts", MODEL_TTS_LITE)

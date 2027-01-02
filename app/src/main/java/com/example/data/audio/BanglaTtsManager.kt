@@ -33,10 +33,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 private const val TAG = "BanglaTtsManager"
@@ -121,6 +124,14 @@ class BanglaTtsManager(
     private var readAlongOnSentenceChanged: (Int) -> Unit = {}
     private var readAlongOnCompleted: () -> Unit = {}
     private var activeUtteranceAwaiter: ((Boolean) -> Unit)? = null
+    private val deviceUtteranceGen = AtomicLong(0L)
+    @Volatile
+    private var activeDeviceUtterancePrefix: String = ""
+    @Volatile
+    private var activeReadAlongUtteranceId: String = ""
+    @Volatile
+    private var ttsInitialized: Boolean = false
+    private val ttsInitDeferred = CompletableDeferred<Boolean>()
     @Volatile
     private var lastAiTtsFailureReason: String? = null
     @Volatile
@@ -220,26 +231,41 @@ class BanglaTtsManager(
 
                     engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
-                            val chunkNum = utteranceId?.substringAfterLast("_chunk_")?.toIntOrNull()
+                            if (utteranceId == null) return
+                            if (utteranceId.startsWith("ra_")) {
+                                if (utteranceId != activeReadAlongUtteranceId) return
+                                _state.update { it.copy(loading = false, speaking = true, errorMessage = null) }
+                                return
+                            }
+                            val prefix = activeDeviceUtterancePrefix
+                            if (prefix.isEmpty() || !utteranceId.startsWith(prefix)) return
+                            val chunkNum = utteranceId.substringAfterLast("_chunk_").toIntOrNull()
                             _state.update {
                                 it.copy(
                                     loading = false,
                                     speaking = true,
+                                    errorMessage = null,
                                     currentChunk = chunkNum ?: it.currentChunk
                                 )
                             }
                         }
 
                         override fun onDone(utteranceId: String?) {
-                            val awaiter = activeUtteranceAwaiter
-                            if (awaiter != null && utteranceId?.startsWith("ra_") == true) {
+                            if (utteranceId == null) return
+                            if (utteranceId.startsWith("ra_")) {
+                                if (utteranceId != activeReadAlongUtteranceId) return
+                                activeReadAlongUtteranceId = ""
+                                val awaiter = activeUtteranceAwaiter
                                 activeUtteranceAwaiter = null
-                                awaiter(true)
+                                awaiter?.invoke(true)
                                 return
                             }
+                            val prefix = activeDeviceUtterancePrefix
+                            if (prefix.isEmpty() || !utteranceId.startsWith(prefix)) return
                             val current = _state.value
-                            val chunkNum = utteranceId?.substringAfterLast("_chunk_")?.toIntOrNull()
+                            val chunkNum = utteranceId.substringAfterLast("_chunk_").toIntOrNull()
                             if (chunkNum == null || chunkNum >= current.totalChunks) {
+                                activeDeviceUtterancePrefix = ""
                                 abandonAudioFocus()
                                 _state.update {
                                     it.copy(
@@ -257,12 +283,18 @@ class BanglaTtsManager(
                         @Deprecated("Deprecated in Android API")
                         override fun onError(utteranceId: String?) {
                             Log.w(TAG, "Android TTS utterance error (utteranceId=$utteranceId)")
-                            val awaiter = activeUtteranceAwaiter
-                            if (awaiter != null && utteranceId?.startsWith("ra_") == true) {
+                            if (utteranceId == null) return
+                            if (utteranceId.startsWith("ra_")) {
+                                if (utteranceId != activeReadAlongUtteranceId) return
+                                activeReadAlongUtteranceId = ""
+                                val awaiter = activeUtteranceAwaiter
                                 activeUtteranceAwaiter = null
-                                awaiter(false)
+                                awaiter?.invoke(false)
                                 return
                             }
+                            val prefix = activeDeviceUtterancePrefix
+                            if (prefix.isEmpty() || !utteranceId.startsWith(prefix)) return
+                            activeDeviceUtterancePrefix = ""
                             abandonAudioFocus()
                             _state.update {
                                 it.copy(
@@ -278,12 +310,18 @@ class BanglaTtsManager(
 
                         override fun onError(utteranceId: String?, errorCode: Int) {
                             Log.w(TAG, "Android TTS utterance error (utteranceId=$utteranceId, errorCode=$errorCode)")
-                            val awaiter = activeUtteranceAwaiter
-                            if (awaiter != null && utteranceId?.startsWith("ra_") == true) {
+                            if (utteranceId == null) return
+                            if (utteranceId.startsWith("ra_")) {
+                                if (utteranceId != activeReadAlongUtteranceId) return
+                                activeReadAlongUtteranceId = ""
+                                val awaiter = activeUtteranceAwaiter
                                 activeUtteranceAwaiter = null
-                                awaiter(false)
+                                awaiter?.invoke(false)
                                 return
                             }
+                            val prefix = activeDeviceUtterancePrefix
+                            if (prefix.isEmpty() || !utteranceId.startsWith(prefix)) return
+                            activeDeviceUtterancePrefix = ""
                             abandonAudioFocus()
                             _state.update {
                                 it.copy(
@@ -298,6 +336,8 @@ class BanglaTtsManager(
                         }
                     })
 
+                    ttsInitialized = true
+                    ttsInitDeferred.complete(true)
                     _state.update {
                         it.copy(
                             ready = true,
@@ -305,12 +345,23 @@ class BanglaTtsManager(
                             availableDeviceVoiceCount = installedCount
                         )
                     }
+                } else {
+                    ttsInitialized = false
+                    ttsInitDeferred.complete(false)
                 }
             } else {
                 Log.w(TAG, "Offline Android TTS unavailable (status=$status); Gemini AI voices remain active.")
                 tts = null
+                ttsInitialized = false
+                ttsInitDeferred.complete(false)
             }
         }
+    }
+
+    private suspend fun awaitDeviceTtsReady(): TextToSpeech? {
+        if (ttsInitialized) return tts
+        val ready = withTimeoutOrNull(2_500L) { ttsInitDeferred.await() } ?: false
+        return if (ready) tts else tts?.takeIf { ttsInitialized }
     }
 
     private fun requestAudioFocus(continuousAudiobook: Boolean = false): Boolean {
@@ -495,8 +546,24 @@ class BanglaTtsManager(
         val persona = current.voicePersona
 
         if (preferredMode == "device") {
-            val locale = if (effectiveLang == "bn") banglaLocale else LanguageRegistry.toLocale(effectiveLang)
-            speakViaDeviceTts(cleaned, tag, locale, effectiveLang)
+            playbackJob = scope.launch {
+                val locale = if (effectiveLang == "bn") banglaLocale else LanguageRegistry.toLocale(effectiveLang)
+                _state.update {
+                    it.copy(
+                        loading = !ttsInitialized,
+                        speaking = false,
+                        activeTag = tag,
+                        activeLanguage = effectiveLang,
+                        activeEngineLabel = "Offline Voice",
+                        statusNotice = null,
+                        errorMessage = null
+                    )
+                }
+                awaitDeviceTtsReady()
+                if (isActive) {
+                    speakViaDeviceTts(cleaned, tag, locale, effectiveLang)
+                }
+            }
             return
         }
 
@@ -519,7 +586,7 @@ class BanglaTtsManager(
                 )
             }
 
-            // Tier 1: Gemini Flash TTS (gemini-3.1-flash-tts-preview via Firebase AI Logic)
+            // Tier 1: Gemini Flash TTS via Firebase AI Logic / BYOK
             if (aiRepository != null) {
                 val aiPlayed = tryPlayHumanAiChunks(
                     text = cleaned,
@@ -537,15 +604,18 @@ class BanglaTtsManager(
 
             // Tier 2: Built-in Android TextToSpeech fallback (when offline or AI TTS unavailable)
             if (isActive) {
-                val locale = if (effectiveLang == "bn") banglaLocale else LanguageRegistry.toLocale(effectiveLang)
-                val reason = buildAiFallbackNotice(lastAiTtsFailureReason)
-                speakViaDeviceTts(
-                    text = cleaned,
-                    tag = tag,
-                    locale = locale,
-                    languageCode = effectiveLang,
-                    fallbackReason = reason
-                )
+                awaitDeviceTtsReady()
+                if (isActive) {
+                    val locale = if (effectiveLang == "bn") banglaLocale else LanguageRegistry.toLocale(effectiveLang)
+                    val reason = buildAiFallbackNotice(lastAiTtsFailureReason)
+                    speakViaDeviceTts(
+                        text = cleaned,
+                        tag = tag,
+                        locale = locale,
+                        languageCode = effectiveLang,
+                        fallbackReason = reason
+                    )
+                }
             }
         }
     }
@@ -567,7 +637,7 @@ class BanglaTtsManager(
         var nextChunkDeferred: Deferred<File?>? = null
         try {
             for ((index, chunk) in chunks.withIndex()) {
-                val cacheKey = hashKey("gemini_tts_pro_v2|$qualityTag|$styleTag|$accentTag|$languageCode|$voicePersona|$chunk")
+                val cacheKey = hashKey("gemini_tts_pro_v3|$qualityTag|$styleTag|$accentTag|$languageCode|$voicePersona|$chunk")
                 val cachedFile = findCachedAudioFile(cacheKey)
                 val cooldownMs = if (cachedFile == null) repo.getTtsCooldownRemainingMs(preferLiteModel) else 0L
                 val audioFile = when {
@@ -615,7 +685,7 @@ class BanglaTtsManager(
                 // Prefetch ONLY the single next chunk while this chunk plays, and only when not cooling down
                 if (index + 1 < chunks.size && repo.getTtsCooldownRemainingMs(preferLiteModel) == 0L) {
                     val nextChunk = chunks[index + 1]
-                    val nextKey = hashKey("gemini_tts_pro_v2|$qualityTag|$styleTag|$accentTag|$languageCode|$voicePersona|$nextChunk")
+                    val nextKey = hashKey("gemini_tts_pro_v3|$qualityTag|$styleTag|$accentTag|$languageCode|$voicePersona|$nextChunk")
                     nextChunkDeferred = scope.async(Dispatchers.IO) {
                         getOrSynthesizeAiAudioFile(
                             repo = repo,
@@ -649,6 +719,7 @@ class BanglaTtsManager(
                 val st = _state.value
                 val playedOk = playAudioFile(audioFile, st.speechRate, st.speechPitch, st.volume)
                 if (!playedOk) {
+                    evictCachedAudio(cacheKey, audioFile)
                     val locale = if (languageCode == "bn") banglaLocale else LanguageRegistry.toLocale(languageCode)
                     speakSingleSentenceDeviceTts(chunk, locale, languageCode, index)
                 }
@@ -744,62 +815,89 @@ class BanglaTtsManager(
         outFile
     }
 
+    private fun evictCachedAudio(cacheKey: String, file: File) {
+        memoryAudioCache.remove(cacheKey)
+        runCatching {
+            if (file.exists()) file.delete()
+        }.onFailure { e ->
+            Log.w(TAG, "Failed to delete corrupt cached TTS audio file ${file.name}: ${e.message}", e)
+        }
+    }
+
     private suspend fun playAudioFile(
         file: File,
         speed: Float,
         pitch: Float,
         volume: Float
-    ): Boolean = suspendCancellableCoroutine { cont ->
-        val player = MediaPlayer()
-        activeMediaPlayer = player
-        try {
-            player.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            player.setDataSource(file.absolutePath)
-            val safeVol = volume.coerceIn(0.2f, 1.0f)
-            player.setVolume(safeVol, safeVol)
-            player.setOnPreparedListener { mp ->
-                try {
-                    mp.playbackParams = PlaybackParams()
-                        .setSpeed(speed.coerceIn(0.7f, 1.6f))
-                        .setPitch(pitch.coerceIn(0.75f, 1.35f))
-                } catch (e: Exception) {
-                    Log.w(TAG, "PlaybackParams unsupported on this device; playing at default speed: ${e.message}", e)
+    ): Boolean {
+        if (!file.exists() || file.length() <= 44L) {
+            Log.w(TAG, "Skipping missing/corrupt TTS audio file: ${file.name} (${file.length()} bytes)")
+            return false
+        }
+        return suspendCancellableCoroutine { cont ->
+            val resumed = AtomicBoolean(false)
+            fun finish(ok: Boolean) {
+                if (resumed.compareAndSet(false, true) && cont.isActive) {
+                    cont.resume(ok)
                 }
-                mp.start()
             }
-            player.setOnCompletionListener { mp ->
-                releaseMediaPlayer(mp)
-                if (cont.isActive) cont.resume(true)
-            }
-            player.setOnErrorListener { mp, what, extra ->
-                Log.w(TAG, "MediaPlayer error what=$what extra=$extra")
-                _state.update {
-                    it.copy(
-                        errorMessage = "অডিও প্লে করা যায়নি (কোড $what)। অফলাইন ভয়েসে চেষ্টা করা হচ্ছে।"
-                    )
-                }
-                releaseMediaPlayer(mp)
-                if (cont.isActive) cont.resume(false)
-                true
-            }
-            cont.invokeOnCancellation {
-                releaseMediaPlayer(player)
-            }
-            player.prepareAsync()
-        } catch (e: Exception) {
-            Log.w(TAG, "MediaPlayer setup failed: ${e.message}", e)
-            _state.update {
-                it.copy(
-                    errorMessage = "অডিও ফাইল প্রস্তুত করা যায়নি। অফলাইন ভয়েসে চেষ্টা করা হচ্ছে।"
+
+            val player = MediaPlayer()
+            activeMediaPlayer = player
+            try {
+                player.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
                 )
+                player.setDataSource(file.absolutePath)
+                val safeVol = volume.coerceIn(0.2f, 1.0f)
+                player.setVolume(safeVol, safeVol)
+                player.setOnPreparedListener { mp ->
+                    if (resumed.get() || !cont.isActive) {
+                        releaseMediaPlayer(mp)
+                        return@setOnPreparedListener
+                    }
+                    val needsParams = kotlin.math.abs(speed - 1.0f) > 0.02f ||
+                        kotlin.math.abs(pitch - 1.0f) > 0.02f
+                    if (needsParams) {
+                        try {
+                            mp.playbackParams = PlaybackParams()
+                                .setSpeed(speed.coerceIn(0.7f, 1.6f))
+                                .setPitch(pitch.coerceIn(0.75f, 1.35f))
+                        } catch (e: Exception) {
+                            Log.w(TAG, "PlaybackParams unsupported on this device; playing at default speed: ${e.message}", e)
+                        }
+                    }
+                    try {
+                        if (!mp.isPlaying) mp.start()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "MediaPlayer.start() failed: ${e.message}", e)
+                        releaseMediaPlayer(mp)
+                        finish(false)
+                    }
+                }
+                player.setOnCompletionListener { mp ->
+                    releaseMediaPlayer(mp)
+                    finish(true)
+                }
+                player.setOnErrorListener { mp, what, extra ->
+                    Log.w(TAG, "MediaPlayer error what=$what extra=$extra; falling back to device TTS.")
+                    releaseMediaPlayer(mp)
+                    finish(false)
+                    true
+                }
+                cont.invokeOnCancellation {
+                    resumed.set(true)
+                    releaseMediaPlayer(player)
+                }
+                player.prepareAsync()
+            } catch (e: Exception) {
+                Log.w(TAG, "MediaPlayer setup failed: ${e.message}; falling back to device TTS.", e)
+                releaseMediaPlayer(player)
+                finish(false)
             }
-            releaseMediaPlayer(player)
-            if (cont.isActive) cont.resume(false)
         }
     }
 
@@ -841,10 +939,12 @@ class BanglaTtsManager(
             return
         }
 
+        activeDeviceUtterancePrefix = ""
+        activeReadAlongUtteranceId = ""
         engine.stop()
         val langResult = engine.setLanguage(locale)
 
-        selectBestDeviceVoice(engine, languageCode)?.let { bestVoice ->
+        selectBestDeviceVoice(engine, languageCode, locale)?.let { bestVoice ->
             try {
                 engine.voice = bestVoice
             } catch (e: Exception) {
@@ -876,6 +976,8 @@ class BanglaTtsManager(
         }
 
         val chunks = splitIntoSpeechChunks(text)
+        val prefix = "dev_${deviceUtteranceGen.incrementAndGet()}_"
+        activeDeviceUtterancePrefix = prefix
         _state.update {
             it.copy(
                 loading = false,
@@ -885,14 +987,15 @@ class BanglaTtsManager(
                 activeEngineLabel = "Offline Voice",
                 currentChunk = 1,
                 totalChunks = chunks.size,
-                statusNotice = notice
+                statusNotice = notice,
+                errorMessage = null
             )
         }
 
         var failed = false
         chunks.forEachIndexed { index, chunk ->
             val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            val utteranceId = "${tag}_chunk_${index + 1}"
+            val utteranceId = "${prefix}chunk_${index + 1}"
             val result = engine.speak(chunk, queueMode, ttsBundle, utteranceId)
             if (result != TextToSpeech.SUCCESS) {
                 Log.w(TAG, "Android TTS engine.speak returned error ($result) for utteranceId=$utteranceId")
@@ -901,6 +1004,7 @@ class BanglaTtsManager(
             }
         }
         if (failed) {
+            activeDeviceUtterancePrefix = ""
             abandonAudioFocus()
             _state.update {
                 it.copy(
@@ -914,27 +1018,39 @@ class BanglaTtsManager(
         }
     }
 
-    private fun selectBestDeviceVoice(engine: TextToSpeech, languageCode: String): Voice? {
+    private fun selectBestDeviceVoice(
+        engine: TextToSpeech,
+        languageCode: String,
+        preferredLocale: Locale? = null
+    ): Voice? {
         return try {
             val allVoices = engine.voices ?: return null
             val targetBase = languageCode.substringBefore('-').lowercase()
-            allVoices
-                .filter { v ->
-                    v.locale.language.equals(targetBase, ignoreCase = true) &&
-                        !v.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
-                }
-                .maxByOrNull { v ->
-                    var score = v.quality
-                    if (targetBase == "bn" && v.locale.country.equals("BD", ignoreCase = true)) score += 120
-                    if (targetBase == "bn" && v.locale.country.equals("IN", ignoreCase = true)) score += 90
-                    if (v.name.contains("network", ignoreCase = true) || v.name.contains("neural", ignoreCase = true)) {
-                        score += 200
-                    }
-                    if (v.name.contains("local", ignoreCase = true) && v.quality >= Voice.QUALITY_HIGH) {
-                        score += 80
-                    }
-                    score
-                }
+            val preferredCountry = preferredLocale?.country?.takeIf { it.isNotBlank() }
+                ?: languageCode.substringAfter('-', "").takeIf { it.isNotBlank() }
+            val matching = allVoices.filter { v ->
+                v.locale.language.equals(targetBase, ignoreCase = true) &&
+                    !v.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+            }
+            if (matching.isEmpty()) return null
+
+            // Prefer local offline voices whenever at least one is installed so English TTS never
+            // picks an en-*-network voice that stalls or fails with ERROR_NETWORK / ERROR_NETWORK_TIMEOUT.
+            val offlineVoices = matching.filter { v ->
+                !v.isNetworkConnectionRequired && !v.name.contains("network", ignoreCase = true)
+            }
+            val pool = offlineVoices.ifEmpty { matching }
+            pool.maxByOrNull { v ->
+                scoreDeviceVoice(
+                    name = v.name,
+                    localeLanguage = v.locale.language,
+                    localeCountry = v.locale.country,
+                    quality = v.quality,
+                    requiresNetwork = v.isNetworkConnectionRequired,
+                    targetLanguageCode = languageCode,
+                    preferredCountry = preferredCountry
+                )
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to select best offline device TTS voice ($languageCode): ${e.message}", e)
             null
@@ -1037,6 +1153,8 @@ class BanglaTtsManager(
         playbackJob?.cancel()
         playbackJob = null
         activeUtteranceAwaiter = null
+        activeDeviceUtterancePrefix = ""
+        activeReadAlongUtteranceId = ""
         releaseMediaPlayer(activeMediaPlayer)
         tts?.stop()
         abandonAudioFocus()
@@ -1107,7 +1225,7 @@ class BanglaTtsManager(
             val prefetchedAudio = mutableMapOf<Int, Deferred<File?>>()
 
             fun sentenceCacheKey(sentence: String): String =
-                hashKey("gemini_tts_pro_v2|$qualityTag|$styleTag|$accentTag|$effectiveLang|$persona|$sentence")
+                hashKey("gemini_tts_pro_v3|$qualityTag|$styleTag|$accentTag|$effectiveLang|$persona|$sentence")
 
             fun ensurePrefetched(sentenceIdx: Int, allowDuringCooldown: Boolean = false) {
                 val repo = aiRepository ?: return
@@ -1252,6 +1370,9 @@ class BanglaTtsManager(
                             }
                             val st = _state.value
                             played = playAudioFile(audioFile, st.speechRate, st.speechPitch, st.volume)
+                            if (!played) {
+                                evictCachedAudio(cacheKey, audioFile)
+                            }
                         } else if (sentence.length > 420 && isActive) {
                             played = tryPlaySingleSentenceHumanAi(
                                 sentence = sentence,
@@ -1312,7 +1433,7 @@ class BanglaTtsManager(
         val styleTag = _state.value.narrationStyle
         val accentTag = _state.value.banglaAccent
         for (chunk in subChunks) {
-            val cacheKey = hashKey("gemini_tts_pro_v2|$qualityTag|$styleTag|$accentTag|$languageCode|$voicePersona|$chunk")
+            val cacheKey = hashKey("gemini_tts_pro_v3|$qualityTag|$styleTag|$accentTag|$languageCode|$voicePersona|$chunk")
             val audioFile = getOrSynthesizeAiAudioFile(
                 repo = repo,
                 cacheKey = cacheKey,
@@ -1336,7 +1457,10 @@ class BanglaTtsManager(
             }
             val st = _state.value
             val ok = playAudioFile(audioFile, st.speechRate, st.speechPitch, st.volume)
-            if (!ok) return false
+            if (!ok) {
+                evictCachedAudio(cacheKey, audioFile)
+                return false
+            }
         }
         return true
     }
@@ -1348,10 +1472,12 @@ class BanglaTtsManager(
         sentenceIndex: Int,
         notice: String? = null
     ): Boolean {
-        val engine = tts ?: return false
+        val engine = awaitDeviceTtsReady() ?: return false
+        activeDeviceUtterancePrefix = ""
+        activeReadAlongUtteranceId = ""
         engine.stop()
         engine.setLanguage(locale)
-        selectBestDeviceVoice(engine, languageCode)?.let { bestVoice ->
+        selectBestDeviceVoice(engine, languageCode, locale)?.let { bestVoice ->
             try {
                 engine.voice = bestVoice
             } catch (e: Exception) {
@@ -1377,17 +1503,22 @@ class BanglaTtsManager(
                 loading = false,
                 speaking = true,
                 activeEngineLabel = "Offline Voice",
-                statusNotice = notice ?: it.statusNotice
+                statusNotice = notice ?: it.statusNotice,
+                errorMessage = null
             )
         }
 
         return suspendCancellableCoroutine { cont ->
             val utteranceId = "ra_${System.nanoTime()}_$sentenceIndex"
+            activeReadAlongUtteranceId = utteranceId
             activeUtteranceAwaiter = { ok ->
                 if (cont.isActive) cont.resume(ok)
             }
             cont.invokeOnCancellation {
-                activeUtteranceAwaiter = null
+                if (activeReadAlongUtteranceId == utteranceId) {
+                    activeReadAlongUtteranceId = ""
+                    activeUtteranceAwaiter = null
+                }
                 try {
                     engine.stop()
                 } catch (e: Exception) {
@@ -1396,7 +1527,10 @@ class BanglaTtsManager(
             }
             val result = engine.speak(sentence, TextToSpeech.QUEUE_FLUSH, ttsBundle, utteranceId)
             if (result != TextToSpeech.SUCCESS) {
-                activeUtteranceAwaiter = null
+                if (activeReadAlongUtteranceId == utteranceId) {
+                    activeReadAlongUtteranceId = ""
+                    activeUtteranceAwaiter = null
+                }
                 _state.update {
                     it.copy(errorMessage = "অফলাইন ভয়েস চালু করা যায়নি।")
                 }
@@ -1429,6 +1563,8 @@ class BanglaTtsManager(
         readAlongSentenceSignal?.cancel()
         readAlongSentenceSignal = null
         activeUtteranceAwaiter = null
+        activeDeviceUtterancePrefix = ""
+        activeReadAlongUtteranceId = ""
         releaseMediaPlayer(activeMediaPlayer)
         tts?.stop()
         if (clearReadAlongSession) {
@@ -1476,6 +1612,51 @@ class BanglaTtsManager(
     }
 
     companion object {
+        internal fun scoreDeviceVoice(
+            name: String,
+            localeLanguage: String,
+            localeCountry: String,
+            quality: Int,
+            requiresNetwork: Boolean,
+            targetLanguageCode: String,
+            preferredCountry: String? = null
+        ): Int {
+            val targetBase = targetLanguageCode.substringBefore('-').lowercase()
+            val country = localeCountry.uppercase()
+            val lowerName = name.lowercase()
+            val isNetwork = requiresNetwork || lowerName.contains("network")
+
+            var score = quality
+            if (isNetwork) {
+                score -= 500
+            } else {
+                if (lowerName.contains("local") && quality >= Voice.QUALITY_HIGH) {
+                    score += 120
+                } else if (lowerName.contains("local")) {
+                    score += 60
+                }
+                if (lowerName.contains("neural")) {
+                    score += 80
+                }
+            }
+
+            if (!preferredCountry.isNullOrBlank() && country.equals(preferredCountry, ignoreCase = true)) {
+                score += 140
+            }
+            if (targetBase == "bn") {
+                if (country == "BD") score += 120
+                if (country == "IN") score += 90
+            } else if (targetBase == "en") {
+                when (country) {
+                    "US" -> score += 120
+                    "GB" -> score += 100
+                    "AU" -> score += 60
+                    "IN" -> score += 50
+                }
+            }
+            return score
+        }
+
         internal fun parseSampleRateFromMime(mimeType: String): Int {
             val match = Regex("rate=(\\d+)", RegexOption.IGNORE_CASE).find(mimeType)
             return match?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(8000, 48000) ?: 24000

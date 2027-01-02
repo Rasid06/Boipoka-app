@@ -8,10 +8,10 @@ import kotlinx.coroutines.ensureActive
 /**
  * What the AI call is for. Each task owns one free-tier priority chain (see [SmartTaskRouter.resolveFreePipeline]).
  *
- * - [SUMMARY]       Full Book Summary Engine. Firebase `gemini-4-hydrogen` first, BYOK Flash -> Flash-Lite after.
- * - [TRANSLATION]   Page / passage translation. BYOK Flash -> Flash-Lite first, Firebase hydrogen after.
+ * - [SUMMARY]       Full Book Summary Engine. Firebase `gemini-helium` (with `gemini-4-hydrogen` fallback) first, BYOK Flash -> Flash-Lite after.
+ * - [TRANSLATION]   Page / passage translation. BYOK Flash -> Flash-Lite first, Firebase helium (+ hydrogen fallback) after.
  * - [PDF_CONVERTER] Bangla PDF converter. Same chain as [TRANSLATION].
- * - [KEY_TEST]      "Test Key" button. BYOK Flash -> Flash-Lite ONLY (hydrogen has 0 free quota on AI Studio).
+ * - [KEY_TEST]      "Test Key" button. BYOK Flash -> Flash-Lite ONLY (helium/hydrogen have 0 free quota on AI Studio).
  * - [GENERAL]       Every other feature (lookup, quiz, ask-your-book, recap...). Same chain as [TRANSLATION].
  */
 enum class SmartTask { SUMMARY, TRANSLATION, PDF_CONVERTER, KEY_TEST, GENERAL }
@@ -43,7 +43,7 @@ data class FreePipelineResult<T>(
 
 /**
  * Centralised, 100% free-tier model router. Only two providers can ever appear in a plan:
- *  1. Firebase Built-in AI (free)                       -> `gemini-4-hydrogen`
+ *  1. Firebase Built-in AI (free)                       -> `gemini-helium` (with `gemini-4-hydrogen` fallback inside SDK chain)
  *  2. The user's Google AI Studio key (BYOK, free tier) -> `gemini-3.8-flash` then `gemini-3.5-flash-lite`
  * No OpenRouter route and no paid model can be produced here.
  *
@@ -51,7 +51,7 @@ data class FreePipelineResult<T>(
  */
 object SmartTaskRouter {
 
-    private val FIREBASE_ROUTE = SmartRoute(SmartProvider.FIREBASE_BUILT_IN, AiModelConstants.FIREBASE_HYDROGEN_4)
+    private val FIREBASE_ROUTE = SmartRoute(SmartProvider.FIREBASE_BUILT_IN, AiModelConstants.FIREBASE_HELIUM)
 
     private val BYOK_ROUTES = listOf(
         SmartRoute(SmartProvider.GOOGLE_AI_STUDIO_BYOK, AiModelConstants.BYOK_FREE_FLASH),
@@ -85,7 +85,7 @@ object SmartTaskRouter {
                 ?.trim()
                 ?.substringAfterLast('/')
                 ?.takeIf {
-                    it.isNotEmpty() && !it.equals(AiModelConstants.FIREBASE_HYDROGEN_4, ignoreCase = true)
+                    it.isNotEmpty() && !AiModelConstants.isFirebaseOnlyBuiltInModel(it)
                 }
             val orderedModels = if (cleanPreferred != null &&
                 (!preferLiteFirst || !cleanPreferred.equals(AiModelConstants.BYOK_FREE_FLASH, ignoreCase = true))

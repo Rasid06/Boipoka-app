@@ -37,8 +37,8 @@ class BoiPokaSpeedUpgradeTest {
     val composeTestRule = createComposeRule()
 
     @Test
-    fun flagshipModels_useGemini4HydrogenAndFlashLite() {
-        assertEquals("gemini-4-hydrogen", MODEL_STANDARD)
+    fun flagshipModels_useGeminiHeliumAndFlashLite() {
+        assertEquals("gemini-helium", MODEL_STANDARD)
         assertEquals("gemini-3.5-flash-lite", MODEL_LITE)
     }
 

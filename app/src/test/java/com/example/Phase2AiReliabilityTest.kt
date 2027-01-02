@@ -95,14 +95,25 @@ class Phase2AiReliabilityTest {
     @Test
     fun modelConstants_and404UnavailableDetection_areCentralized() {
         val repo = BoiPokaAiRepository()
-        assertEquals(AiModelConstants.MODEL_GEMINI_STANDARD, "gemini-4-hydrogen")
-        assertEquals(AiModelConstants.MODEL_GEMINI_FLASH, "gemini-3.8-flash")
-        assertEquals(AiModelConstants.MODEL_GEMINI_LITE, "gemini-3.5-flash-lite")
-        assertTrue(AiModelConstants.GEMINI_BUILT_IN_FALLBACK_CHAIN.contains(AiModelConstants.MODEL_GEMINI_FLASH))
-        assertTrue(AiModelConstants.GEMINI_BUILT_IN_FALLBACK_CHAIN.contains(AiModelConstants.MODEL_GEMINI_LITE))
+        assertEquals("gemini-helium", AiModelConstants.MODEL_GEMINI_STANDARD)
+        assertEquals("gemini-helium", AiModelConstants.FIREBASE_HELIUM)
+        assertEquals("gemini-4-hydrogen", AiModelConstants.FIREBASE_HYDROGEN_4)
+        assertEquals("gemini-3.8-flash", AiModelConstants.MODEL_GEMINI_FLASH)
+        assertEquals("gemini-3.5-flash-lite", AiModelConstants.MODEL_GEMINI_LITE)
+        assertEquals(
+            listOf(
+                AiModelConstants.FIREBASE_HELIUM,
+                AiModelConstants.FIREBASE_HYDROGEN_4,
+                AiModelConstants.BYOK_FREE_FLASH,
+                AiModelConstants.BYOK_FREE_FLASH_LITE
+            ),
+            AiModelConstants.GEMINI_BUILT_IN_FALLBACK_CHAIN
+        )
         assertTrue(AiModelConstants.GEMINI_BYOK_404_FALLBACK_MODELS.contains(AiModelConstants.MODEL_GEMINI_LITE))
+        assertFalse(AiModelConstants.GEMINI_BYOK_404_FALLBACK_MODELS.contains(AiModelConstants.FIREBASE_HELIUM))
         assertFalse(AiModelConstants.GEMINI_BYOK_404_FALLBACK_MODELS.contains(AiModelConstants.FIREBASE_HYDROGEN_4))
 
+        assertTrue(repo.isModelUnavailableError(RuntimeException("HTTP 404: models/gemini-helium is not found")))
         assertTrue(repo.isModelUnavailableError(RuntimeException("HTTP 404: models/gemini-4-hydrogen is not found")))
         assertTrue(repo.isModelUnavailableError(RuntimeException("NOT_FOUND: model does not exist")))
         assertFalse(repo.isModelUnavailableError(RuntimeException("HTTP 429: RESOURCE_EXHAUSTED")))

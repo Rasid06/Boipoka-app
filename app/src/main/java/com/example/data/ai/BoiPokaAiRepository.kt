@@ -57,6 +57,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "BoiPokaAiRepo"
 internal const val MODEL_STANDARD = AiModelConstants.MODEL_GEMINI_STANDARD
+internal const val MODEL_HYDROGEN_FALLBACK = AiModelConstants.FIREBASE_HYDROGEN_4
 internal const val MODEL_FLASH = AiModelConstants.MODEL_GEMINI_FLASH
 internal const val MODEL_LITE = AiModelConstants.MODEL_GEMINI_LITE
 internal const val MODEL_TTS = AiModelConstants.MODEL_GEMINI_TTS
@@ -1060,10 +1061,10 @@ class BoiPokaAiRepository(
     /**
      * Free-tier task routing (Summary / Translation / PDF Converter / General) via [SmartTaskRouter].
      *
-     * Only Firebase Built-in AI (`gemini-4-hydrogen`) and the user's Google AI Studio key
+     * Only Firebase Built-in AI (`gemini-helium` with `gemini-4-hydrogen` fallback) and the user's Google AI Studio key
      * (`gemini-3.8-flash` -> `gemini-3.5-flash-lite`) are ever called; no paid / OpenRouter model is used here.
-     *  - SUMMARY:                 Firebase hydrogen first, then BYOK Flash -> Flash-Lite.
-     *  - TRANSLATION / PDF / GEN: BYOK Flash -> Flash-Lite first, then Firebase hydrogen (only when the
+     *  - SUMMARY:                 Firebase helium (+ hydrogen fallback) first, then BYOK Flash -> Flash-Lite.
+     *  - TRANSLATION / PDF / GEN: BYOK Flash -> Flash-Lite first, then Firebase helium (+ hydrogen fallback) (only when the
      *                             "Smart Auto-Fallback (Built-in AI)" toggle is ON).
      * Any HTTP 429 / quota / network / model error moves silently on to the next route.
      *
@@ -1615,14 +1616,23 @@ class BoiPokaAiRepository(
         preferLite: Boolean,
         standardModel: GenerativeModel,
         liteModel: GenerativeModel,
+        hydrogenFallbackModel: GenerativeModel? = null,
         primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
         fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
         block: suspend (GenerativeModel) -> T
     ): T {
         val candidates = if (preferLite) {
-            listOf(MODEL_LITE to liteModel, MODEL_STANDARD to standardModel)
+            buildList {
+                add(MODEL_LITE to liteModel)
+                add(MODEL_STANDARD to standardModel)
+                if (hydrogenFallbackModel != null) add(MODEL_HYDROGEN_FALLBACK to hydrogenFallbackModel)
+            }
         } else {
-            listOf(MODEL_STANDARD to standardModel, MODEL_LITE to liteModel)
+            buildList {
+                add(MODEL_STANDARD to standardModel)
+                if (hydrogenFallbackModel != null) add(MODEL_HYDROGEN_FALLBACK to hydrogenFallbackModel)
+                add(MODEL_LITE to liteModel)
+            }
         }
         return executeWithModelChain(
             candidates = candidates,
@@ -1799,56 +1809,52 @@ class BoiPokaAiRepository(
         content { text(buildLiterarySystemInstruction()) }
     }
 
-    private val translationModelStandard: GenerativeModel by lazy {
+    private fun createTranslationModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = MODEL_STANDARD,
+            modelName = modelName,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = buildTranslationSchema()
                 maxOutputTokens = 8192
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
             },
             systemInstruction = literarySystemContent
         )
+
+    private val translationModelStandard: GenerativeModel by lazy {
+        createTranslationModel(MODEL_STANDARD, ThinkingLevel.LOW)
+    }
+
+    private val translationModelHydrogen: GenerativeModel by lazy {
+        createTranslationModel(MODEL_HYDROGEN_FALLBACK, ThinkingLevel.LOW)
     }
 
     private val translationModelLite: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = MODEL_LITE,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = buildTranslationSchema()
-                maxOutputTokens = 8192
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-            },
-            systemInstruction = literarySystemContent
-        )
+        createTranslationModel(MODEL_LITE, ThinkingLevel.MINIMAL)
     }
 
-    private val textTranslationModelStandard: GenerativeModel by lazy {
+    private fun createTextTranslationModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = MODEL_STANDARD,
+            modelName = modelName,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = buildTextOnlyTranslationSchema()
                 maxOutputTokens = 8192
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
             },
             systemInstruction = literarySystemContent
         )
+
+    private val textTranslationModelStandard: GenerativeModel by lazy {
+        createTextTranslationModel(MODEL_STANDARD, ThinkingLevel.LOW)
+    }
+
+    private val textTranslationModelHydrogen: GenerativeModel by lazy {
+        createTextTranslationModel(MODEL_HYDROGEN_FALLBACK, ThinkingLevel.LOW)
     }
 
     private val textTranslationModelLite: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = MODEL_LITE,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = buildTextOnlyTranslationSchema()
-                maxOutputTokens = 8192
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-            },
-            systemInstruction = literarySystemContent
-        )
+        createTextTranslationModel(MODEL_LITE, ThinkingLevel.MINIMAL)
     }
 
     private val bookGradePdfSystemPromptText =
@@ -1895,7 +1901,8 @@ class BoiPokaAiRepository(
         executeWithModelFallback(
             preferLite = !preferDeepStandardModel,
             standardModel = bookGradePdfModelStandard,
-            liteModel = bookGradePdfModelLite
+            liteModel = bookGradePdfModelLite,
+            hydrogenFallbackModel = bookGradePdfModelHydrogen
         ) { model ->
             val buffer = StringBuilder()
             model.generateContentStream(prompt).collect { chunk ->
@@ -2082,7 +2089,7 @@ class BoiPokaAiRepository(
             AiModelConstants.BYOK_FREE_FLASH_LITE,
             AiModelConstants.BYOK_FREE_FLASH
         )
-            .filter { !it.equals(AiModelConstants.FIREBASE_HYDROGEN_4, ignoreCase = true) }
+            .filter { !AiModelConstants.isFirebaseOnlyBuiltInModel(it) }
             .distinctBy { it.lowercase() }
             .ifEmpty { listOf(AiModelConstants.BYOK_FREE_FLASH, AiModelConstants.BYOK_FREE_FLASH_LITE) }
     }
@@ -2279,7 +2286,7 @@ class BoiPokaAiRepository(
             }
         }
 
-        // Free-tier Summary pipeline: Firebase gemini-4-hydrogen first, then BYOK Flash -> Flash-Lite.
+        // Free-tier Summary pipeline: Firebase gemini-helium (+ gemini-4-hydrogen fallback) first, then BYOK Flash -> Flash-Lite.
         runTaskRoutesOrNull(
             task = SmartTask.SUMMARY,
             systemInstruction = systemInstruction,
@@ -2453,6 +2460,15 @@ class BoiPokaAiRepository(
                 },
                 systemInstruction = sysContent
             )
+            val hydrogenModel = Firebase.ai.generativeModel(
+                modelName = MODEL_HYDROGEN_FALLBACK,
+                generationConfig = generationConfig {
+                    this.temperature = temperature
+                    this.maxOutputTokens = budget
+                    thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                },
+                systemInstruction = sysContent
+            )
             val flashModel = Firebase.ai.generativeModel(
                 modelName = MODEL_FLASH,
                 generationConfig = generationConfig {
@@ -2473,9 +2489,9 @@ class BoiPokaAiRepository(
             )
             val candidates = if (!preferDeepStandardModel || forceLiteMinimal) {
                 // Non-deep calls (e.g. Pass 1 beat sheets) prioritize MINIMAL-thinking Lite first
-                listOf(MODEL_LITE to liteModel, MODEL_FLASH to flashModel, MODEL_STANDARD to stdModel)
+                listOf(MODEL_LITE to liteModel, MODEL_FLASH to flashModel, MODEL_STANDARD to stdModel, MODEL_HYDROGEN_FALLBACK to hydrogenModel)
             } else {
-                listOf(MODEL_STANDARD to stdModel, MODEL_FLASH to flashModel, MODEL_LITE to liteModel)
+                listOf(MODEL_STANDARD to stdModel, MODEL_HYDROGEN_FALLBACK to hydrogenModel, MODEL_FLASH to flashModel, MODEL_LITE to liteModel)
             }
             return executeWithModelChain(
                 candidates = candidates,
@@ -2549,9 +2565,9 @@ class BoiPokaAiRepository(
         throw lastError ?: IllegalStateException("Built-in summary generation failed.")
     }
 
-    private val bookGradePdfModelStandard: GenerativeModel by lazy {
+    private fun createBookGradePdfModel(modelName: String): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = MODEL_STANDARD,
+            modelName = modelName,
             generationConfig = generationConfig {
                 temperature = 0.28f
                 maxOutputTokens = 8192
@@ -2559,116 +2575,110 @@ class BoiPokaAiRepository(
             },
             systemInstruction = bookGradePdfSystemInstruction
         )
+
+    private val bookGradePdfModelStandard: GenerativeModel by lazy {
+        createBookGradePdfModel(MODEL_STANDARD)
+    }
+
+    private val bookGradePdfModelHydrogen: GenerativeModel by lazy {
+        createBookGradePdfModel(MODEL_HYDROGEN_FALLBACK)
     }
 
     private val bookGradePdfModelLite: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = MODEL_LITE,
-            generationConfig = generationConfig {
-                temperature = 0.28f
-                maxOutputTokens = 8192
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-            },
-            systemInstruction = bookGradePdfSystemInstruction
-        )
+        createBookGradePdfModel(MODEL_LITE)
     }
 
-    private val summaryModelStandard: GenerativeModel by lazy {
+    private fun createSummaryModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = MODEL_STANDARD,
+            modelName = modelName,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = buildSummarySchema()
                 maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
             },
             systemInstruction = literarySystemContent
         )
+
+    private val summaryModelStandard: GenerativeModel by lazy {
+        createSummaryModel(MODEL_STANDARD, ThinkingLevel.LOW)
+    }
+
+    private val summaryModelHydrogen: GenerativeModel by lazy {
+        createSummaryModel(MODEL_HYDROGEN_FALLBACK, ThinkingLevel.LOW)
     }
 
     private val summaryModelLite: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = MODEL_LITE,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = buildSummarySchema()
-                maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-            },
-            systemInstruction = literarySystemContent
-        )
+        createSummaryModel(MODEL_LITE, ThinkingLevel.MINIMAL)
     }
 
-    private val lookupModelStandard: GenerativeModel by lazy {
+    private fun createLookupModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = MODEL_STANDARD,
+            modelName = modelName,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = buildLookupSchema()
                 maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
             },
             systemInstruction = literarySystemContent
         )
+
+    private val lookupModelStandard: GenerativeModel by lazy {
+        createLookupModel(MODEL_STANDARD, ThinkingLevel.LOW)
+    }
+
+    private val lookupModelHydrogen: GenerativeModel by lazy {
+        createLookupModel(MODEL_HYDROGEN_FALLBACK, ThinkingLevel.LOW)
     }
 
     private val lookupModelLite: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = MODEL_LITE,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = buildLookupSchema()
-                maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-            },
-            systemInstruction = literarySystemContent
-        )
+        createLookupModel(MODEL_LITE, ThinkingLevel.MINIMAL)
     }
 
-    private val passageStreamModelStandard: GenerativeModel by lazy {
+    private fun createPassageStreamModel(modelName: String): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = MODEL_STANDARD,
+            modelName = modelName,
             generationConfig = generationConfig {
                 temperature = 0.25f
                 thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
             },
             systemInstruction = literarySystemContent
         )
+
+    private val passageStreamModelStandard: GenerativeModel by lazy {
+        createPassageStreamModel(MODEL_STANDARD)
+    }
+
+    private val passageStreamModelHydrogen: GenerativeModel by lazy {
+        createPassageStreamModel(MODEL_HYDROGEN_FALLBACK)
     }
 
     private val passageStreamModelLite: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = MODEL_LITE,
-            generationConfig = generationConfig {
-                temperature = 0.25f
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-            },
-            systemInstruction = literarySystemContent
-        )
+        createPassageStreamModel(MODEL_LITE)
     }
 
-    private val tqcModelStandard: GenerativeModel by lazy {
+    private fun createTqcModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = MODEL_STANDARD,
+            modelName = modelName,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = buildTqcSchema()
                 maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
             }
         )
+
+    private val tqcModelStandard: GenerativeModel by lazy {
+        createTqcModel(MODEL_STANDARD, ThinkingLevel.LOW)
+    }
+
+    private val tqcModelHydrogen: GenerativeModel by lazy {
+        createTqcModel(MODEL_HYDROGEN_FALLBACK, ThinkingLevel.LOW)
     }
 
     private val tqcModelLite: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = MODEL_LITE,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = buildTqcSchema()
-                maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
-            }
-        )
+        createTqcModel(MODEL_LITE, ThinkingLevel.MINIMAL)
     }
 
     suspend fun translatePage(
@@ -2742,7 +2752,8 @@ class BoiPokaAiRepository(
                 executeWithModelFallback(
                     preferLite = preferLite,
                     standardModel = translationModelStandard,
-                    liteModel = translationModelLite
+                    liteModel = translationModelLite,
+                    hydrogenFallbackModel = translationModelHydrogen
                 ) { model ->
                     val buffer = StringBuilder()
                     model.generateContentStream(
@@ -2858,7 +2869,8 @@ class BoiPokaAiRepository(
                 val response = executeWithModelFallback(
                     preferLite = preferLite,
                     standardModel = summaryModelStandard,
-                    liteModel = summaryModelLite
+                    liteModel = summaryModelLite,
+                    hydrogenFallbackModel = summaryModelHydrogen
                 ) { model ->
                     model.generateContent(
                         content {
@@ -2984,7 +2996,8 @@ class BoiPokaAiRepository(
                 executeWithModelFallback(
                     preferLite = preferLite,
                     standardModel = textTranslationModelStandard,
-                    liteModel = textTranslationModelLite
+                    liteModel = textTranslationModelLite,
+                    hydrogenFallbackModel = textTranslationModelHydrogen
                 ) { model ->
                     val buffer = StringBuilder()
                     model.generateContentStream(prompt).collect { chunk ->
@@ -3128,6 +3141,7 @@ class BoiPokaAiRepository(
                             preferLite = preferLite,
                             standardModel = bookGradePdfModelStandard,
                             liteModel = bookGradePdfModelLite,
+                            hydrogenFallbackModel = bookGradePdfModelHydrogen,
                             primaryTimeoutMs = 15_000L,
                             fallbackTimeoutMs = 20_000L
                         ) { model ->
@@ -3216,7 +3230,8 @@ class BoiPokaAiRepository(
                 executeWithModelFallback(
                     preferLite = true,
                     standardModel = textTranslationModelStandard,
-                    liteModel = textTranslationModelLite
+                    liteModel = textTranslationModelLite,
+                    hydrogenFallbackModel = textTranslationModelHydrogen
                 ) { model ->
                     model.generateContent(prompt).text.orEmpty()
                 }
@@ -3611,7 +3626,8 @@ class BoiPokaAiRepository(
                         executeWithModelFallback(
                             preferLite = true,
                             standardModel = translationModelStandard,
-                            liteModel = translationModelLite
+                            liteModel = translationModelLite,
+                            hydrogenFallbackModel = translationModelHydrogen
                         ) { model ->
                             val buf = StringBuilder()
                             model.generateContentStream(
@@ -3630,7 +3646,8 @@ class BoiPokaAiRepository(
                 executeWithModelFallback(
                     preferLite = true,
                     standardModel = translationModelStandard,
-                    liteModel = translationModelLite
+                    liteModel = translationModelLite,
+                    hydrogenFallbackModel = translationModelHydrogen
                 ) { model ->
                     val buf = StringBuilder()
                     model.generateContentStream(
@@ -3946,7 +3963,8 @@ class BoiPokaAiRepository(
                     executeWithModelFallback(
                         preferLite = true,
                         standardModel = passageStreamModelStandard,
-                        liteModel = passageStreamModelLite
+                        liteModel = passageStreamModelLite,
+                        hydrogenFallbackModel = passageStreamModelHydrogen
                     ) { model ->
                         val localSb = StringBuilder()
                         model.generateContentStream(prompt).collect { chunk ->
@@ -4087,7 +4105,8 @@ class BoiPokaAiRepository(
                     executeWithModelFallback(
                         preferLite = true,
                         standardModel = passageStreamModelStandard,
-                        liteModel = passageStreamModelLite
+                        liteModel = passageStreamModelLite,
+                        hydrogenFallbackModel = passageStreamModelHydrogen
                     ) { model ->
                         val localSb = StringBuilder()
                         model.generateContentStream(prompt).collect { chunk ->
@@ -4200,7 +4219,8 @@ class BoiPokaAiRepository(
                 val response = executeWithModelFallback(
                     preferLite = preferLite,
                     standardModel = summaryModelStandard,
-                    liteModel = summaryModelLite
+                    liteModel = summaryModelLite,
+                    hydrogenFallbackModel = summaryModelHydrogen
                 ) { model ->
                     model.generateContent(prompt)
                 }
@@ -4435,6 +4455,7 @@ class BoiPokaAiRepository(
                                 preferLite = preferLite,
                                 standardModel = passageStreamModelStandard,
                                 liteModel = passageStreamModelLite,
+                                hydrogenFallbackModel = passageStreamModelHydrogen,
                                 primaryTimeoutMs = 12_000L,
                                 fallbackTimeoutMs = 14_000L
                             ) { model ->
@@ -4537,6 +4558,7 @@ class BoiPokaAiRepository(
                         preferLite = preferLite,
                         standardModel = lookupModelStandard,
                         liteModel = lookupModelLite,
+                        hydrogenFallbackModel = lookupModelHydrogen,
                         primaryTimeoutMs = 11_000L,
                         fallbackTimeoutMs = 13_000L
                     ) { model ->
@@ -4641,7 +4663,8 @@ class BoiPokaAiRepository(
                 val response = executeWithModelFallback(
                     preferLite = true,
                     standardModel = tqcModelStandard,
-                    liteModel = tqcModelLite
+                    liteModel = tqcModelLite,
+                    hydrogenFallbackModel = tqcModelHydrogen
                 ) { model ->
                     model.generateContent(prompt)
                 }
@@ -4776,14 +4799,28 @@ class BoiPokaAiRepository(
         }
     }
 
-    internal fun buildTtsStyleDirective(voicePersona: String, narrationStyle: String): String {
+    internal fun buildTtsStyleDirective(
+        voicePersona: String,
+        narrationStyle: String,
+        languageCode: String = "bn",
+        textLength: Int = 100
+    ): String {
         val persona = BANGLA_VOICE_PERSONAS
             .firstOrNull { it.id.equals(voicePersona, ignoreCase = true) }
             ?: BANGLA_VOICE_PERSONAS.first()
         val preset = NARRATION_STYLE_PRESETS
             .firstOrNull { it.id.equals(narrationStyle, ignoreCase = true) }
             ?: NARRATION_STYLE_PRESETS.first()
-        return "${preset.stylePrompt}; ${persona.styleHint}"
+        val canon = LanguageRegistry.canonicalize(languageCode)
+        if (canon == "bn") {
+            return "${preset.stylePrompt}; ${persona.styleHint}"
+        }
+        val langName = LanguageRegistry.displayName(canon)
+        if (textLength <= 48) {
+            return "clear, natural, well-articulated native $langName pronunciation, spoken cleanly verbatim at a natural pace"
+        }
+        val adaptedHint = persona.styleHint.replace(Regex("native\\s+bengali", RegexOption.IGNORE_CASE), "native $langName")
+        return "${preset.stylePrompt}; $adaptedHint"
     }
 
     @OptIn(PublicPreviewAPI::class)
@@ -4846,7 +4883,12 @@ class BoiPokaAiRepository(
         val preferGeminiByok = byokCfg?.mode == AiProviderMode.GOOGLE_GEMINI && geminiTtsPool != null
         val voiceName = resolveTtsVoiceName(voicePersona)
         val resolvedBcp47 = resolveTtsLanguageCode(languageCode, banglaAccent)
-        val styleDirective = buildTtsStyleDirective(voicePersona, narrationStyle)
+        val styleDirective = buildTtsStyleDirective(
+            voicePersona = voicePersona,
+            narrationStyle = narrationStyle,
+            languageCode = languageCode,
+            textLength = cleaned.length
+        )
 
         val candidateNames = (if (preferLiteModel) {
             listOf(MODEL_TTS_LITE, MODEL_TTS, MODEL_TTS_PREVIEW_FALLBACK)
@@ -5070,15 +5112,15 @@ class BoiPokaAiRepository(
         )
     }
 
-    private val askBookModelStandard: GenerativeModel by lazy {
+    private fun createAskBookModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = MODEL_STANDARD,
+            modelName = modelName,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = buildAskBookSchema()
                 temperature = 0.25f
                 maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
             },
             systemInstruction = content {
                 text(
@@ -5090,6 +5132,13 @@ class BoiPokaAiRepository(
                 )
             }
         )
+
+    private val askBookModelStandard: GenerativeModel by lazy {
+        createAskBookModel(MODEL_STANDARD, ThinkingLevel.LOW)
+    }
+
+    private val askBookModelHydrogen: GenerativeModel by lazy {
+        createAskBookModel(MODEL_HYDROGEN_FALLBACK, ThinkingLevel.LOW)
     }
 
     private val askBookModelLite: GenerativeModel by lazy {
@@ -5185,7 +5234,8 @@ class BoiPokaAiRepository(
                 val response = executeWithModelFallback(
                     preferLite = aiSpeed == "fast",
                     standardModel = askBookModelStandard,
-                    liteModel = askBookModelLite
+                    liteModel = askBookModelLite,
+                    hydrogenFallbackModel = askBookModelHydrogen
                 ) { model ->
                     model.generateContent(prompt)
                 }
@@ -5265,15 +5315,15 @@ class BoiPokaAiRepository(
         )
     }
 
-    private val storyRecapModelStandard: GenerativeModel by lazy {
+    private fun createStoryRecapModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = MODEL_STANDARD,
+            modelName = modelName,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = buildStoryRecapSchema()
                 temperature = 0.25f
                 maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
             },
             systemInstruction = content {
                 text(
@@ -5283,6 +5333,13 @@ class BoiPokaAiRepository(
                 )
             }
         )
+
+    private val storyRecapModelStandard: GenerativeModel by lazy {
+        createStoryRecapModel(MODEL_STANDARD, ThinkingLevel.LOW)
+    }
+
+    private val storyRecapModelHydrogen: GenerativeModel by lazy {
+        createStoryRecapModel(MODEL_HYDROGEN_FALLBACK, ThinkingLevel.LOW)
     }
 
     private val storyRecapModelLite: GenerativeModel by lazy {
@@ -5351,7 +5408,8 @@ class BoiPokaAiRepository(
                 val response = executeWithModelFallback(
                     preferLite = preferLite,
                     standardModel = storyRecapModelStandard,
-                    liteModel = storyRecapModelLite
+                    liteModel = storyRecapModelLite,
+                    hydrogenFallbackModel = storyRecapModelHydrogen
                 ) { model ->
                     model.generateContent(prompt)
                 }
@@ -5450,7 +5508,8 @@ class BoiPokaAiRepository(
                 executeWithModelFallback(
                     preferLite = false,
                     standardModel = translationModelStandard,
-                    liteModel = translationModelLite
+                    liteModel = translationModelLite,
+                    hydrogenFallbackModel = translationModelHydrogen
                 ) { model ->
                     val buffer = StringBuilder()
                     model.generateContentStream(
@@ -5547,15 +5606,15 @@ class BoiPokaAiRepository(
         )
     }
 
-    private val quizModelStandard: GenerativeModel by lazy {
+    private fun createQuizModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = MODEL_STANDARD,
+            modelName = modelName,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = buildQuizSchema()
                 temperature = 0.3f
                 maxOutputTokens = 8192
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
             },
             systemInstruction = content {
                 text(
@@ -5564,6 +5623,13 @@ class BoiPokaAiRepository(
                 )
             }
         )
+
+    private val quizModelStandard: GenerativeModel by lazy {
+        createQuizModel(MODEL_STANDARD, ThinkingLevel.LOW)
+    }
+
+    private val quizModelHydrogen: GenerativeModel by lazy {
+        createQuizModel(MODEL_HYDROGEN_FALLBACK, ThinkingLevel.LOW)
     }
 
     private val quizModelLite: GenerativeModel by lazy {
@@ -5628,7 +5694,8 @@ class BoiPokaAiRepository(
                 executeWithModelFallback(
                     preferLite = aiSpeed != "deep",
                     standardModel = quizModelStandard,
-                    liteModel = quizModelLite
+                    liteModel = quizModelLite,
+                    hydrogenFallbackModel = quizModelHydrogen
                 ) { model ->
                     val buffer = StringBuilder()
                     model.generateContentStream(prompt).collect { chunk ->
