@@ -23,8 +23,8 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
@@ -162,7 +162,9 @@ class MainActivity : ComponentActivity() {
         // STEP 1: Configure Firebase App Check with launch intent BEFORE any UI or Firebase calls
         configureAppCheck(this, intent)
 
-        handleExternalPdfIntent(intent)
+        if (savedInstanceState == null) {
+            handleExternalPdfIntent(intent)
+        }
         enableEdgeToEdge()
 
         setContent {
@@ -223,8 +225,8 @@ class MainActivity : ComponentActivity() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE -> {
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
                 AppContainer.trimMemoryIfCreated(aggressive = true)
             }
             level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
@@ -318,7 +320,8 @@ fun BoiPokaStudioApp(
                     cloudSyncRepository = container.cloudSyncRepository,
                     readingSessionDao = container.readingSessionDao,
                     onDeviceTranslator = container.onDeviceTranslator,
-                    bookChatDao = container.bookChatDao
+                    bookChatDao = container.bookChatDao,
+                    storyRecapDao = container.storyRecapDao
                 )
             }
         }
@@ -435,7 +438,7 @@ fun BoiPokaStudioApp(
                                 NavigationBar(
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                                     tonalElevation = 0.dp,
-                                    modifier = Modifier.height(74.dp)
+                                    modifier = Modifier.defaultMinSize(minHeight = 68.dp)
                                 ) {
                                     topLevelTabs.forEach { tab ->
                                         val selected = currentRoute == tab.route
@@ -598,7 +601,8 @@ fun BoiPokaStudioApp(
                                             readingSessionDao = container.readingSessionDao,
                                             storyRecapDao = container.storyRecapDao,
                                             onDeviceTranslator = container.onDeviceTranslator,
-                                            bookChatDao = container.bookChatDao
+                                            bookChatDao = container.bookChatDao,
+                                            appContext = context.applicationContext
                                         )
                                     }
                                 }

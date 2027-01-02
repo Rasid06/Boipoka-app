@@ -60,6 +60,12 @@ class WordbookViewModel(
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
+    private val _undoDeletePrompt = MutableStateFlow<String?>(null)
+    val undoDeletePrompt: StateFlow<String?> = _undoDeletePrompt.asStateFlow()
+
+    @Volatile
+    private var lastDeletedWord: WordEntryEntity? = null
+
     val ttsState: StateFlow<TtsPlaybackState> = ttsManager.state
 
     fun clearTtsError() {
@@ -219,13 +225,33 @@ class WordbookViewModel(
     }
 
     fun deleteWord(entry: WordEntryEntity) {
+        lastDeletedWord = entry
         viewModelScope.launch {
             wordDao.deleteWordById(entry.id)
             if (com.example.data.cloud.safeCurrentFirebaseUser() != null) {
                 cloudSyncRepository.deleteCloudWord(entry.id)
             }
-            _statusMessage.value = "Deleted \"${entry.word}\"."
+            _undoDeletePrompt.value = "Deleted \"${entry.word}\"."
         }
+    }
+
+    fun undoLastDeletedWord() {
+        val entry = lastDeletedWord ?: return
+        lastDeletedWord = null
+        _undoDeletePrompt.value = null
+        viewModelScope.launch {
+            wordDao.upsertWord(
+                entry.copy(
+                    updatedAtMillis = System.currentTimeMillis(),
+                    pendingSync = true
+                )
+            )
+            _statusMessage.value = "Restored \"${entry.word}\"."
+        }
+    }
+
+    fun clearUndoPrompt() {
+        _undoDeletePrompt.value = null
     }
 
     fun speakWord(entry: WordEntryEntity) {

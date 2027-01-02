@@ -5,13 +5,17 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import java.io.IOException
+import java.util.TimeZone
 
 private val Context.boipokaDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "boipoka_studio_prefs"
@@ -128,8 +132,21 @@ class UserPreferencesRepository(private val context: Context) {
         val DEVELOPER_MODE_ENABLED = booleanPreferencesKey("developer_mode_enabled")
     }
 
-    val preferences: Flow<UserStudyPreferences> = context.boipokaDataStore.data.map { prefs ->
-        val nowEpochDay = System.currentTimeMillis() / 86_400_000L
+    private fun localEpochDay(nowMillis: Long): Long {
+        val offsetMs = TimeZone.getDefault().getOffset(nowMillis).toLong()
+        return (nowMillis + offsetMs) / 86_400_000L
+    }
+
+    val preferences: Flow<UserStudyPreferences> = context.boipokaDataStore.data
+        .catch { e ->
+            if (e is IOException) {
+                emit(emptyPreferences())
+            } else {
+                throw e
+            }
+        }
+        .map { prefs ->
+        val nowEpochDay = localEpochDay(System.currentTimeMillis())
         val savedEpochDay = prefs[Keys.LAST_STUDY_EPOCH_DAY] ?: 0L
         val savedStreak = (prefs[Keys.STUDY_STREAK_DAYS] ?: 1).coerceAtLeast(1)
         val savedTodayCount = if (savedEpochDay == nowEpochDay) (prefs[Keys.TODAY_REVIEWED_COUNT] ?: 0) else 0
@@ -208,7 +225,7 @@ class UserPreferencesRepository(private val context: Context) {
     }
 
     suspend fun recordFlashcardReviewToday(nowMillis: Long = System.currentTimeMillis()) {
-        val todayEpoch = nowMillis / 86_400_000L
+        val todayEpoch = localEpochDay(nowMillis)
         context.boipokaDataStore.edit { prefs ->
             val lastEpoch = prefs[Keys.LAST_STUDY_EPOCH_DAY] ?: 0L
             val currentStreak = (prefs[Keys.STUDY_STREAK_DAYS] ?: 1).coerceAtLeast(1)
@@ -225,7 +242,7 @@ class UserPreferencesRepository(private val context: Context) {
     }
 
     suspend fun recordAiCallToday(nowMillis: Long = System.currentTimeMillis()) {
-        val todayEpoch = nowMillis / 86_400_000L
+        val todayEpoch = localEpochDay(nowMillis)
         context.boipokaDataStore.edit { prefs ->
             val lastEpoch = prefs[Keys.LAST_AI_QUOTA_EPOCH_DAY] ?: 0L
             val prevCalls = if (lastEpoch == todayEpoch) (prefs[Keys.DAILY_AI_CALLS_USED] ?: 0) else 0

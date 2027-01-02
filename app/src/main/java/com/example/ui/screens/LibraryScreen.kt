@@ -621,7 +621,7 @@ fun LibraryScreen(
                     }
                 } else if (bookshelfGridMode) {
                     val rows = filteredBooks.chunked(2)
-                    itemsIndexed(rows, key = { rowIdx, pair -> "grid_row_${rowIdx}_${pair.first().id}" }) { rowIdx, pair ->
+                    itemsIndexed(rows, key = { _, pair -> "grid_${pair.joinToString("_") { it.id }}" }) { rowIdx, pair ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)

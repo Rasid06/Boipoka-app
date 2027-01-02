@@ -20,7 +20,10 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeout
 
 data class SyncSummary(
     val pushedBooks: Int,
@@ -53,6 +56,8 @@ class CloudSyncRepository(
         },
         auth = safeFirebaseAuthOrNull()
     )
+
+    private val syncMutex = Mutex()
 
     private fun requireDb(): FirebaseFirestore {
         return db ?: throw IllegalStateException(
@@ -196,9 +201,10 @@ class CloudSyncRepository(
         glossaryDao: GlossaryDao? = null,
         preferredTone: String,
         dailyGoal: Int
-    ): Result<SyncSummary> {
+    ): Result<SyncSummary> = syncMutex.withLock {
         var activePath = "users"
-        return try {
+        try {
+            withTimeout(30_000L) {
             val uid = requireUserId()
             val firestore = requireDb()
             ensureUserProfile(preferredTone, dailyGoal).getOrThrow()
@@ -217,16 +223,20 @@ class CloudSyncRepository(
 
             for ((safeId, localBook) in localBooks) {
                 val remote = remoteBooks[safeId]
-                if (remote == null || localBook.updatedAtMillis >= remote.updatedAtMillis) {
+                val shouldPush = remote == null ||
+                    localBook.updatedAtMillis > remote.updatedAtMillis ||
+                    (localBook.updatedAtMillis == remote.updatedAtMillis && localBook.pendingSync)
+                if (shouldPush) {
                     pushBookInternal(uid, safeId, localBook, existsRemotely = remote != null)
                     bookDao.markBookSynced(localBook.id)
                     pushedBooks++
-                } else {
+                } else if (remote.updatedAtMillis > localBook.updatedAtMillis) {
+                    val mergedTotalPages = remote.totalPages.toInt().coerceAtLeast(localBook.totalPages).coerceAtLeast(1)
                     val merged = localBook.copy(
                         title = remote.title.ifBlank { localBook.title },
                         author = remote.author.ifBlank { localBook.author },
-                        totalPages = remote.totalPages.toInt().coerceAtLeast(localBook.totalPages),
-                        currentPage = remote.currentPage.toInt().coerceIn(0, localBook.totalPages.coerceAtLeast(1) - 1),
+                        totalPages = mergedTotalPages,
+                        currentPage = remote.currentPage.toInt().coerceIn(0, mergedTotalPages - 1),
                         bookmarkedPagesCsv = remote.bookmarkedPages.joinToString(","),
                         shelfName = remote.shelfName.take(60),
                         isFavorite = remote.favorite,
@@ -275,11 +285,14 @@ class CloudSyncRepository(
 
             for ((safeId, localWord) in localWords) {
                 val remote = remoteWords[safeId]
-                if (remote == null || localWord.updatedAtMillis >= remote.updatedAtMillis) {
+                val shouldPush = remote == null ||
+                    localWord.updatedAtMillis > remote.updatedAtMillis ||
+                    (localWord.updatedAtMillis == remote.updatedAtMillis && localWord.pendingSync)
+                if (shouldPush) {
                     pushWordInternal(uid, safeId, localWord, existsRemotely = remote != null)
                     wordDao.markWordSynced(localWord.id)
                     pushedWords++
-                } else {
+                } else if (remote.updatedAtMillis > localWord.updatedAtMillis) {
                     wordDao.upsertWord(remote.toLocalEntity(localWord.id))
                     pulledWords++
                 }
@@ -306,11 +319,14 @@ class CloudSyncRepository(
 
             for ((safeId, localNote) in localNotes) {
                 val remote = remoteNotes[safeId]
-                if (remote == null || localNote.updatedAtMillis >= remote.updatedAtMillis) {
+                val shouldPush = remote == null ||
+                    localNote.updatedAtMillis > remote.updatedAtMillis ||
+                    (localNote.updatedAtMillis == remote.updatedAtMillis && localNote.pendingSync)
+                if (shouldPush) {
                     pushPageNoteInternal(uid, safeId, localNote, existsRemotely = remote != null)
                     pageAiCacheDao.markCacheSynced(localNote.id)
                     pushedNotes++
-                } else {
+                } else if (remote.updatedAtMillis > localNote.updatedAtMillis) {
                     pageAiCacheDao.upsertCache(remote.toLocalEntity(localNote))
                     pulledNotes++
                 }
@@ -338,11 +354,14 @@ class CloudSyncRepository(
 
                 for ((safeId, localTerm) in localGlossary) {
                     val remote = remoteGlossary[safeId]
-                    if (remote == null || localTerm.updatedAtMillis >= remote.updatedAtMillis) {
+                    val shouldPush = remote == null ||
+                        localTerm.updatedAtMillis > remote.updatedAtMillis ||
+                        (localTerm.updatedAtMillis == remote.updatedAtMillis && localTerm.pendingSync)
+                    if (shouldPush) {
                         pushGlossaryInternal(uid, safeId, localTerm, existsRemotely = remote != null)
                         glossaryDao.markGlossarySynced(localTerm.id)
                         pushedGlossary++
-                    } else {
+                    } else if (remote.updatedAtMillis > localTerm.updatedAtMillis) {
                         glossaryDao.upsertGlossary(remote.toLocalEntity(localTerm.id))
                         pulledGlossary++
                     }
@@ -369,6 +388,9 @@ class CloudSyncRepository(
                     syncedAtMillis = System.currentTimeMillis()
                 )
             )
+            }
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -382,8 +404,21 @@ class CloudSyncRepository(
         var path = "users/unauthenticated/books/$safeId"
         return try {
             val uid = requireUserId()
+            val firestore = requireDb()
             path = "users/$uid/books/$safeId"
-            requireDb().collection("users").document(uid).collection("books").document(safeId).delete().await()
+            firestore.collection("users").document(uid).collection("books").document(safeId).delete().await()
+            // Clean up orphaned page_notes for this book so they don't resurrect on the next sync
+            runCatching {
+                val notesSnap = firestore.collection("users").document(uid).collection("page_notes")
+                    .whereEqualTo("bookId", bookId)
+                    .get()
+                    .await()
+                for (chunk in notesSnap.documents.chunked(400)) {
+                    val batch = firestore.batch()
+                    chunk.forEach { batch.delete(it.reference) }
+                    batch.commit().await()
+                }
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -475,7 +510,7 @@ class CloudSyncRepository(
             "pageNumber" to word.pageNumber.coerceIn(0, 10000),
             "sourceLanguage" to word.sourceLanguage.ifBlank { "en" }.take(24),
             "targetLanguage" to word.targetLanguage.ifBlank { "bn" }.take(24),
-            "highlightColor" to word.highlightColor.ifBlank { "amber" }.take(24),
+            "highlightColor" to word.highlightColor.take(24),
             "personalNote" to word.personalNote.take(1000),
             "startWordIndex" to word.startWordIndex.coerceIn(-1, 50000),
             "endWordIndex" to word.endWordIndex.coerceIn(-1, 50000),
@@ -576,7 +611,7 @@ class CloudSyncRepository(
             pageNumber = pageNumber.toInt(),
             sourceLanguage = sourceLanguage.ifBlank { "en" },
             targetLanguage = targetLanguage.ifBlank { "bn" },
-            highlightColor = highlightColor.ifBlank { "amber" }.take(24),
+            highlightColor = highlightColor.take(24),
             personalNote = personalNote.take(1000),
             startWordIndex = startWordIndex.toInt().coerceIn(-1, 50000),
             endWordIndex = endWordIndex.toInt().coerceIn(-1, 50000),

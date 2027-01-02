@@ -100,9 +100,12 @@ data class SummaryEngineSettings(
     fun pricingFor(slug: String): ModelPricing =
         syncedPricing[slug] ?: SummaryModelCatalog.fallbackPricing(slug)
 
-    /** Slug used by Pass 1 (glossary + beat sheets). */
-    fun pass1ModelSlug(pass2Slug: String): String =
-        if (fastPass1Enabled) SummaryModelCatalog.GEMINI_38_FLASH else pass2Slug
+    /** Slug used by Pass 1 (glossary + beat sheets). Keeps `:free` OpenRouter slugs free instead of forcing a paid model. */
+    fun pass1ModelSlug(pass2Slug: String): String {
+        val lower = pass2Slug.trim().lowercase()
+        if (lower == "openrouter/free" || lower.endsWith(":free")) return pass2Slug
+        return if (fastPass1Enabled) SummaryModelCatalog.GEMINI_38_FLASH else pass2Slug
+    }
 
     companion object {
         const val DEFAULT_BDT_PER_USD = 120.0

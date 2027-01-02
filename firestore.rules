@@ -41,13 +41,13 @@ service cloud.firestore {
              data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
              data.author is string && data.author.size() <= 120 &&
              data.totalPages is int && data.totalPages >= 1 && data.totalPages <= 10000 &&
-             data.currentPage is int && data.currentPage >= 0 && data.currentPage <= 10000 &&
+             data.currentPage is int && data.currentPage >= 0 && data.currentPage <= data.totalPages &&
              data.bookmarkedPages is list && data.bookmarkedPages.size() <= 200 &&
              (data.bookmarkedPages.size() == 0 || data.bookmarkedPages[0] is int) &&
              (!('shelfName' in data) || (data.shelfName is string && data.shelfName.size() <= 60)) &&
              (!('favorite' in data) || data.favorite is bool) &&
-             data.lastOpenedAtMillis is int && data.lastOpenedAtMillis >= 0 &&
-             data.updatedAtMillis is int && data.updatedAtMillis >= 0 &&
+             data.lastOpenedAtMillis is int && data.lastOpenedAtMillis >= 0 && data.lastOpenedAtMillis <= 4102444800000 &&
+             data.updatedAtMillis is int && data.updatedAtMillis >= 0 && data.updatedAtMillis <= 4102444800000 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -74,7 +74,7 @@ service cloud.firestore {
              data.easeFactor is number && data.easeFactor >= 1.0 && data.easeFactor <= 5.0 &&
              data.nextReviewAtMillis is int && data.nextReviewAtMillis >= 0 &&
              data.starred is bool &&
-             data.updatedAtMillis is int && data.updatedAtMillis >= 0 &&
+             data.updatedAtMillis is int && data.updatedAtMillis >= 0 && data.updatedAtMillis <= 4102444800000 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -93,7 +93,7 @@ service cloud.firestore {
              data.summaryBangla is string && data.summaryBangla.size() <= 4000 &&
              data.keyPoints is list && data.keyPoints.size() <= 10 &&
              (data.keyPoints.size() == 0 || data.keyPoints[0] is string) &&
-             data.updatedAtMillis is int && data.updatedAtMillis >= 0 &&
+             data.updatedAtMillis is int && data.updatedAtMillis >= 0 && data.updatedAtMillis <= 4102444800000 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -140,13 +140,16 @@ service cloud.firestore {
                          isValidId(bookId) &&
                          incoming().keys().hasAll(['userId', 'title', 'author', 'totalPages', 'currentPage', 'bookmarkedPages', 'lastOpenedAtMillis', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
                          incoming().keys().hasOnly(['userId', 'title', 'author', 'totalPages', 'currentPage', 'bookmarkedPages', 'shelfName', 'favorite', 'lastOpenedAtMillis', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
-                         isValidBookRecord(incoming(), userId);
+                         isValidBookRecord(incoming(), userId) &&
+                         incoming().createdAt == request.time &&
+                         incoming().updatedAt == request.time;
 
         allow update: if isOwner(userId) &&
                          isValidId(bookId) &&
                          isValidBookRecord(incoming(), userId) &&
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt == request.time &&
                          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'author', 'totalPages', 'currentPage', 'bookmarkedPages', 'shelfName', 'favorite', 'lastOpenedAtMillis', 'updatedAtMillis', 'updatedAt']);
 
         allow delete: if isOwner(userId) && isValidId(bookId);

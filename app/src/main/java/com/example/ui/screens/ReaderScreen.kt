@@ -104,7 +104,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.R
 import com.example.ReaderHardwareKeyBridge
 import com.example.data.audio.ReadAlongAudioBridge
@@ -183,6 +186,7 @@ fun ReaderScreen(
 
     var studioTab by remember { mutableIntStateOf(1) } // 0=Lookup, 1=Page AI, 2=QC, 3=Bookmarks, 4=Export, 5=Ask Book, 6=Story Recap, 7=Quiz
     var showStudioSheet by remember { mutableStateOf(false) }
+    var showDesktopStudioSidebar by remember { mutableStateOf(true) }
     var showSearchSheet by remember { mutableStateOf(false) }
     var showNotebookSheet by remember { mutableStateOf(false) }
     var showComfortSheet by remember { mutableStateOf(false) }
@@ -238,11 +242,14 @@ fun ReaderScreen(
     val resolvedTarget = LanguageRegistry.resolveSelectionTag(targetLanguage, targetVariant)
     val resolvedSource = LanguageRegistry.resolveSelectionTag(sourceLanguage, sourceVariant)
 
-    // Feature 4: Reading Session Timer (records 15s heartbeats into local Room ReadingSessionEntity)
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(15_000L)
-            viewModel.recordReadingHeartbeat(15)
+    // Feature 4: Reading Session Timer (records 15s heartbeats only while foregrounded/RESUMED)
+    val heartbeatLifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(heartbeatLifecycleOwner) {
+        heartbeatLifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                delay(15_000L)
+                viewModel.recordReadingHeartbeat(15)
+            }
         }
     }
 
@@ -277,51 +284,14 @@ fun ReaderScreen(
         }
     }
 
-    // V14: Background Audiobook, MediaSession Bluetooth & Lock-Screen Controls Bridge
+    // Read-Along foreground service & MediaSession bridge are now owned by ReaderViewModel
+    // so lock-screen/Bluetooth notifications stay live while backgrounded or rotating.
     val exportingAudiobookWav by viewModel.exportingAudiobookWav.collectAsStateWithLifecycle()
-    var audioServiceStarted by remember { mutableStateOf(false) }
-    DisposableEffect(context) {
-        ReadAlongAudioBridge.onTogglePlayPause = { viewModel.toggleReadAlongPauseResume() }
-        ReadAlongAudioBridge.onPauseOnly = { viewModel.pauseReadAlongIfPlaying() }
-        ReadAlongAudioBridge.onPrevSentence = { viewModel.skipReadAlongSentence(-1) }
-        ReadAlongAudioBridge.onNextSentence = { viewModel.skipReadAlongSentence(1) }
-        ReadAlongAudioBridge.onStop = { viewModel.stopReadAlong() }
-        onDispose {
-            ReadAlongAudioBridge.onTogglePlayPause = null
-            ReadAlongAudioBridge.onPauseOnly = null
-            ReadAlongAudioBridge.onPrevSentence = null
-            ReadAlongAudioBridge.onNextSentence = null
-            ReadAlongAudioBridge.onStop = null
-            if (audioServiceStarted) {
-                ReadAlongAudioService.stop(context)
-                audioServiceStarted = false
-            }
-        }
-    }
 
-    LaunchedEffect(
-        readAlongState.active,
-        readAlongState.paused,
-        readAlongState.activeSentenceIndex,
-        currentPage,
-        book?.title,
-        preferences.backgroundAudioEnabled
-    ) {
-        if (readAlongState.active && preferences.backgroundAudioEnabled) {
-            val activeText = readAlongState.sentences
-                .getOrNull(readAlongState.activeSentenceIndex)
-                .orEmpty()
-                .ifBlank { "বাংলা অডিওবুক চলছে..." }
-            audioServiceStarted = true
-            ReadAlongAudioService.startOrUpdate(
-                context = context,
-                bookTitle = book?.title ?: "BoiPoka Audiobook",
-                subtitle = "Page ${currentPage + 1} • ${activeText.take(64)}",
-                isPaused = readAlongState.paused
-            )
-        } else if (audioServiceStarted) {
-            audioServiceStarted = false
-            ReadAlongAudioService.stop(context)
+    // Auto-pause Hands-Free Auto-Scroll when the user manually scrolls or drags the page
+    LaunchedEffect(autoScrollEnabled, lazyListState.isScrollInProgress) {
+        if (autoScrollEnabled && !autoScrollPaused && lazyListState.isScrollInProgress) {
+            autoScrollPaused = true
         }
     }
 
@@ -423,12 +393,13 @@ fun ReaderScreen(
                 .padding(innerPadding)
         ) {
             val isDesktopSplit = maxWidth >= 840.dp
+            val showRightStudioSidebar = isDesktopSplit && showDesktopStudioSidebar
             val isLandscapeSplit = maxWidth >= 600.dp && !isDesktopSplit
 
             Row(modifier = Modifier.fillMaxSize()) {
                 // LEFT / MAIN: Continuous Full-Width Interactive PDF/EPUB Reader (or Split-View Bilingual Mode!)
                 val mainContainerModifier = Modifier
-                    .weight(if (isDesktopSplit) 0.64f else 1f)
+                    .weight(if (showRightStudioSidebar) 0.64f else 1f)
                     .fillMaxHeight()
 
                 val readerCanvasPane: @Composable (Modifier) -> Unit = { paneModifier ->
@@ -798,7 +769,7 @@ fun ReaderScreen(
                                 showBottomToolsPopover = false
                                 studioTab = 5
                                 viewModel.dismissFloatingLookup()
-                                if (!isDesktopSplit) showStudioSheet = true
+                                if (isDesktopSplit) showDesktopStudioSidebar = true else showStudioSheet = true
                             },
                             onPrevPage = { viewModel.goToPage(currentPage - 1) },
                             onNextPage = { viewModel.goToPage(currentPage + 1) },
@@ -819,20 +790,24 @@ fun ReaderScreen(
                                 showBottomToolsPopover = false
                                 studioTab = 1
                                 viewModel.dismissFloatingLookup()
-                                if (!isDesktopSplit) showStudioSheet = true
+                                if (isDesktopSplit) showDesktopStudioSidebar = true else showStudioSheet = true
                                 viewModel.translateCurrentPage()
                             },
                             onPageSummary = {
                                 showBottomToolsPopover = false
                                 studioTab = 1
                                 viewModel.dismissFloatingLookup()
-                                if (!isDesktopSplit) showStudioSheet = true
+                                if (isDesktopSplit) showDesktopStudioSidebar = true else showStudioSheet = true
                                 viewModel.summarizeCurrentPage()
                             },
                             onOpenStudio = {
                                 showBottomToolsPopover = false
                                 viewModel.dismissFloatingLookup()
-                                if (!isDesktopSplit) showStudioSheet = true
+                                if (isDesktopSplit) {
+                                    showDesktopStudioSidebar = !showDesktopStudioSidebar
+                                } else {
+                                    showStudioSheet = true
+                                }
                             }
                         )
                     }
@@ -879,8 +854,8 @@ fun ReaderScreen(
                     readerCanvasPane(mainContainerModifier)
                 }
 
-                // RIGHT SIDEBAR (Tablet / Wide Screen — matches BoiPoka Web Desktop SS #3)
-                if (isDesktopSplit) {
+                // RIGHT SIDEBAR (Tablet / Wide Screen — toggleable via Studio button)
+                if (showRightStudioSidebar) {
                     VerticalDivider()
                     Surface(
                         color = MaterialTheme.colorScheme.surface,

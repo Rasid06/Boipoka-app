@@ -115,7 +115,7 @@ class BanglaTtsManager(
     private var playbackJob: Job? = null
     private var activeMediaPlayer: MediaPlayer? = null
 
-    private val readAlongSentences: MutableList<String> = mutableListOf()
+    private val readAlongSentences = java.util.concurrent.CopyOnWriteArrayList<String>()
     private var readAlongStreamComplete: Boolean = true
     private var readAlongSentenceSignal: CompletableDeferred<Unit>? = null
     private var readAlongLangTag: String = "bn"
@@ -131,6 +131,8 @@ class BanglaTtsManager(
     private var activeReadAlongUtteranceId: String = ""
     @Volatile
     private var ttsInitialized: Boolean = false
+    @Volatile
+    private var pausedByTransientFocusLoss: Boolean = false
     private val ttsInitDeferred = CompletableDeferred<Boolean>()
     @Volatile
     private var lastAiTtsFailureReason: String? = null
@@ -159,6 +161,7 @@ class BanglaTtsManager(
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
+                pausedByTransientFocusLoss = false
                 if (_state.value.readAlongActive) {
                     pauseReadAlong()
                 } else if (_state.value.speaking || _state.value.loading) {
@@ -167,10 +170,14 @@ class BanglaTtsManager(
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 if (_state.value.readAlongActive && !_state.value.paused) {
+                    pausedByTransientFocusLoss = true
                     pauseReadAlong()
                 } else {
                     try {
-                        activeMediaPlayer?.takeIf { it.isPlaying }?.pause()
+                        activeMediaPlayer?.takeIf { it.isPlaying }?.let { mp ->
+                            mp.pause()
+                            pausedByTransientFocusLoss = true
+                        }
                     } catch (e: Exception) {
                         Log.w(TAG, "Failed to pause MediaPlayer on transient audio focus loss: ${e.message}", e)
                     }
@@ -188,8 +195,16 @@ class BanglaTtsManager(
                 try {
                     val vol = _state.value.volume.coerceIn(0.1f, 1.0f)
                     activeMediaPlayer?.setVolume(vol, vol)
+                    if (pausedByTransientFocusLoss) {
+                        pausedByTransientFocusLoss = false
+                        if (_state.value.readAlongActive && _state.value.paused) {
+                            resumeReadAlong()
+                        } else {
+                            activeMediaPlayer?.takeIf { !it.isPlaying }?.start()
+                        }
+                    }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Failed to restore MediaPlayer volume on audio focus gain: ${e.message}", e)
+                    Log.w(TAG, "Failed to restore MediaPlayer playback on audio focus gain: ${e.message}", e)
                 }
             }
         }
@@ -638,7 +653,7 @@ class BanglaTtsManager(
         try {
             for ((index, chunk) in chunks.withIndex()) {
                 val cacheKey = hashKey("gemini_tts_pro_v3|$qualityTag|$styleTag|$accentTag|$languageCode|$voicePersona|$chunk")
-                val cachedFile = findCachedAudioFile(cacheKey)
+                val cachedFile = withContext(Dispatchers.IO) { findCachedAudioFile(cacheKey) }
                 val cooldownMs = if (cachedFile == null) repo.getTtsCooldownRemainingMs(preferLiteModel) else 0L
                 val audioFile = when {
                     cachedFile != null -> {
@@ -747,6 +762,14 @@ class BanglaTtsManager(
                 "No internet connection — using built-in device TTS."
             else ->
                 "AI voice unavailable (${msg.take(72)}) — using built-in device TTS."
+        }
+    }
+
+    private fun hasCachedAudio(cacheKey: String): Boolean {
+        if (memoryAudioCache.get(cacheKey) != null) return true
+        return listOf("wav", "mp3", "ogg", "m4a").any { ext ->
+            val f = File(audioCacheDir, "$cacheKey.$ext")
+            f.exists() && f.length() > 64L
         }
     }
 
@@ -993,14 +1016,14 @@ class BanglaTtsManager(
         }
 
         var failed = false
-        chunks.forEachIndexed { index, chunk ->
+        for ((index, chunk) in chunks.withIndex()) {
             val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             val utteranceId = "${prefix}chunk_${index + 1}"
             val result = engine.speak(chunk, queueMode, ttsBundle, utteranceId)
             if (result != TextToSpeech.SUCCESS) {
                 Log.w(TAG, "Android TTS engine.speak returned error ($result) for utteranceId=$utteranceId")
                 failed = true
-                return@forEachIndexed
+                break
             }
         }
         if (failed) {
@@ -1236,7 +1259,7 @@ class BanglaTtsManager(
                 if (text.length > 420) return
                 val cacheKey = sentenceCacheKey(text)
                 // Always allow instant cache hits, but avoid hammering network prefetch during active cooldown
-                val hasCached = findCachedAudioFile(cacheKey) != null
+                val hasCached = hasCachedAudio(cacheKey)
                 if (!hasCached && !allowDuringCooldown && repo.getTtsCooldownRemainingMs(preferLite) > 4_500L) {
                     return
                 }
@@ -1281,7 +1304,7 @@ class BanglaTtsManager(
                     val repo = aiRepository
                     val cacheKey = sentenceCacheKey(sentence)
                     val cachedNow = if (preferredMode != "device" && sentence.length <= 420) {
-                        findCachedAudioFile(cacheKey)
+                        withContext(Dispatchers.IO) { findCachedAudioFile(cacheKey) }
                     } else null
                     val cooldownRemainingMs = if (preferredMode != "device" && repo != null && cachedNow == null) {
                         repo.getTtsCooldownRemainingMs(preferLite)
@@ -1394,18 +1417,28 @@ class BanglaTtsManager(
 
                     if (!played && isActive) {
                         val locale = if (effectiveLang == "bn") banglaLocale else LanguageRegistry.toLocale(effectiveLang)
-                        speakSingleSentenceDeviceTts(
+                        val deviceOk = speakSingleSentenceDeviceTts(
                             sentence = sentence,
                             locale = locale,
                             languageCode = effectiveLang,
                             sentenceIndex = idx,
                             notice = if (preferredMode == "device") null else fallbackNotice
                         )
+                        if (!deviceOk && isActive) {
+                            _state.update {
+                                it.copy(
+                                    loading = false,
+                                    speaking = false,
+                                    errorMessage = "অডিও প্লেব্যাক চালু করা যায়নি। ডিভাইসের Text-to-Speech সেটিংস চেক করুন।"
+                                )
+                            }
+                            break
+                        }
                     }
                     idx += 1
                 }
 
-                if (isActive) {
+                if (isActive && _state.value.errorMessage == null) {
                     val callback = readAlongOnCompleted
                     finishPlayback()
                     callback()

@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.LruCache
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
@@ -28,6 +29,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
@@ -171,7 +173,10 @@ class PdfBookSession(
     private val textLayoutCache = LruCache<Int, PdfPageTextLayout>(16)
     // Bounded plain-text LRU cache (200 pages) prevents unbounded RAM growth on 500+ page searches
     private val plainPageTextCache = LruCache<Int, String>(200)
-    private val plainTextStripper = PDFTextStripper().apply { sortByPosition = true }
+    private val plainTextStripper: PDFTextStripper by lazy {
+        ensurePdfBoxInit(appContext)
+        PDFTextStripper().apply { sortByPosition = true }
+    }
     private val aspectRatioMap = ConcurrentHashMap<Int, Float>()
 
     @Volatile
@@ -191,10 +196,8 @@ class PdfBookSession(
             try {
                 fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
                 r = PdfRenderer(fd)
-                pfd = fd
-                renderer = r
-                pageCount = r.pageCount
-                if (pageCount > 0) {
+                val openedCount = r.pageCount
+                if (openedCount > 0) {
                     val p0 = r.openPage(0)
                     try {
                         val ratio = (p0.width.toFloat() / p0.height.coerceAtLeast(1).toFloat())
@@ -205,6 +208,9 @@ class PdfBookSession(
                         p0.close()
                     }
                 }
+                pfd = fd
+                renderer = r
+                pageCount = openedCount
                 true
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -321,9 +327,9 @@ class PdfBookSession(
         if (closed.get()) return@withContext PdfPageTextLayout(pageIndex, emptyList(), emptyMap())
         textLayoutCache.get(pageIndex)?.let { return@withContext it }
 
-        textMutex.withLock {
-            if (closed.get()) return@withLock PdfPageTextLayout(pageIndex, emptyList(), emptyMap())
-            textLayoutCache.get(pageIndex)?.let { return@withLock it }
+        val embeddedLayout = textMutex.withLock {
+            if (closed.get()) return@withContext PdfPageTextLayout(pageIndex, emptyList(), emptyMap())
+            textLayoutCache.get(pageIndex)?.let { return@withContext it }
 
             try {
                 ensurePdfBoxInit(appContext)
@@ -332,26 +338,35 @@ class PdfBookSession(
                     MemoryUsageSetting.setupTempFileOnly()
                 ).also { pdDocument = it }
 
-                val embeddedLayout = extractPageTextLayoutFromDocument(doc, pageIndex)
-                val finalLayout = if (embeddedLayout.words.isNotEmpty()) {
-                    embeddedLayout
-                } else {
-                    // Image-only / scanned PDF fallback: run on-device ML Kit OCR on rendered bitmap
-                    val rendered = bitmapCache.get(pageIndex) ?: renderPage(pageIndex, targetWidthPx = 1200)
-                    val ocrLayout = if (rendered != null) {
-                        ScannedPdfOcrHelper.extractWordLayoutFromBitmap(pageIndex, rendered)
-                    } else null
-                    ocrLayout ?: embeddedLayout
-                }
-                textLayoutCache.put(pageIndex, finalLayout)
-                finalLayout
+                extractPageTextLayoutFromDocument(doc, pageIndex)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                Log.w(TAG, "Could not extract text layout for page $pageIndex", t)
+                Log.w(TAG, "Could not extract embedded text layout for page $pageIndex", t)
                 PdfPageTextLayout(pageIndex, emptyList(), emptyMap())
             }
         }
+
+        if (closed.get()) return@withContext embeddedLayout
+        val finalLayout = if (embeddedLayout.words.isNotEmpty()) {
+            embeddedLayout
+        } else {
+            // Run slow render + ML Kit OCR outside textMutex so other pages aren't blocked
+            try {
+                val rendered = bitmapCache.get(pageIndex) ?: renderPage(pageIndex, targetWidthPx = 1200)
+                val ocrLayout = if (rendered != null) {
+                    ScannedPdfOcrHelper.extractWordLayoutFromBitmap(pageIndex, rendered)
+                } else null
+                ocrLayout ?: embeddedLayout
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not extract OCR text layout for page $pageIndex", t)
+                embeddedLayout
+            }
+        }
+        textLayoutCache.put(pageIndex, finalLayout)
+        finalLayout
     }
 
     /**
@@ -508,11 +523,18 @@ class PdfBookSession(
                     MemoryUsageSetting.setupTempFileOnly()
                 ).also { pdDocument = it }
                 val rootOutline = doc.documentCatalog?.documentOutline ?: return@withLock emptyList()
+                val pageIndexMap = IdentityHashMap<COSDictionary, Int>(doc.numberOfPages)
+                for (i in 0 until doc.numberOfPages) {
+                    pageIndexMap[doc.pages.get(i).cosObject] = i
+                }
+                val visitedItems = HashSet<COSDictionary>()
                 val entries = mutableListOf<PdfTocEntry>()
 
                 fun collectNode(node: PDOutlineNode, level: Int) {
                     var current: PDOutlineItem? = node.firstChild
                     while (current != null && entries.size < maxEntries) {
+                        val cosObj = current.cosObject
+                        if (cosObj != null && !visitedItems.add(cosObj)) break
                         val title = current.title?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
                         if (title.isNotEmpty()) {
                             val pageObj = try {
@@ -520,7 +542,7 @@ class PdfBookSession(
                             } catch (_: Exception) {
                                 null
                             }
-                            val pageIdx = if (pageObj != null) doc.pages.indexOf(pageObj) else -1
+                            val pageIdx = pageObj?.cosObject?.let { pageIndexMap[it] } ?: -1
                             if (pageIdx in 0 until doc.numberOfPages) {
                                 entries.add(PdfTocEntry(title = title, pageIndex = pageIdx, level = level.coerceAtMost(2)))
                             }

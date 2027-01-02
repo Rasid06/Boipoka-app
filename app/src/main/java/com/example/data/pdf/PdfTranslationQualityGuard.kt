@@ -45,7 +45,7 @@ object PdfTranslationQualityGuard {
         val cleanSrc = sourceText.trim()
         // 1. Truncation / omission check
         if (cleanSrc.length >= 180) {
-            val minExpected = (cleanSrc.length * 0.22f).toInt().coerceAtLeast(35)
+            val minExpected = (cleanSrc.length * 0.32f).toInt().coerceAtLeast(50)
             if (cleanOut.length < minExpected) {
                 return QualityAuditVerdict(passed = false, reason = "truncated")
             }
@@ -65,7 +65,7 @@ object PdfTranslationQualityGuard {
                         }
                     }
                 }
-                if (totalLetters >= 40 && (bnLetters.toFloat() / totalLetters.toFloat()) < 0.50f) {
+                if (totalLetters >= 40 && (bnLetters.toFloat() / totalLetters.toFloat()) < 0.60f) {
                     return QualityAuditVerdict(passed = false, reason = "untranslated_leakage")
                 }
             }

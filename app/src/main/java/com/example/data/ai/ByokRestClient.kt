@@ -67,7 +67,7 @@ object ByokRestClient {
     private const val OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
     private const val OPENROUTER_MODELS_LIST_URL = "https://openrouter.ai/api/v1/models"
     private const val CONNECT_TIMEOUT_MS = 10_000
-    private const val READ_TIMEOUT_MS = 28_000
+    private const val READ_TIMEOUT_MS = 90_000
     private const val WRITE_TIMEOUT_MS = 20_000
     internal const val DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 11_000L
     internal const val DEFAULT_STREAM_TOTAL_TIMEOUT_MS = 32_000L
@@ -128,6 +128,8 @@ object ByokRestClient {
             .connectTimeout(CONNECT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
             .readTimeout(READ_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
             .writeTimeout(WRITE_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -213,11 +215,13 @@ object ByokRestClient {
                 throw e
             }
 
-            // If a model rejects thinkingConfig or responseMimeType with HTTP 400, remember & retry cleanly.
-            if (status == 400 && (includeThinkingInitially || expectJson)) {
-                if (includeThinkingInitially) {
-                    modelsRejectingThinkingConfig.add(modelLower)
-                }
+            // If a model rejects thinkingConfig or responseMimeType with HTTP 400 (and not an invalid-key error), retry cleanly.
+            val errLower = body.lowercase()
+            val isInvalidKeyError = errLower.contains("api_key_invalid") ||
+                errLower.contains("api key not valid") ||
+                errLower.contains("invalid api key")
+            val mentionsThinking = errLower.contains("thinking")
+            if (status == 400 && !isInvalidKeyError && (includeThinkingInitially || expectJson)) {
                 payload = buildGeminiGeneratePayload(
                     systemInstruction = systemInstruction,
                     prompt = prompt,
@@ -235,6 +239,9 @@ object ByokRestClient {
                 }
                 status = retryRes.first
                 body = retryRes.second
+                if (includeThinkingInitially && (mentionsThinking || status in 200..299)) {
+                    modelsRejectingThinkingConfig.add(modelLower)
+                }
             }
 
             if (status in 200..299) {
@@ -440,9 +447,13 @@ object ByokRestClient {
                 throw e
             }
 
-            // Retry cleanly without thinkingConfig if the model rejects it with HTTP 400 and cache preference.
-            if (result.statusCode == 400 && includeThinkingInitially && result.text.isEmpty()) {
-                modelsRejectingThinkingConfig.add(modelLower)
+            // Retry cleanly without thinkingConfig if the model rejects it with HTTP 400 (and not an invalid-key error).
+            val streamErrLower = result.errorBody.lowercase()
+            val isInvalidKeyStreamError = streamErrLower.contains("api_key_invalid") ||
+                streamErrLower.contains("api key not valid") ||
+                streamErrLower.contains("invalid api key")
+            val streamMentionsThinking = streamErrLower.contains("thinking")
+            if (result.statusCode == 400 && !isInvalidKeyStreamError && includeThinkingInitially && result.text.isEmpty()) {
                 payload = buildGeminiGeneratePayload(
                     systemInstruction = systemInstruction,
                     prompt = prompt,
@@ -464,6 +475,9 @@ object ByokRestClient {
                 } catch (e: SocketTimeoutException) {
                     markModelTemporarilySlow(candidateModel)
                     throw e
+                }
+                if (streamMentionsThinking || result.statusCode in 200..299) {
+                    modelsRejectingThinkingConfig.add(modelLower)
                 }
             }
 
@@ -953,14 +967,113 @@ object ByokRestClient {
         styleDirective: String = "",
         preferLiteModel: Boolean = false
     ): SynthesizedSpeechAudio = withContext(Dispatchers.IO) {
-        synthesizeSpeechWithGoogleGeminiInternal(
-            apiKey = apiKey,
-            text = text,
-            voiceName = voiceName,
-            languageCode = languageCode,
-            styleDirective = styleDirective,
-            preferLiteModel = preferLiteModel,
-            postExecutor = ::executePostJson
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotEmpty()) { "Google Gemini API key is empty." }
+        val cleanText = text.trim()
+        require(cleanText.isNotEmpty()) { "Speech text is empty." }
+
+        val candidateModels = (if (preferLiteModel) {
+            listOf(MODEL_TTS_LITE, MODEL_TTS, MODEL_TTS_PREVIEW_FALLBACK)
+        } else {
+            listOf(MODEL_TTS, MODEL_TTS_LITE, MODEL_TTS_PREVIEW_FALLBACK)
+        }).distinct()
+
+        val headers = mapOf("x-goog-api-key" to cleanKey)
+        val startMs = System.currentTimeMillis()
+        var lastError: Exception = ByokApiException(
+            httpStatusCode = 500,
+            provider = AiProviderMode.GOOGLE_GEMINI,
+            message = "Gemini BYOK TTS failed to synthesize audio."
+        )
+
+        for (modelName in candidateModels) {
+            currentCoroutineContext().ensureActive()
+            val endpoint = URL("$GEMINI_API_BASE$modelName:generateContent")
+            val payload = buildGeminiTtsPayload(modelName, cleanText, voiceName, languageCode, styleDirective)
+            val (status, body) = executePostJson(endpoint, headers, payload.toString(), MAX_AUDIO_RESPONSE_BYTES)
+            val resolved = handleGeminiTtsResponse(modelName, status, body, startMs)
+            if (resolved.first != null) return@withContext resolved.first!!
+            val err = resolved.second!!
+            lastError = err
+            if (status in listOf(401, 403)) throw err
+            if (status == 429 && modelName == candidateModels.last()) throw err
+        }
+        throw lastError
+    }
+
+    private fun buildGeminiTtsPayload(
+        modelName: String,
+        cleanText: String,
+        voiceName: String,
+        languageCode: String,
+        styleDirective: String
+    ): JSONObject {
+        val userPart = JSONObject().apply {
+            put("text", cleanText)
+            if (styleDirective.isNotBlank() && modelName != MODEL_TTS_PREVIEW_FALLBACK) {
+                put("speechMetadata", JSONObject().put("style", styleDirective))
+            }
+        }
+        val speechConfigObj = JSONObject().apply {
+            if (languageCode.isNotBlank() && modelName != MODEL_TTS_PREVIEW_FALLBACK) {
+                put("languageCode", languageCode)
+            }
+            put(
+                "voiceConfig",
+                JSONObject().put(
+                    "prebuiltVoiceConfig",
+                    JSONObject().put("voiceName", voiceName)
+                )
+            )
+        }
+        return JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(userPart))
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("responseModalities", JSONArray().put("AUDIO"))
+                    put("speechConfig", speechConfigObj)
+                }
+            )
+        }
+    }
+
+    private fun handleGeminiTtsResponse(
+        modelName: String,
+        status: Int,
+        body: String,
+        startMs: Long
+    ): Pair<SynthesizedSpeechAudio?, ByokApiException?> {
+        if (status in 200..299) {
+            val parsed = parseGeminiAudioResponse(body)
+            if (parsed != null && parsed.first.isNotEmpty()) {
+                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                return SynthesizedSpeechAudio(
+                    bytes = parsed.first,
+                    mimeType = parsed.second,
+                    latencyMs = elapsed,
+                    usedByok = true
+                ) to null
+            }
+            return null to ByokApiException(
+                httpStatusCode = 200,
+                provider = AiProviderMode.GOOGLE_GEMINI,
+                message = "$modelName returned no audio inlineData."
+            )
+        }
+        val detail = extractApiErrorMessage(body)
+        return null to ByokApiException(
+            httpStatusCode = status,
+            provider = AiProviderMode.GOOGLE_GEMINI,
+            message = formatHttpError(AiProviderMode.GOOGLE_GEMINI, status, detail)
         )
     }
 
@@ -994,69 +1107,11 @@ object ByokRestClient {
 
         for (modelName in candidateModels) {
             val endpoint = URL("$GEMINI_API_BASE$modelName:generateContent")
-            val userPart = JSONObject().apply {
-                put("text", cleanText)
-                if (styleDirective.isNotBlank() && modelName != MODEL_TTS_PREVIEW_FALLBACK) {
-                    put("speechMetadata", JSONObject().put("style", styleDirective))
-                }
-            }
-            val speechConfigObj = JSONObject().apply {
-                if (languageCode.isNotBlank() && modelName != MODEL_TTS_PREVIEW_FALLBACK) {
-                    put("languageCode", languageCode)
-                }
-                put(
-                    "voiceConfig",
-                    JSONObject().put(
-                        "prebuiltVoiceConfig",
-                        JSONObject().put("voiceName", voiceName)
-                    )
-                )
-            }
-            val payload = JSONObject().apply {
-                put(
-                    "contents",
-                    JSONArray().put(
-                        JSONObject().apply {
-                            put("role", "user")
-                            put("parts", JSONArray().put(userPart))
-                        }
-                    )
-                )
-                put(
-                    "generationConfig",
-                    JSONObject().apply {
-                        put("responseModalities", JSONArray().put("AUDIO"))
-                        put("speechConfig", speechConfigObj)
-                    }
-                )
-            }
-
+            val payload = buildGeminiTtsPayload(modelName, cleanText, voiceName, languageCode, styleDirective)
             val (status, body) = postExecutor(endpoint, headers, payload.toString(), MAX_AUDIO_RESPONSE_BYTES)
-            if (status in 200..299) {
-                val parsed = parseGeminiAudioResponse(body)
-                if (parsed != null && parsed.first.isNotEmpty()) {
-                    val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                    return SynthesizedSpeechAudio(
-                        bytes = parsed.first,
-                        mimeType = parsed.second,
-                        latencyMs = elapsed,
-                        usedByok = true
-                    )
-                }
-                lastError = ByokApiException(
-                    httpStatusCode = 200,
-                    provider = AiProviderMode.GOOGLE_GEMINI,
-                    message = "$modelName returned no audio inlineData."
-                )
-                continue
-            }
-
-            val detail = extractApiErrorMessage(body)
-            val apiError = ByokApiException(
-                httpStatusCode = status,
-                provider = AiProviderMode.GOOGLE_GEMINI,
-                message = formatHttpError(AiProviderMode.GOOGLE_GEMINI, status, detail)
-            )
+            val resolved = handleGeminiTtsResponse(modelName, status, body, startMs)
+            if (resolved.first != null) return resolved.first!!
+            val apiError = resolved.second!!
             lastError = apiError
             // Invalid key / forbidden: abort immediately without trying other TTS models
             if (status == 401 || status == 403) {
@@ -1256,18 +1311,48 @@ object ByokRestClient {
                     return@coroutineScope SseStreamResult(statusCode = status, text = "", errorBody = errText)
                 }
                 val acc = StringBuilder()
+                var totalCharsRead = 0
                 BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val line = reader.readLine() ?: break
+                        totalCharsRead += line.length + 1
+                        if (totalCharsRead > MAX_RESPONSE_BYTES * 2) {
+                            return@coroutineScope SseStreamResult(
+                                statusCode = 502,
+                                text = "",
+                                errorBody = "SSE stream exceeded safety size limit."
+                            )
+                        }
                         val trimmed = line.trim()
                         if (trimmed.isEmpty() || !trimmed.startsWith("data:")) continue
                         val payload = trimmed.removePrefix("data:").trim()
                         if (payload == "[DONE]") break
+                        if (payload.startsWith("{") && payload.contains("\"error\"")) {
+                            val hasTopLevelError = runCatching {
+                                val obj = JSONObject(payload)
+                                obj.has("error") && !obj.isNull("error")
+                            }.getOrDefault(false)
+                            if (hasTopLevelError) {
+                                firstTokenWatchdog?.cancel()
+                                return@coroutineScope SseStreamResult(
+                                    statusCode = 502,
+                                    text = "",
+                                    errorBody = payload
+                                )
+                            }
+                        }
                         val delta = lineParser(trimmed)
                         if (!delta.isNullOrEmpty()) {
                             if (firstTokenReceived.compareAndSet(false, true)) {
                                 firstTokenWatchdog?.cancel()
+                            }
+                            if (acc.length + delta.length > MAX_RESPONSE_BYTES) {
+                                return@coroutineScope SseStreamResult(
+                                    statusCode = 502,
+                                    text = "",
+                                    errorBody = "SSE accumulated response exceeded safety limit."
+                                )
                             }
                             acc.append(delta)
                             onDelta(delta)
@@ -1333,40 +1418,51 @@ object ByokRestClient {
         })
     }
 
-    private fun executeGetJson(
+    private suspend fun executeGetJson(
         url: URL,
         headers: Map<String, String>,
         maxResponseBytes: Int = MAX_RESPONSE_BYTES
-    ): Pair<Int, String> {
+    ): Pair<Int, String> = suspendCancellableCoroutine { cont ->
         val reqBuilder = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
             .get()
         headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-        return okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
-            val status = response.code
-            val text = response.body?.byteStream()?.let { readBoundedUtf8(it, maxResponseBytes) }.orEmpty()
-            status to text
+        val call = okHttpClient.newCall(reqBuilder.build())
+        cont.invokeOnCancellation {
+            call.cancel()
         }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    response.use { res ->
+                        val status = res.code
+                        val text = res.body?.byteStream()?.let { readBoundedUtf8(it, maxResponseBytes) }.orEmpty()
+                        if (cont.isActive) {
+                            cont.resume(status to text)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(t)
+                    }
+                }
+            }
+        })
     }
 
-    private fun executePostJson(
+    private suspend fun executePostJson(
         url: URL,
         headers: Map<String, String>,
         jsonBody: String,
         maxResponseBytes: Int = MAX_RESPONSE_BYTES
-    ): Pair<Int, String> {
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .header("Accept", "application/json")
-            .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
-        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-        return okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
-            val status = response.code
-            val text = response.body?.byteStream()?.let { readBoundedUtf8(it, maxResponseBytes) }.orEmpty()
-            status to text
-        }
-    }
+    ): Pair<Int, String> = executePostJsonCancellable(url, headers, jsonBody, maxResponseBytes)
 
     private fun readBoundedUtf8(stream: InputStream, maxBytes: Int): String {
         BufferedInputStream(stream).use { input ->
@@ -1637,7 +1733,8 @@ object ByokRestClient {
 
     internal fun parseGeminiGenerateContentResponse(
         jsonStr: String,
-        preserveWhitespace: Boolean = false
+        preserveWhitespace: Boolean = false,
+        allowThoughtFallback: Boolean = false
     ): String {
         if (jsonStr.isBlank()) return ""
         return runCatching {
@@ -1660,10 +1757,10 @@ object ByokRestClient {
             val answer = if (preserveWhitespace) answerBuilder.toString() else answerBuilder.toString().trim()
             if (answer.isNotEmpty()) {
                 answer
-            } else if (preserveWhitespace) {
-                fallbackBuilder.toString()
+            } else if (allowThoughtFallback) {
+                if (preserveWhitespace) fallbackBuilder.toString() else fallbackBuilder.toString().trim()
             } else {
-                fallbackBuilder.toString().trim()
+                ""
             }
         }.getOrDefault("")
     }
@@ -1673,8 +1770,11 @@ object ByokRestClient {
         if (!trimmed.startsWith("data:")) return null
         val payload = trimmed.removePrefix("data:").trim()
         if (payload.isEmpty() || payload == "[DONE]") return null
-        return parseGeminiGenerateContentResponse(payload, preserveWhitespace = true)
-            .takeIf { it.isNotEmpty() }
+        return parseGeminiGenerateContentResponse(
+            payload,
+            preserveWhitespace = true,
+            allowThoughtFallback = false
+        ).takeIf { it.isNotEmpty() }
     }
 
     internal fun parseOpenRouterSseDataLine(line: String): String? {
@@ -1691,6 +1791,18 @@ object ByokRestClient {
             val deltaRaw = deltaObj?.opt("content")
             val deltaText = when (deltaRaw) {
                 is String -> deltaRaw
+                is JSONArray -> buildString {
+                    for (i in 0 until deltaRaw.length()) {
+                        val item = deltaRaw.opt(i)
+                        when (item) {
+                            is String -> append(item)
+                            is JSONObject -> {
+                                val t = item.optString("text", "")
+                                if (t.isNotEmpty()) append(t)
+                            }
+                        }
+                    }
+                }
                 JSONObject.NULL, null -> ""
                 else -> ""
             }

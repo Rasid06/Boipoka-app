@@ -34,7 +34,8 @@ class BanglaPdfConversionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL) {
             BanglaPdfConversionBridge.onCancelRequested?.invoke()
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            isRunningForeground = false
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -45,8 +46,8 @@ class BanglaPdfConversionService : Service() {
         val max = intent?.getIntExtra(EXTRA_MAX, 100) ?: 100
         val indeterminate = intent?.getBooleanExtra(EXTRA_INDETERMINATE, false) ?: false
 
-        ensureChannel()
-        val notification = buildNotification(title, detail, progress, max, indeterminate)
+        ensureChannel(this)
+        val notification = buildNotification(this, title, detail, progress, max, indeterminate)
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -58,11 +59,18 @@ class BanglaPdfConversionService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            isRunningForeground = true
         } catch (t: Throwable) {
+            isRunningForeground = false
             android.util.Log.w(TAG, "Failed to enter foreground dataSync state: ${t.message}", t)
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        isRunningForeground = false
+        super.onDestroy()
     }
 
     /**
@@ -91,6 +99,7 @@ class BanglaPdfConversionService : Service() {
             android.util.Log.w(TAG, "Error invoking timeout checkpoint callback: ${t.message}", t)
         }
         postTimeoutResumeNotification()
+        isRunningForeground = false
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (t: Throwable) {
@@ -101,7 +110,7 @@ class BanglaPdfConversionService : Service() {
 
     private fun postTimeoutResumeNotification() {
         try {
-            ensureChannel()
+            ensureChannel(this)
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -131,58 +140,6 @@ class BanglaPdfConversionService : Service() {
         }
     }
 
-    private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-                val channel = NotificationChannel(
-                    CHANNEL_ID,
-                    "AI PDF Converter",
-                    NotificationManager.IMPORTANCE_LOW
-                ).apply {
-                    description = "Progress notifications while converting PDFs across 24 languages"
-                    setShowBadge(false)
-                }
-                nm.createNotificationChannel(channel)
-            }
-        }
-    }
-
-    private fun buildNotification(
-        title: String,
-        detail: String,
-        progress: Int,
-        max: Int,
-        indeterminate: Boolean
-    ): Notification {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val contentPi = PendingIntent.getActivity(
-            this,
-            510,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val cancelPi = PendingIntent.getService(
-            this,
-            511,
-            Intent(this, BanglaPdfConversionService::class.java).setAction(ACTION_CANCEL),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_boipoka_notify)
-            .setContentTitle(title)
-            .setContentText(detail)
-            .setContentIntent(contentPi)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setProgress(max.coerceAtLeast(1), progress.coerceIn(0, max.coerceAtLeast(1)), indeterminate)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "থামান (Pause)", cancelPi)
-            .build()
-    }
-
     companion object {
         private const val TAG = "BanglaPdfConvService"
         const val CHANNEL_ID = "boipoka_bangla_pdf_converter"
@@ -195,6 +152,62 @@ class BanglaPdfConversionService : Service() {
         const val EXTRA_MAX = "extra_max"
         const val EXTRA_INDETERMINATE = "extra_indeterminate"
 
+        @Volatile
+        private var isRunningForeground: Boolean = false
+
+        private fun ensureChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                    val channel = NotificationChannel(
+                        CHANNEL_ID,
+                        "AI PDF Converter",
+                        NotificationManager.IMPORTANCE_LOW
+                    ).apply {
+                        description = "Progress notifications while converting PDFs across 24 languages"
+                        setShowBadge(false)
+                    }
+                    nm.createNotificationChannel(channel)
+                }
+            }
+        }
+
+        private fun buildNotification(
+            context: Context,
+            title: String,
+            detail: String,
+            progress: Int,
+            max: Int,
+            indeterminate: Boolean
+        ): Notification {
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val contentPi = PendingIntent.getActivity(
+                context,
+                510,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val cancelPi = PendingIntent.getService(
+                context,
+                511,
+                Intent(context, BanglaPdfConversionService::class.java).setAction(ACTION_CANCEL),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_boipoka_notify)
+                .setContentTitle(title)
+                .setContentText(detail)
+                .setContentIntent(contentPi)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setProgress(max.coerceAtLeast(1), progress.coerceIn(0, max.coerceAtLeast(1)), indeterminate)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "থামান (Pause)", cancelPi)
+                .build()
+        }
+
         fun startOrUpdate(
             context: Context,
             title: String,
@@ -204,6 +217,17 @@ class BanglaPdfConversionService : Service() {
             indeterminate: Boolean = false
         ) {
             runCatching {
+                if (isRunningForeground) {
+                    ensureChannel(context)
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    if (nm != null) {
+                        nm.notify(
+                            NOTIFICATION_ID,
+                            buildNotification(context, title, detail, progress, max, indeterminate)
+                        )
+                        return@runCatching
+                    }
+                }
                 val intent = Intent(context, BanglaPdfConversionService::class.java).apply {
                     putExtra(EXTRA_TITLE, title)
                     putExtra(EXTRA_DETAIL, detail)
@@ -222,6 +246,7 @@ class BanglaPdfConversionService : Service() {
         }
 
         fun stop(context: Context) {
+            isRunningForeground = false
             runCatching {
                 context.stopService(Intent(context, BanglaPdfConversionService::class.java))
             }.onFailure { t ->

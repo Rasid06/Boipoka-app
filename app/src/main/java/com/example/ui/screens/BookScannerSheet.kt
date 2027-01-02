@@ -63,6 +63,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -117,7 +118,7 @@ fun BookScannerSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var cameraTempUri by remember { mutableStateOf<Uri?>(null) }
+    var cameraTempUriString by rememberSaveable { mutableStateOf<String?>(null) }
     var permissionNotice by remember { mutableStateOf<String?>(null) }
     var savedWordKeys by remember(scanState) { mutableStateOf(setOf<String>()) }
     var copyFeedback by remember { mutableStateOf<String?>(null) }
@@ -125,10 +126,22 @@ fun BookScannerSheet(
     var batchBookTitle by remember { mutableStateOf("Scanned Study Book") }
     var batchAddMode by remember { mutableStateOf(false) }
 
-    fun loadAndSubmitUri(uri: Uri) {
+    fun loadAndSubmitUri(uri: Uri, deleteTempCacheFile: Boolean = false) {
         scope.launch {
             val bmp = withContext(Dispatchers.IO) {
-                decodeDownsampledBitmap(context, uri, maxDim = 1400)
+                try {
+                    decodeDownsampledBitmap(context, uri, maxDim = 1400)
+                } finally {
+                    if (deleteTempCacheFile) {
+                        val lastSeg = uri.lastPathSegment
+                        if (!lastSeg.isNullOrBlank()) {
+                            runCatching {
+                                val scanFile = java.io.File(java.io.File(context.cacheDir, "camera_scans"), lastSeg)
+                                if (scanFile.exists()) scanFile.delete()
+                            }
+                        }
+                    }
+                }
             }
             if (bmp != null) {
                 permissionNotice = null
@@ -154,10 +167,11 @@ fun BookScannerSheet(
     val takePictureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success: Boolean ->
-        val target = cameraTempUri
+        val target = cameraTempUriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
         if (success && target != null) {
-            loadAndSubmitUri(target)
+            loadAndSubmitUri(target, deleteTempCacheFile = true)
         }
+        cameraTempUriString = null
     }
 
     fun launchCameraCapture() {
@@ -166,8 +180,13 @@ fun BookScannerSheet(
             permissionNotice = "ক্যামেরা ফাইল তৈরি করা যায়নি। গ্যালারি থেকে ছবি নির্বাচন করুন।"
             return
         }
-        cameraTempUri = uri
-        takePictureLauncher.launch(uri)
+        cameraTempUriString = uri.toString()
+        runCatching {
+            takePictureLauncher.launch(uri)
+        }.onFailure {
+            cameraTempUriString = null
+            permissionNotice = "ক্যামেরা অ্যাপ চালু করা যায়নি। গ্যালারি থেকে ছবি নির্বাচন করুন।"
+        }
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(

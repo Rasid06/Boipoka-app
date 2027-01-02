@@ -706,7 +706,7 @@ class FullBookSummaryEngine(
                 )
                 val cappedStory = enforceSectionUnitCap(
                     story = parsed.story,
-                    targetUnits = targetUnits,
+                    targetUnits = (targetUnits * 1.22).toInt().coerceAtLeast(targetUnits + 35),
                     profile = budgetPlan.profile
                 )
                 return SummarySectionOutput(
@@ -1062,8 +1062,8 @@ class FullBookSummaryEngine(
         _state.update {
             it.copy(statusBanner = "ধাপ ১/৩: সম্পূর্ণ বইয়ের নীলনকশা (Book Blueprint) তৈরি হচ্ছে...")
         }
-        // ZERO truncation on combined beat sheets so final chapters and epilogue are ALWAYS included!
-        val combinedBeats = beatSheets.joinToString("\n\n")
+        // Compact oversized beat sheets on very long (300–500p) books while preserving EVERY batch header through the epilogue
+        val combinedBeats = compactBeatSheetsForBlueprint(beatSheets, maxTotalChars = 68_000)
         val blueprintPrompt = buildPass1BlueprintPrompt(
             bookTitle = book.title,
             author = book.author,
@@ -1079,7 +1079,7 @@ class FullBookSummaryEngine(
             prompt = blueprintPrompt,
             preferDeepStandardModel = true,
             temperature = 0.25f,
-            maxOutputTokens = 8192,
+            maxOutputTokens = if (totalPages > 260) 12288 else 8192,
             options = pass1Options
         )
 
@@ -1103,7 +1103,7 @@ class FullBookSummaryEngine(
         if (sourceTerms.isEmpty()) return emptyMap()
         val langLabel = LanguageRegistry.displayName(targetLanguage, includeNative = true)
         val extraHint = if (LanguageRegistry.canonicalize(targetLanguage) == "bn") {
-            "For Bengali (বাংলা): use ONE canonical Bengali spelling per name with zero drift (e.g. Rasheed -> রশিদ NEVER রাশেদ; Tariq -> তারিক NEVER তারেক/তরিক; Mariam -> মরিয়ম; Fariba -> ফারিবা) and accurate cultural translations (Farsi -> ফারসি NEVER ফরাসি; pomegranate tree -> ডালিম গাছ NEVER গ্রেনেড গাছ; namaz -> নামাজ; arbab -> আরবাব/জমিদার; akhund -> আখুন্দ/মোল্লা)."
+            "For Bengali (বাংলা): use ONE canonical Bengali spelling per name with zero drift (e.g. Arthur -> আর্থার; Constantinople -> কনস্টান্টিনোপল; scholar -> পণ্ডিত) and preserve accurate cultural meanings."
         } else {
             "Use ONE natural, canonical spelling in $langLabel for every name, place, and cultural term with zero untranslated foreign/English fragments."
         }
@@ -1198,7 +1198,8 @@ class FullBookSummaryEngine(
         val (p1, p2) = buildSummaryRouting(
             settings = prefs.current(),
             overrideSlug = modelOverrideSlug,
-            openRouterKeyAvailable = aiRepository.hasOpenRouterKeyForSummary()
+            openRouterKeyAvailable = aiRepository.hasOpenRouterKeyForSummary(),
+            byokOpenRouterModelSlug = aiRepository.byokStore?.currentConfig()?.openRouterModelId
         )
         return SummaryRouting(p1, p2)
     }
@@ -1225,11 +1226,21 @@ class FullBookSummaryEngine(
         internal fun buildSummaryRouting(
             settings: SummaryEngineSettings,
             overrideSlug: String?,
-            openRouterKeyAvailable: Boolean
+            openRouterKeyAvailable: Boolean,
+            byokOpenRouterModelSlug: String? = null
         ): Pair<SummaryCallOptions?, SummaryCallOptions?> {
             if (!openRouterKeyAvailable) return null to null
             val override = overrideSlug?.trim().orEmpty().takeIf { SummaryModelCatalog.isValidSlug(it) }
-            val pass2Slug = override ?: settings.effectiveModelSlug()
+            val byokOr = byokOpenRouterModelSlug?.trim().orEmpty()
+            val isByokOrFree = byokOr.equals("openrouter/free", ignoreCase = true) || byokOr.lowercase().endsWith(":free")
+            val pass2Slug = when {
+                override != null -> override
+                settings.customModelSlug.isBlank() &&
+                    settings.selectedModelSlug == SummaryModelCatalog.DEFAULT_SLUG &&
+                    isByokOrFree &&
+                    SummaryModelCatalog.isValidSlug(byokOr) -> byokOr
+                else -> settings.effectiveModelSlug()
+            }
             val pass1Slug = settings.pass1ModelSlug(pass2Slug)
             return SummaryCallOptions(
                 modelSlug = pass1Slug,
@@ -1240,6 +1251,26 @@ class FullBookSummaryEngine(
                 cacheStaticPrefix = true,
                 fastThinking = settings.fastThinkingEnabled
             )
+        }
+
+        internal fun compactBeatSheetsForBlueprint(
+            beatSheets: List<String>,
+            maxTotalChars: Int = 68_000
+        ): String {
+            if (beatSheets.isEmpty()) return ""
+            val joined = beatSheets.joinToString("\n\n")
+            if (joined.length <= maxTotalChars) return joined
+            val perBatchBudget = (maxTotalChars / beatSheets.size).coerceAtLeast(450)
+            return beatSheets.joinToString("\n\n") { raw ->
+                val trimmed = raw.trim()
+                if (trimmed.length <= perBatchBudget) {
+                    trimmed
+                } else {
+                    val cut = trimmed.take(perBatchBudget)
+                    val lastBreak = maxOf(cut.lastIndexOf('\n'), cut.lastIndexOf('.'), cut.lastIndexOf('।'))
+                    if (lastBreak > perBatchBudget / 2) cut.substring(0, lastBreak + 1).trimEnd() else cut.trimEnd()
+                }
+            }
         }
 
         /**
@@ -1394,7 +1425,7 @@ class FullBookSummaryEngine(
             val maxSpan = if (totalPages <= 300) 14 else 16
             val minSpan = if (totalPages <= 300) 10 else 12
             val banglaGlossaryExample = if (LanguageRegistry.canonicalize(targetGlossaryLanguage) == "bn") {
-                """e.g. { "Mariam": "মরিয়ম", "Jalil": "জলিল", "Rasheed": "রশিদ", "Laila": "লায়লা", "Tariq": "তারিক", "Fariba": "ফারিবা", "Farsi": "ফারসি", "namaz": "নামাজ", "pomegranate tree": "ডালিম গাছ" } (NOTE: Rasheed=রশিদ NEVER রাশেদ; Tariq=তারিক NEVER তারেক/তরিক; Farsi=ফারসি NEVER ফরাসি; pomegranate tree=ডালিম গাছ NEVER গ্রেনেড গাছ)"""
+                """e.g. { "Alexander": "আলেকজান্ডার", "Athens": "এথেন্স", "scholar": "পণ্ডিত", "chronicle": "ইতিবৃত্ত" } (keep ONE canonical Bengali spelling for every character, place, and recurring term across the entire book)"""
             } else {
                 """Map every major character name, place name, and cultural term to ONE single canonical spelling in $glossaryLangLabel"""
             }
@@ -1752,7 +1783,7 @@ class FullBookSummaryEngine(
                 clean.substring(0, cutIdx)
             }
 
-            val minBoundaryFloor = (cutCandidate.length * 0.68).toInt()
+            val minBoundaryFloor = (cutCandidate.length * 0.55).toInt()
             val lastSentenceEnd = cutCandidate.lastIndexOfAny(sentenceEndChars)
             return if (lastSentenceEnd >= minBoundaryFloor) {
                 cutCandidate.substring(0, lastSentenceEnd + 1).trim()

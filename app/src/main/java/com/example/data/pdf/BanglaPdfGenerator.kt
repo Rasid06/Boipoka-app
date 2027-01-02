@@ -315,6 +315,11 @@ object BanglaPdfGenerator {
                     mergePdfFilesLowMemory(context, batchFiles, finalFile)
                 }
             } else {
+                val isHeadlessJvmOrRobolectric = Build.FINGERPRINT.isNullOrBlank() ||
+                    Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+                if (!isHeadlessJvmOrRobolectric) {
+                    throw IllegalStateException("PDF রেন্ডার করতে সমস্যা হয়েছে। পর্যাপ্ত স্টোরেজ ও মেমোরি আছে কি না দেখে আবার চেষ্টা করুন।")
+                }
                 // Headless JVM / Robolectric fallback when native Android PdfDocument canvas is unavailable
                 totalRenderedPages = renderWithPdfBoxFallback(
                     context = context,

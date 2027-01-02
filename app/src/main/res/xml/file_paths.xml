@@ -6,6 +6,9 @@
     <cache-path
         name="camera_scans"
         path="camera_scans/" />
+    <cache-path
+        name="cache_exports"
+        path="exports/" />
     <files-path
         name="converted_bangla_pdfs"
         path="converted_bangla_pdfs/" />

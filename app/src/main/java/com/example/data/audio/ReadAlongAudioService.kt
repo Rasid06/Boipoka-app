@@ -31,6 +31,12 @@ private const val TAG = "ReadAlongAudioService"
  */
 object ReadAlongAudioBridge {
     @Volatile
+    var ownerToken: Any? = null
+
+    @Volatile
+    var onPlayOnly: (() -> Unit)? = null
+
+    @Volatile
     var onTogglePlayPause: (() -> Unit)? = null
 
     @Volatile
@@ -72,6 +78,7 @@ class ReadAlongAudioService : Service() {
     }
 
     override fun onDestroy() {
+        isRunningForeground = false
         unregisterBecomingNoisyReceiver()
         runCatching {
             mediaSession?.isActive = false
@@ -90,7 +97,8 @@ class ReadAlongAudioService : Service() {
             val session = MediaSessionCompat(this, "BoiPokaReadAlongSession")
             session.setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() {
-                    ReadAlongAudioBridge.onTogglePlayPause?.invoke()
+                    ReadAlongAudioBridge.onPlayOnly?.invoke()
+                        ?: ReadAlongAudioBridge.onTogglePlayPause?.invoke()
                 }
 
                 override fun onPause() {
@@ -215,16 +223,23 @@ class ReadAlongAudioService : Service() {
         val notification = buildNotification(bookTitle, subtitle, isPaused)
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                )
+            if (isRunningForeground) {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.notify(NOTIFICATION_ID, notification)
             } else {
-                startForeground(NOTIFICATION_ID, notification)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+                isRunningForeground = true
             }
         } catch (t: Throwable) {
+            isRunningForeground = false
             Log.w(TAG, "Failed to enter foreground mediaPlayback state: ${t.message}", t)
             stopSelf()
         }
@@ -232,6 +247,7 @@ class ReadAlongAudioService : Service() {
     }
 
     private fun stopForegroundCompat() {
+        isRunningForeground = false
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
@@ -327,6 +343,9 @@ class ReadAlongAudioService : Service() {
         const val ACTION_NEXT_SENTENCE = "com.example.action.READ_ALONG_NEXT"
         const val ACTION_STOP = "com.example.action.READ_ALONG_STOP"
 
+        @Volatile
+        private var isRunningForeground: Boolean = false
+
         fun startOrUpdate(
             context: Context,
             bookTitle: String,
@@ -339,10 +358,10 @@ class ReadAlongAudioService : Service() {
                     putExtra(EXTRA_SUBTITLE, subtitle)
                     putExtra(EXTRA_IS_PAUSED, isPaused)
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
+                if (isRunningForeground || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
                     context.startService(intent)
+                } else {
+                    context.startForegroundService(intent)
                 }
             }.onFailure { t ->
                 Log.w(TAG, "Failed to start/update ReadAlongAudioService: ${t.message}", t)
@@ -350,6 +369,7 @@ class ReadAlongAudioService : Service() {
         }
 
         fun stop(context: Context) {
+            isRunningForeground = false
             runCatching {
                 context.stopService(Intent(context, ReadAlongAudioService::class.java))
             }.onFailure { t ->

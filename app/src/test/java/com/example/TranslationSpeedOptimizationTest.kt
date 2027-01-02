@@ -76,9 +76,11 @@ class TranslationSpeedOptimizationTest {
         val gemLine1 = """data: {"candidates":[{"content":{"parts":[{"text":"আমি "}]}}]}"""
         val gemLine2 = """data: {"candidates":[{"content":{"parts":[{"text":"ভালো আছি।"}]}}]}"""
         val gemThought = """data: {"candidates":[{"content":{"parts":[{"text":"thinking...","thought":true},{"text":"উত্তর"}]}}]}"""
+        val gemThoughtOnly = """data: {"candidates":[{"content":{"parts":[{"text":"Internal reasoning...","thought":true}]}}]}"""
         assertEquals("আমি ", ByokRestClient.parseGeminiSseDataLine(gemLine1))
         assertEquals("ভালো আছি।", ByokRestClient.parseGeminiSseDataLine(gemLine2))
         assertEquals("উত্তর", ByokRestClient.parseGeminiSseDataLine(gemThought))
+        assertNull(ByokRestClient.parseGeminiSseDataLine(gemThoughtOnly))
         assertNull(ByokRestClient.parseGeminiSseDataLine("data: [DONE]"))
         assertNull(ByokRestClient.parseGeminiSseDataLine(""))
         assertNull(ByokRestClient.parseGeminiSseDataLine("data: {malformed"))

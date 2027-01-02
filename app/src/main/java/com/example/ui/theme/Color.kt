@@ -1,6 +1,9 @@
 package com.example.ui.theme
 
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 
 // BoiPoka Studio v13 — Clean Light Editorial Parchment & Deep Emerald
 val PeacockTealPrimary = Color(0xFF0A6B5C)
@@ -84,5 +87,15 @@ val ReaderNightCanvas = Color(0xFF0B0F14)
 // Semantic Status Accents
 val MasteryEmerald = Color(0xFF10B981)
 val MasteryAmber = Color(0xFFF59E0B)
+val LightMasteryEmerald = Color(0xFF047857) // WCAG AA >= 4.9:1 on Light Paper & Sepia
+val LightMasteryAmber = Color(0xFF92400E)   // WCAG AA >= 6.0:1 on Light Paper & Sepia
 val ErrorCrimson = Color(0xFFDC2626)
 val DarkErrorCrimson = Color(0xFFFCA5A5)
+
+@Composable
+fun adaptiveMasteryEmerald(): Color =
+    if (MaterialTheme.colorScheme.background.luminance() > 0.5f) LightMasteryEmerald else MasteryEmerald
+
+@Composable
+fun adaptiveMasteryAmber(): Color =
+    if (MaterialTheme.colorScheme.background.luminance() > 0.5f) LightMasteryAmber else MasteryAmber

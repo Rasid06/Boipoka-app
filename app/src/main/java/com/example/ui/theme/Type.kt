@@ -1,12 +1,23 @@
 package com.example.ui.theme
 
 import androidx.compose.material3.Typography
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.sp
 import com.example.R
+
+// HindSiliguri/NotoSerifBengali TTFs already include generous OpenType ascent/descent metrics
+// for Bengali matra and vowel marks, so explicit lineHeight (>= 1.45x) with includeFontPadding = false
+// prevents clipping without double-padding vertical height.
+private val BengaliSafePlatformStyle = PlatformTextStyle(includeFontPadding = false)
+private val BengaliSafeLineHeightStyle = LineHeightStyle(
+    alignment = LineHeightStyle.Alignment.Center,
+    trim = LineHeightStyle.Trim.None
+)
 
 // Single Normal weight mapping per static TTF lets Compose's FontSynthesis render crisp
 // bold/semibold weight contrast instead of flattening Bold down to Regular strokes.
@@ -15,7 +26,9 @@ val SoraFontFamily = FontFamily(
 )
 
 val OutfitFontFamily = FontFamily(
-    Font(R.font.outfit, FontWeight.Normal)
+    Font(R.font.outfit, FontWeight.Normal),
+    Font(R.font.outfit_semibold, FontWeight.SemiBold),
+    Font(R.font.outfit_bold, FontWeight.Bold)
 )
 
 val PlusJakartaSansFontFamily = FontFamily(
@@ -23,11 +36,14 @@ val PlusJakartaSansFontFamily = FontFamily(
 )
 
 val HindSiliguriFontFamily = FontFamily(
-    Font(R.font.hind_siliguri, FontWeight.Normal)
+    Font(R.font.hind_siliguri, FontWeight.Normal),
+    Font(R.font.hind_siliguri_semibold, FontWeight.SemiBold),
+    Font(R.font.hind_siliguri_bold, FontWeight.Bold)
 )
 
 val NotoSerifBengaliFontFamily = FontFamily(
-    Font(R.font.noto_serif_bengali, FontWeight.Normal)
+    Font(R.font.noto_serif_bengali, FontWeight.Normal),
+    Font(R.font.noto_serif_bengali_bold, FontWeight.Bold)
 )
 
 fun resolveBanglaFontFamily(styleKey: String): FontFamily =
@@ -39,11 +55,13 @@ fun resolveBanglaBodyStyle(
     fontFamilyKey: String = "sans"
 ): TextStyle {
     val safeSize = fontSizeSp.coerceIn(13, 24)
-    val safeMult = lineHeightMultiplier.coerceIn(1.3f, 2.1f)
+    val safeMult = lineHeightMultiplier.coerceIn(1.45f, 2.1f)
     return BanglaLiteraryBodyStyle.copy(
         fontFamily = resolveBanglaFontFamily(fontFamilyKey),
         fontSize = safeSize.sp,
-        lineHeight = (safeSize * safeMult).sp
+        lineHeight = (safeSize * safeMult).sp,
+        platformStyle = BengaliSafePlatformStyle,
+        lineHeightStyle = BengaliSafeLineHeightStyle
     )
 }
 
@@ -62,24 +80,30 @@ val BanglaLiteraryBodyStyle = TextStyle(
     fontFamily = HindSiliguriFontFamily,
     fontWeight = FontWeight.Normal,
     fontSize = 16.sp,
-    lineHeight = 27.sp,
-    letterSpacing = 0.05.sp
+    lineHeight = 26.sp,
+    letterSpacing = 0.sp,
+    platformStyle = BengaliSafePlatformStyle,
+    lineHeightStyle = BengaliSafeLineHeightStyle
 )
 
 val BanglaHeadlineStyle = TextStyle(
     fontFamily = HindSiliguriFontFamily,
     fontWeight = FontWeight.SemiBold,
     fontSize = 20.sp,
-    lineHeight = 30.sp,
-    letterSpacing = (-0.1).sp
+    lineHeight = 29.sp,
+    letterSpacing = 0.sp,
+    platformStyle = BengaliSafePlatformStyle,
+    lineHeightStyle = BengaliSafeLineHeightStyle
 )
 
 val BanglaCaptionStyle = TextStyle(
     fontFamily = HindSiliguriFontFamily,
     fontWeight = FontWeight.Normal,
     fontSize = 13.sp,
-    lineHeight = 20.sp,
-    letterSpacing = 0.05.sp
+    lineHeight = 19.sp,
+    letterSpacing = 0.sp,
+    platformStyle = BengaliSafePlatformStyle,
+    lineHeightStyle = BengaliSafeLineHeightStyle
 )
 
 val AppTypography = Typography(
@@ -140,27 +164,31 @@ val AppTypography = Typography(
         fontFamily = PlusJakartaSansFontFamily,
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
-        lineHeight = 17.sp
+        lineHeight = 18.sp,
+        platformStyle = BengaliSafePlatformStyle
     ),
     labelLarge = TextStyle(
         fontFamily = PlusJakartaSansFontFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         lineHeight = 20.sp,
-        letterSpacing = 0.05.sp
+        letterSpacing = 0.sp,
+        platformStyle = BengaliSafePlatformStyle
     ),
     labelMedium = TextStyle(
         fontFamily = PlusJakartaSansFontFamily,
         fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.2.sp
+        lineHeight = 17.sp,
+        letterSpacing = 0.sp,
+        platformStyle = BengaliSafePlatformStyle
     ),
     labelSmall = TextStyle(
         fontFamily = PlusJakartaSansFontFamily,
         fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
-        lineHeight = 14.sp,
-        letterSpacing = 0.35.sp
+        lineHeight = 16.sp,
+        letterSpacing = 0.sp,
+        platformStyle = BengaliSafePlatformStyle
     )
 )

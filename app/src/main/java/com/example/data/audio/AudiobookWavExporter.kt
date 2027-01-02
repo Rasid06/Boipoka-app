@@ -164,6 +164,8 @@ object AudiobookWavExporter {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(chooser)
+        }.onFailure { err ->
+            android.util.Log.w("AudiobookWavExporter", "Failed to launch WAV share intent: ${err.message}", err)
         }
     }
 }

@@ -43,12 +43,18 @@ object ScannedPdfOcrHelper {
     /**
      * Deterministically closes and releases the native ML Kit TextRecognizer when idle
      * (after scanned PDF conversion, full-book summary extraction, or memory trim).
+     * Uses tryLock so an in-flight OCR call is never closed mid-process.
      */
     fun release() {
-        val toClose = sharedRecognizer
-        sharedRecognizer = null
-        if (toClose != null) {
-            runCatching { toClose.close() }
+        if (!recognizerMutex.tryLock()) return
+        try {
+            val toClose = sharedRecognizer
+            sharedRecognizer = null
+            if (toClose != null) {
+                runCatching { toClose.close() }
+            }
+        } finally {
+            recognizerMutex.unlock()
         }
     }
 
@@ -66,6 +72,9 @@ object ScannedPdfOcrHelper {
                         }
                         .addOnFailureListener { err ->
                             Log.w(OCR_TAG, "ML Kit OCR failed on page $pageIndex: ${err.message}")
+                            if (cont.isActive) cont.resume(null)
+                        }
+                        .addOnCanceledListener {
                             if (cont.isActive) cont.resume(null)
                         }
                 } catch (t: Throwable) {
@@ -106,8 +115,8 @@ object ScannedPdfOcrHelper {
                     val clean = raw.trim { !it.isLetterOrDigit() && it != '-' && it != '\'' }
                         .ifBlank { raw }
 
-                    val left = (box.left / pageW).coerceIn(0f, 1f)
-                    val top = (box.top / pageH).coerceIn(0f, 1f)
+                    val left = (box.left / pageW).coerceIn(0f, 0.998f)
+                    val top = (box.top / pageH).coerceIn(0f, 0.998f)
                     val right = (box.right / pageW).coerceIn(left + 0.002f, 1f)
                     val bottom = (box.bottom / pageH).coerceIn(top + 0.002f, 1f)
 

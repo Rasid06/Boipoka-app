@@ -120,6 +120,8 @@ class EpubBookSession(private val file: File) {
     companion object {
         private const val TARGET_CHARS_PER_PAGE = 1450
         private const val MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024
+        private const val MAX_TOTAL_EPUB_BYTES = 64L * 1024L * 1024L
+        private const val MAX_TOTAL_INLINE_IMAGE_BYTES = 12L * 1024L * 1024L
 
         fun isValidEpubZip(file: File): Boolean {
             if (!file.exists() || file.length() < 32L) return false
@@ -235,9 +237,14 @@ class EpubBookSession(private val file: File) {
 
                 val pages = mutableListOf<EpubPage>()
                 val toc = mutableListOf<PdfTocEntry>()
+                var totalUncompressedBytes = 0L
+                var totalInlineImageBytes = 0L
 
                 htmlPaths.forEachIndexed { chapterIdx, entryPath ->
+                    if (totalUncompressedBytes >= MAX_TOTAL_EPUB_BYTES) return@forEachIndexed
                     val rawHtml = readZipText(zip, entryPath) ?: return@forEachIndexed
+                    totalUncompressedBytes += rawHtml.toByteArray(Charsets.UTF_8).size
+                    if (totalUncompressedBytes > MAX_TOTAL_EPUB_BYTES) return@forEachIndexed
                     val chapterDir = entryPath.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
                     val extractedTitle = extractHeadingFromHtml(rawHtml)
                         ?.take(90)
@@ -245,8 +252,19 @@ class EpubBookSession(private val file: File) {
                     val blocks = htmlToRichBlocks(
                         html = rawHtml,
                         imageResolver = if (includeImages) { src ->
-                            val resolved = normalizePath(chapterDir + src.substringBefore('#').substringBefore('?'))
-                            readZipBytes(zip, resolved)?.takeIf { it.size in 128..MAX_INLINE_IMAGE_BYTES }
+                            if (totalInlineImageBytes >= MAX_TOTAL_INLINE_IMAGE_BYTES) {
+                                null
+                            } else {
+                                val resolved = normalizePath(chapterDir + src.substringBefore('#').substringBefore('?'))
+                                val imgBytes = readZipBytes(zip, resolved)?.takeIf { it.size in 128..MAX_INLINE_IMAGE_BYTES }
+                                if (imgBytes != null && totalInlineImageBytes + imgBytes.size <= MAX_TOTAL_INLINE_IMAGE_BYTES) {
+                                    totalInlineImageBytes += imgBytes.size
+                                    totalUncompressedBytes += imgBytes.size
+                                    imgBytes
+                                } else {
+                                    null
+                                }
+                            }
                         } else null
                     )
                     if (blocks.isEmpty()) return@forEachIndexed
@@ -402,7 +420,7 @@ class EpubBookSession(private val file: File) {
 
             val blocks = mutableListOf<EpubContentBlock>()
             val tokenRegex = Regex(
-                """<(h[1-4]|p|blockquote|li|div)\b[^>]*>(.*?)</\1>|<img\b([^>]+)/?>|<image\b([^>]+)/?>""",
+                """<(h[1-4]|p|blockquote|li)\b[^>]*>(.*?)</\1>|<img\b([^>]+)/?>|<image\b([^>]+)/?>""",
                 setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
             )
             val srcRegex = Regex("""(?:src|xlink:href|href)\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)

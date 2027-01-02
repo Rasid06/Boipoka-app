@@ -434,7 +434,11 @@ internal fun AiTranslationSectionContent(
         onClearOpenRouterKey = viewModel::clearByokOpenRouterKey,
         onSelectOpenRouterModel = viewModel::setByokOpenRouterModel,
         onToggleAutoFallback = viewModel::setByokAutoFallback,
+        onToggleAutoTaskRouting = viewModel::setByokAutoTaskRouting,
         onTestConnection = viewModel::testByokConnection,
+        onTestConnectionAtSlot = { mode, slot, key, modelId ->
+            viewModel.testByokConnection(mode, key, modelId, slotIndex = slot)
+        },
         liveGeminiModels = byokLiveGeminiModels,
         liveOpenRouterModels = byokLiveOpenRouterModels,
         fetchingModels = byokFetchingModels,

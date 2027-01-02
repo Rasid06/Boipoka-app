@@ -103,7 +103,8 @@ class LibraryViewModel(
     private val cloudSyncRepository: CloudSyncRepository,
     private val readingSessionDao: ReadingSessionDao? = null,
     private val onDeviceTranslator: OnDeviceMlKitTranslator? = null,
-    private val bookChatDao: BookChatDao? = null
+    private val bookChatDao: BookChatDao? = null,
+    private val storyRecapDao: com.example.data.local.StoryRecapDao? = null
 ) : ViewModel() {
 
     val ttsState: StateFlow<TtsPlaybackState> = ttsManager.state
@@ -717,6 +718,7 @@ class LibraryViewModel(
             bookDao.deleteBookById(book.id)
             pageAiCacheDao.deleteCachesForBook(book.id)
             bookChatDao?.clearMessagesForBook(book.id)
+            storyRecapDao?.deleteForBook(book.id)
             pdfManager.deleteLocalPdf(book.localFilePath, book.coverThumbnailPath)
             if (com.example.data.cloud.safeCurrentFirebaseUser() != null) {
                 cloudSyncRepository.deleteCloudBook(book.id)
@@ -1107,12 +1109,17 @@ class LibraryViewModel(
         aiRepository.byokStore?.setAutoFallbackToBuiltIn(enabled)
     }
 
-    fun testByokConnection(mode: AiProviderMode, candidateKeyInput: String, modelId: String) {
+    fun setByokAutoTaskRouting(enabled: Boolean) {
+        aiRepository.byokStore?.setAutoTaskRouting(enabled)
+    }
+
+    fun testByokConnection(mode: AiProviderMode, candidateKeyInput: String, modelId: String, slotIndex: Int = 0) {
         val store = aiRepository.byokStore ?: return
         if (_byokTesting.value) return
         val effectiveKey = candidateKeyInput.trim().ifEmpty {
             when (mode) {
-                AiProviderMode.GOOGLE_GEMINI -> store.getDecryptedGeminiKey()
+                AiProviderMode.GOOGLE_GEMINI ->
+                    store.getDecryptedGeminiKeyAtSlot(slotIndex).ifBlank { store.getDecryptedGeminiKey() }
                 AiProviderMode.OPENROUTER -> store.getDecryptedOpenRouterKey()
                 AiProviderMode.BUILT_IN -> ""
             }

@@ -1,7 +1,7 @@
 package com.example.data.cloud
 
 import android.util.Log
-import com.google.firebase.auth.FirebaseAuth
+import com.example.BuildConfig
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
@@ -28,23 +28,26 @@ fun handleFirestoreError(
 
     val currentUser = safeCurrentFirebaseUser()
 
-    val providerInfoList = currentUser?.providerData?.map { provider ->
+    val authInfoJson = if (BuildConfig.DEBUG) {
+        val providerInfoList = currentUser?.providerData?.map { provider ->
+            JSONObject().apply {
+                put("providerId", provider.providerId)
+            }
+        } ?: emptyList()
         JSONObject().apply {
-            put("providerId", provider.providerId)
-            put("email", provider.email)
+            put("signedIn", currentUser != null)
+            put("uidPrefix", currentUser?.uid?.take(6))
+            put("emailVerified", currentUser?.isEmailVerified)
+            put("providerInfo", JSONArray(providerInfoList))
         }
-    } ?: emptyList()
-
-    val authInfoJson = JSONObject().apply {
-        put("userId", currentUser?.uid)
-        put("email", currentUser?.email)
-        put("emailVerified", currentUser?.isEmailVerified)
-        put("tenantId", currentUser?.tenantId)
-        put("providerInfo", JSONArray(providerInfoList))
+    } else {
+        JSONObject().apply {
+            put("signedIn", currentUser != null)
+        }
     }
 
     val errorInfoJson = JSONObject().apply {
-        put("error", rootError.message ?: rootError.toString())
+        put("error", rootError.message ?: rootError.javaClass.simpleName)
         put("operationType", operationType.value)
         put("path", path)
         put("authInfo", authInfoJson)

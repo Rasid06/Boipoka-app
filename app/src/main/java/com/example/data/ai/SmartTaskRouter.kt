@@ -71,7 +71,8 @@ object SmartTaskRouter {
         allowBuiltInFallback: Boolean = true,
         firebaseAvailable: Boolean = true,
         preferLiteFirst: Boolean = false,
-        preferredByokModelId: String? = null
+        preferredByokModelId: String? = null,
+        preferBuiltInFirst: Boolean = false
     ): List<SmartRoute> {
         val byok = if (!hasByokGeminiKey) {
             emptyList()
@@ -103,9 +104,14 @@ object SmartTaskRouter {
             }
 
             SmartTask.TRANSLATION, SmartTask.PDF_CONVERTER, SmartTask.GENERAL -> buildList {
-                addAll(byok)
-                val firebaseIsPrimary = byok.isEmpty()
-                if (firebaseAvailable && (firebaseIsPrimary || allowBuiltInFallback)) add(FIREBASE_ROUTE)
+                if (preferBuiltInFirst && firebaseAvailable) {
+                    add(FIREBASE_ROUTE)
+                    addAll(byok)
+                } else {
+                    addAll(byok)
+                    val firebaseIsPrimary = byok.isEmpty()
+                    if (firebaseAvailable && (firebaseIsPrimary || allowBuiltInFallback)) add(FIREBASE_ROUTE)
+                }
             }
 
             // Never Firebase and never hydrogen: the key must be validated against a model it can actually use.

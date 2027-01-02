@@ -6,6 +6,13 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import kotlinx.coroutines.flow.Flow
 
+data class PageCacheRangeMeta(
+    val pageNumber: Int,
+    val targetLanguage: String,
+    val tone: String,
+    val literaryNotes: String
+)
+
 @Dao
 interface BookDao {
     @Query("SELECT * FROM books ORDER BY lastOpenedAtMillis DESC")
@@ -34,6 +41,9 @@ interface BookDao {
 
     @Query("UPDATE books SET pendingSync = 0 WHERE id = :bookId")
     suspend fun markBookSynced(bookId: String)
+
+    @Query("UPDATE books SET currentPage = :currentPage, lastOpenedAtMillis = :nowMillis, updatedAtMillis = :nowMillis, pendingSync = 1 WHERE id = :bookId")
+    suspend fun updateReadingProgress(bookId: String, currentPage: Int, nowMillis: Long)
 
     @Query("UPDATE books SET coverThumbnailPath = :coverPath WHERE id = :bookId")
     suspend fun updateBookCoverThumbnail(bookId: String, coverPath: String)
@@ -119,6 +129,9 @@ interface PageAiCacheDao {
 
     @Query("SELECT * FROM page_ai_cache WHERE bookId = :bookId ORDER BY pageNumber ASC, updatedAtMillis DESC")
     suspend fun getCachesForBook(bookId: String): List<PageAiCacheEntity>
+
+    @Query("SELECT pageNumber, targetLanguage, tone, literaryNotes FROM page_ai_cache WHERE bookId = :bookId AND pageNumber BETWEEN :startZero AND :endZero AND banglaTranslation != ''")
+    suspend fun getCacheMetaInRange(bookId: String, startZero: Int, endZero: Int): List<PageCacheRangeMeta>
 
     @Query("SELECT * FROM page_ai_cache WHERE bookId = :bookId ORDER BY pageNumber ASC, updatedAtMillis DESC")
     fun observeCachesForBook(bookId: String): Flow<List<PageAiCacheEntity>>

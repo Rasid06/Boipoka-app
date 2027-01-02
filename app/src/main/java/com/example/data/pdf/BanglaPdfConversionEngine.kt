@@ -45,6 +45,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "BanglaPdfConverter"
 
@@ -191,6 +192,7 @@ class BanglaPdfConversionEngine(
     val state: StateFlow<BanglaPdfConversionState> = _state.asStateFlow()
 
     private var activeJob: Job? = null
+    private val activeRunId = AtomicLong(0L)
     @Volatile
     private var lastConfig: BanglaPdfConversionConfig? = null
     @Volatile
@@ -237,13 +239,11 @@ class BanglaPdfConversionEngine(
         val normalizedTone = tone?.trim()?.takeIf { it.isNotBlank() }
         val startZero = (startPageOneBased - 1).coerceAtLeast(0)
         val endZero = (endPageOneBased - 1).coerceAtLeast(startZero)
-        val caches = pageAiCacheDao.getCachesForBook(bookId)
+        val caches = pageAiCacheDao.getCacheMetaInRange(bookId, startZero, endZero)
         caches.asSequence()
             .filter {
-                it.pageNumber in startZero..endZero &&
-                    it.banglaTranslation.isNotBlank() &&
-                    LanguageRegistry.canonicalize(it.targetLanguage) == targetCanon &&
-                    (!requireBookGradeAi || isBookGradeCacheEntry(it)) &&
+                LanguageRegistry.canonicalize(it.targetLanguage) == targetCanon &&
+                    (!requireBookGradeAi || isBookGradeCacheNotes(it.literaryNotes)) &&
                     (!requireBookGradeAi || normalizedTone == null || it.tone.equals(normalizedTone, ignoreCase = true))
             }
             .map { it.pageNumber }
@@ -283,6 +283,7 @@ class BanglaPdfConversionEngine(
         val targetPdfLabel = targetLanguagePdfBadge(targetCanon)
 
         pausedByServiceTimeout = false
+        val myRunId = activeRunId.incrementAndGet()
         activeJob?.cancel()
         val nowMs = System.currentTimeMillis()
         activeJob = scope.launch {
@@ -314,7 +315,7 @@ class BanglaPdfConversionEngine(
             try {
                 runConversionPipeline(config, totalJobPages)
             } catch (_: CancellationException) {
-                if (!pausedByServiceTimeout) {
+                if (!pausedByServiceTimeout && activeRunId.get() == myRunId) {
                     val cur = _state.value
                     _state.update {
                         it.copy(
@@ -327,17 +328,19 @@ class BanglaPdfConversionEngine(
                     BanglaPdfConversionService.stop(appContext)
                 }
             } catch (t: Throwable) {
-                Log.e(TAG, "PDF conversion ($sourceCanon->$targetCanon) failed", t)
-                _state.update {
-                    it.copy(
-                        phase = BanglaConversionPhase.FAILED,
-                        isRateLimitRetrying = false,
-                        retryCountdownSeconds = 0,
-                        errorMessage = t.localizedMessage ?: "$targetPdfLabel তৈরি করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।",
-                        statusDetail = "সমস্যা হয়েছে (আগে অনূদিত পাতাগুলো সেভ আছে)"
-                    )
+                if (activeRunId.get() == myRunId) {
+                    Log.e(TAG, "PDF conversion ($sourceCanon->$targetCanon) failed", t)
+                    _state.update {
+                        it.copy(
+                            phase = BanglaConversionPhase.FAILED,
+                            isRateLimitRetrying = false,
+                            retryCountdownSeconds = 0,
+                            errorMessage = t.localizedMessage ?: "$targetPdfLabel তৈরি করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।",
+                            statusDetail = "সমস্যা হয়েছে (আগে অনূদিত পাতাগুলো সেভ আছে)"
+                        )
+                    }
+                    BanglaPdfConversionService.stop(appContext)
                 }
-                BanglaPdfConversionService.stop(appContext)
             }
         }
     }
@@ -547,6 +550,7 @@ class BanglaPdfConversionEngine(
         var pdDocument: PDDocument? = null
         var pdfPfd: ParcelFileDescriptor? = null
         var pdfRenderer: PdfRenderer? = null
+        var pdfRendererFailed = false
         var textStripper: PDFTextStripper? = null
 
         val convertedPages = ArrayList<ConvertedPageContent>(totalJobPages)
@@ -648,10 +652,17 @@ class BanglaPdfConversionEngine(
 
                     var srcText = extractSinglePageText(isEpub, epubSession, pdDocument, textStripper, pZero)
                     if (!isEpub && srcText.length < 15) {
-                        if (pdfRenderer == null) {
-                            runCatching {
-                                pdfPfd = ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                                pdfRenderer = PdfRenderer(pdfPfd!!)
+                        if (pdfRenderer == null && !pdfRendererFailed) {
+                            var tempFd: ParcelFileDescriptor? = null
+                            try {
+                                tempFd = ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                                val r = PdfRenderer(tempFd)
+                                pdfPfd = tempFd
+                                pdfRenderer = r
+                            } catch (t: Throwable) {
+                                runCatching { tempFd?.close() }
+                                pdfRendererFailed = true
+                                Log.w(TAG, "PdfRenderer unavailable for OCR fallback: ${t.message}")
                             }
                         }
                         val ocrText = extractScannedPageOcrText(
@@ -1142,8 +1153,10 @@ class BanglaPdfConversionEngine(
                         aiTranslated = aiCounter.get()
                         totalRetryRecoveries = recoveryCounter.get()
                         batchedApiCallsSaved = batchedSavedCounter.get()
-                        val canOfflineFinish = (config.engine == BanglaConvertEngine.SMART_HYBRID || config.autoFallbackToOfflineOnQuota) &&
-                            offlineSupported
+                        val canOfflineFinish = offlineSupported && (
+                            config.engine == BanglaConvertEngine.SMART_HYBRID ||
+                                (config.engine != BanglaConvertEngine.GEMINI_LITERARY && config.autoFallbackToOfflineOnQuota)
+                        )
                         if (!canOfflineFinish) throw e
 
                         // Ensure any not-yet-extracted pages are extracted cleanly before offline rescue
@@ -1287,10 +1300,17 @@ class BanglaPdfConversionEngine(
 
                 // If digital text is missing (scanned PDF), run on-device ML Kit OCR on that page!
                 if (!isEpub && sourceText.length < 15) {
-                    if (pdfRenderer == null) {
-                        runCatching {
-                            pdfPfd = ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                            pdfRenderer = PdfRenderer(pdfPfd!!)
+                    if (pdfRenderer == null && !pdfRendererFailed) {
+                        var tempFd: ParcelFileDescriptor? = null
+                        try {
+                            tempFd = ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                            val r = PdfRenderer(tempFd)
+                            pdfPfd = tempFd
+                            pdfRenderer = r
+                        } catch (t: Throwable) {
+                            runCatching { tempFd?.close() }
+                            pdfRendererFailed = true
+                            Log.w(TAG, "PdfRenderer unavailable for OCR fallback: ${t.message}")
                         }
                     }
                     val ocrText = extractScannedPageOcrText(
@@ -2116,6 +2136,8 @@ class BanglaPdfConversionEngine(
                 )
                 if (geminiVisionText.length > mlKitText.trim().length) geminiVisionText else mlKitText
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Log.w(TAG, "OCR fallback skipped on page ${pageZero + 1}: ${t.message}")
             ""
@@ -2236,10 +2258,13 @@ class BanglaPdfConversionEngine(
             return start to rawEnd.coerceAtMost(maxEnd)
         }
 
-        internal fun isBookGradeCacheEntry(entry: PageAiCacheEntity): Boolean {
-            val note = entry.literaryNotes.lowercase()
+        internal fun isBookGradeCacheNotes(literaryNotes: String): Boolean {
+            val note = literaryNotes.lowercase()
             return !note.contains("ml kit") && !note.contains("offline")
         }
+
+        internal fun isBookGradeCacheEntry(entry: PageAiCacheEntity): Boolean =
+            isBookGradeCacheNotes(entry.literaryNotes)
 
         internal fun matchGlossaryForPage(
             pageText: String,

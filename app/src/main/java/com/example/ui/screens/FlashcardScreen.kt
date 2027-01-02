@@ -51,6 +51,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -86,8 +87,8 @@ import com.example.data.local.WordEntryEntity
 import com.example.ui.theme.BanglaCaptionStyle
 import com.example.ui.theme.BanglaHeadlineStyle
 import com.example.ui.theme.LocalReduceAnimations
-import com.example.ui.theme.MasteryAmber
-import com.example.ui.theme.MasteryEmerald
+import com.example.ui.theme.adaptiveMasteryAmber
+import com.example.ui.theme.adaptiveMasteryEmerald
 import com.example.viewmodel.FlashcardSessionState
 import com.example.viewmodel.FlashcardViewModel
 import com.example.viewmodel.ReviewRating
@@ -213,6 +214,8 @@ private fun FlashcardLobbyView(
     onExportAnki: () -> Unit,
     onImportAnki: () -> Unit
 ) {
+    val emeraldAccent = adaptiveMasteryEmerald()
+    val amberAccent = adaptiveMasteryAmber()
     val now = System.currentTimeMillis()
     val dueCount = allWords.count { it.nextReviewAtMillis <= now }
     val masteredCount = allWords.count { it.masteryLevel >= 4 }
@@ -249,14 +252,14 @@ private fun FlashcardLobbyView(
                 )
             }
             Surface(
-                color = MasteryAmber.copy(alpha = 0.18f),
+                color = amberAccent.copy(alpha = 0.18f),
                 shape = RoundedCornerShape(50),
                 modifier = Modifier.testTag("flashcard_streak_badge")
             ) {
                 Text(
                     text = "🔥 ${studyPrefs.studyStreakDays.coerceAtLeast(1)}d Streak",
                     style = MaterialTheme.typography.labelLarge,
-                    color = MasteryAmber,
+                    color = amberAccent,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                 )
             }
@@ -287,13 +290,13 @@ private fun FlashcardLobbyView(
                     Text(
                         text = "${studyPrefs.todayReviewedCount} / ${studyPrefs.dailyGoal} cards",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MasteryEmerald,
+                        color = emeraldAccent,
                         modifier = Modifier.testTag("flashcard_daily_goal_progress")
                     )
                 }
                 LinearProgressIndicator(
                     progress = { goalProgress },
-                    color = MasteryEmerald,
+                    color = emeraldAccent,
                     trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                     strokeCap = StrokeCap.Round,
                     modifier = Modifier
@@ -327,7 +330,7 @@ private fun FlashcardLobbyView(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         DeckMetric("Due Now", "$dueCount", MaterialTheme.colorScheme.secondary)
-                        DeckMetric("Mastered", "$masteredCount", MasteryEmerald)
+                        DeckMetric("Mastered", "$masteredCount", emeraldAccent)
                         DeckMetric("Total Cards", "${allWords.size}", MaterialTheme.colorScheme.primary)
                     }
 
@@ -512,12 +515,15 @@ private fun ActiveFlashcardStudyView(
     onShuffle: () -> Unit,
     onExit: () -> Unit
 ) {
+    val emeraldAccent = adaptiveMasteryEmerald()
+    val amberAccent = adaptiveMasteryAmber()
     val reduceMotion = LocalReduceAnimations.current
     val rotation by animateFloatAsState(
         targetValue = if (session.revealed) 180f else 0f,
         animationSpec = tween(durationMillis = if (reduceMotion) 0 else 360),
         label = "flashcard_flip"
     )
+    val showFrontSide by remember { derivedStateOf { rotation <= 90f } }
     val total = session.queue.size.coerceAtLeast(1)
     val progress = (session.currentIndex.toFloat() / total.toFloat()).coerceIn(0f, 1f)
 
@@ -556,13 +562,13 @@ private fun ActiveFlashcardStudyView(
                         )
                     }
                     Surface(
-                        color = MasteryAmber.copy(alpha = 0.16f),
+                        color = amberAccent.copy(alpha = 0.16f),
                         shape = RoundedCornerShape(8.dp)
                     ) {
                         Text(
                             text = "🔥 ${studyPrefs.studyStreakDays.coerceAtLeast(1)}d",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MasteryAmber,
+                            color = amberAccent,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                         )
                     }
@@ -595,7 +601,7 @@ private fun ActiveFlashcardStudyView(
         Card(
             shape = RoundedCornerShape(28.dp),
             colors = CardDefaults.cardColors(
-                containerColor = if (rotation <= 90f) {
+                containerColor = if (showFrontSide) {
                     MaterialTheme.colorScheme.surfaceContainerLowest
                 } else {
                     MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
@@ -613,7 +619,7 @@ private fun ActiveFlashcardStudyView(
                 .clickable(onClick = onFlip)
                 .testTag("flashcard_flip_surface")
         ) {
-            if (rotation <= 90f) {
+            if (showFrontSide) {
                 // Front Side (English)
                 Column(
                     modifier = Modifier
@@ -817,8 +823,8 @@ private fun ActiveFlashcardStudyView(
                 RatingActionButton(
                     label = "Easy",
                     intervalLabel = easyPreview,
-                    containerColor = MasteryEmerald.copy(alpha = 0.22f),
-                    contentColor = MasteryEmerald,
+                    containerColor = emeraldAccent.copy(alpha = 0.22f),
+                    contentColor = emeraldAccent,
                     onClick = { onRate(ReviewRating.EASY) },
                     modifier = Modifier
                         .weight(1f)
@@ -871,6 +877,7 @@ private fun SessionCompletedView(
     onStudyAgain: () -> Unit,
     onDone: () -> Unit
 ) {
+    val emeraldAccent = adaptiveMasteryEmerald()
     val accuracy = if (session.reviewedCount > 0) {
         ((session.rememberedCount.toFloat() / session.reviewedCount.toFloat()) * 100).toInt()
     } else 100
@@ -887,13 +894,13 @@ private fun SessionCompletedView(
             modifier = Modifier
                 .size(72.dp)
                 .clip(CircleShape)
-                .background(MasteryEmerald.copy(alpha = 0.16f)),
+                .background(emeraldAccent.copy(alpha = 0.16f)),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 Icons.Default.CheckCircle,
                 contentDescription = null,
-                tint = MasteryEmerald,
+                tint = emeraldAccent,
                 modifier = Modifier.size(44.dp)
             )
         }
@@ -921,7 +928,7 @@ private fun SessionCompletedView(
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
                 DeckMetric("Reviewed", "${session.reviewedCount}", MaterialTheme.colorScheme.primary)
-                DeckMetric("Recalled", "${session.rememberedCount}", MasteryEmerald)
+                DeckMetric("Recalled", "${session.rememberedCount}", emeraldAccent)
                 DeckMetric("Accuracy", "$accuracy%", MaterialTheme.colorScheme.secondary)
             }
         }

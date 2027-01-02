@@ -2,6 +2,7 @@ package com.example.data.ai
 
 import com.example.data.summary.ModelPricing
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.currentCoroutineContext
@@ -182,8 +183,9 @@ class DualApiOrchestrator(
             val maxWorkers = buildWorkerPoolSize(policy, remainingTasks.size)
 
             supervisorScope {
+                val workerJobs = java.util.concurrent.CopyOnWriteArrayList<Job>()
                 repeat(maxWorkers) {
-                    launch {
+                    val job = launch {
                         while (!stopNewWork.get()) {
                             val pos = cursor.getAndIncrement()
                             if (pos >= remainingTasks.size) return@launch
@@ -195,10 +197,13 @@ class DualApiOrchestrator(
                             } catch (t: Throwable) {
                                 stopNewWork.set(true)
                                 fatalError.compareAndSet(null, t)
+                                val me = currentCoroutineContext()[Job]
+                                workerJobs.forEach { if (it !== me) it.cancel() }
                                 return@launch
                             }
                         }
                     }
+                    workerJobs.add(job)
                 }
             }
 
@@ -234,8 +239,9 @@ class DualApiOrchestrator(
         val maxWorkers = buildWorkerPoolSize(policy, expectedTotalCount.coerceAtLeast(1))
 
         supervisorScope {
+            val workerJobs = java.util.concurrent.CopyOnWriteArrayList<Job>()
             repeat(maxWorkers) {
-                launch {
+                val job = launch {
                     for (task in channel) {
                         if (stopNewWork.get()) return@launch
                         try {
@@ -266,10 +272,13 @@ class DualApiOrchestrator(
                             stopNewWork.set(true)
                             fatalError.compareAndSet(null, t)
                             channel.cancel()
+                            val me = currentCoroutineContext()[Job]
+                            workerJobs.forEach { if (it !== me) it.cancel() }
                             return@launch
                         }
                     }
                 }
+                workerJobs.add(job)
             }
         }
 
@@ -518,7 +527,13 @@ class DualApiOrchestrator(
 
         fun isPermanentAuthOrCreditError(t: Throwable): Boolean {
             if (t is ByokApiException) {
-                if (t.httpStatusCode in setOf(401, 402, 403)) return true
+                if (t.httpStatusCode in setOf(401, 402)) return true
+                if (t.httpStatusCode == 403) {
+                    val lower = (t.message ?: "").lowercase()
+                    val isTransient403 = SmartTaskRouter.isRateLimitError(t) ||
+                        lower.contains("overloaded") || lower.contains("temporarily")
+                    return !isTransient403
+                }
                 if (t.httpStatusCode == 400 && (t.message ?: "").lowercase().contains("api key")) return true
             }
             return false
@@ -650,6 +665,7 @@ class GeminiKeyPool(
                 for (offset in normalizedKeys.indices) {
                     val slot = (start + offset) % normalizedKeys.size
                     if (slot in disabledSlots) continue
+                    if (isSlotCoolingDown(slot)) continue
                     val pairKey = slotModelKey(slot, modelId)
                     if (pairKey in attemptedPairs) continue
                     if (isSlotModelCoolingDown(slot, modelId)) continue

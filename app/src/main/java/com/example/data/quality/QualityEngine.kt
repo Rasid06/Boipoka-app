@@ -128,11 +128,12 @@ object QualityEngine {
             notes.add("[error] Numeric values in source text appear missing in translation.")
         }
 
-        if (sourceText.trim().length > 45 && translatedText.trim().length < sourceText.trim().length * 0.16) {
+        val canonTgt = LanguageRegistry.canonicalize(targetLanguage)
+        val minLengthRatio = if (canonTgt in setOf("zh-Hans", "zh-Hant", "ja")) 0.16 else 0.24
+        if (sourceText.trim().length > 45 && translatedText.trim().length < sourceText.trim().length * minLengthRatio) {
             notes.add("[error] Translation appears significantly shorter than source text; verify completeness.")
         }
 
-        val canonTgt = LanguageRegistry.canonicalize(targetLanguage)
         val expectedScript = mapOf(
             "bn" to "Beng", "ar" to "Arab", "fa" to "Arab", "hi" to "Deva",
             "ta" to "Taml", "el" to "Grek", "ru" to "Cyrl", "sr-Cyrl" to "Cyrl",

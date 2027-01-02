@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 
 private const val TAG = "OnDeviceMlKitTranslator"
@@ -50,12 +52,16 @@ class OnDeviceMlKitTranslator {
     val state: StateFlow<OfflineModelPackState> = _state.asStateFlow()
 
     private val translatorLock = Any()
+    private val inUseCounts = ConcurrentHashMap<String, AtomicInteger>()
     // Bounded LRU pool (max 3 active native ML Kit Translator instances) to cap native RAM (~30-50 MB each)
     private val translatorCache = object : LinkedHashMap<String, Translator>(4, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Translator>?): Boolean {
             if (size > MAX_ACTIVE_TRANSLATORS && eldest != null) {
-                runCatching { eldest.value.close() }
-                return true
+                val active = inUseCounts[eldest.key]?.get() ?: 0
+                if (active <= 0) {
+                    runCatching { eldest.value.close() }
+                    return true
+                }
             }
             return false
         }
@@ -132,44 +138,58 @@ class OnDeviceMlKitTranslator {
             add(mlCode)
         }.distinct()
 
-        for (code in codesToDownload) {
-            val model = TranslateRemoteModel.Builder(code).build()
-            val downloadResult = suspendCancellableCoroutine<Result<Unit>> { cont ->
-                try {
-                    manager.download(model, conditions)
-                        .addOnSuccessListener {
-                            if (cont.isActive) cont.resume(Result.success(Unit))
-                        }
-                        .addOnFailureListener { err ->
-                            if (cont.isActive) cont.resume(Result.failure(err))
-                        }
-                } catch (t: Throwable) {
-                    if (cont.isActive) cont.resume(Result.failure(t))
+        var completedNormally = false
+        try {
+            for (code in codesToDownload) {
+                val model = TranslateRemoteModel.Builder(code).build()
+                val downloadResult = suspendCancellableCoroutine<Result<Unit>> { cont ->
+                    try {
+                        manager.download(model, conditions)
+                            .addOnSuccessListener {
+                                if (cont.isActive) cont.resume(Result.success(Unit))
+                            }
+                            .addOnFailureListener { err ->
+                                if (cont.isActive) cont.resume(Result.failure(err))
+                            }
+                            .addOnCanceledListener {
+                                if (cont.isActive) cont.resume(Result.failure(IllegalStateException("Download cancelled.")))
+                            }
+                    } catch (t: Throwable) {
+                        if (cont.isActive) cont.resume(Result.failure(t))
+                    }
+                }
+                if (downloadResult.isFailure) {
+                    val err = downloadResult.exceptionOrNull()
+                    _state.update {
+                        it.copy(
+                            downloadingLanguage = null,
+                            lastError = err?.localizedMessage ?: "Offline model download failed.",
+                            statusMessage = null
+                        )
+                    }
+                    completedNormally = true
+                    return@withContext downloadResult
                 }
             }
-            if (downloadResult.isFailure) {
-                val err = downloadResult.exceptionOrNull()
-                _state.update {
-                    it.copy(
-                        downloadingLanguage = null,
-                        lastError = err?.localizedMessage ?: "Offline model download failed.",
-                        statusMessage = null
-                    )
-                }
-                return@withContext downloadResult
-            }
-        }
 
-        val updated = refreshDownloadedModels()
-        _state.update {
-            it.copy(
-                downloadedLanguages = updated,
-                downloadingLanguage = null,
-                lastError = null,
-                statusMessage = "${LanguageRegistry.displayName(mlCode)} offline pack ready!"
-            )
+            val updated = refreshDownloadedModels()
+            _state.update {
+                it.copy(
+                    downloadedLanguages = updated,
+                    downloadingLanguage = null,
+                    lastError = null,
+                    statusMessage = "${LanguageRegistry.displayName(mlCode)} offline pack ready!"
+                )
+            }
+            completedNormally = true
+            Result.success(Unit)
+        } finally {
+            if (!completedNormally) {
+                _state.update {
+                    if (it.downloadingLanguage == mlCode) it.copy(downloadingLanguage = null) else it
+                }
+            }
         }
-        Result.success(Unit)
     }
 
     suspend fun deleteLanguagePack(languageCode: String): Result<Unit> = withContext(Dispatchers.IO) {
@@ -178,10 +198,14 @@ class OnDeviceMlKitTranslator {
         val manager = safeModelManager()
             ?: return@withContext Result.failure(IllegalStateException("Google ML Kit is unavailable."))
 
-        // Close any cached translators referencing this language
-        val keysToClose = translatorCache.keys.filter { it.startsWith("$mlCode|") || it.endsWith("|$mlCode") }
-        keysToClose.forEach { key ->
-            translatorCache.remove(key)?.let { runCatching { it.close() } }
+        // Close any cached translators referencing this language under lock
+        synchronized(translatorLock) {
+            val keysToClose = translatorCache.keys.filter { it.startsWith("$mlCode|") || it.endsWith("|$mlCode") }
+            keysToClose.forEach { key ->
+                if ((inUseCounts[key]?.get() ?: 0) <= 0) {
+                    translatorCache.remove(key)?.let { runCatching { it.close() } }
+                }
+            }
         }
 
         val model = TranslateRemoteModel.Builder(mlCode).build()
@@ -237,15 +261,21 @@ class OnDeviceMlKitTranslator {
 
         if (!isPairReadyOffline(srcMl, tgtMl)) return@withContext null
 
+        val pairKey = "$srcMl|$tgtMl"
         val startMs = System.currentTimeMillis()
         val translator = getOrCreateTranslator(srcMl, tgtMl) ?: return@withContext null
-
-        // Preserve paragraph structure for multi-paragraph passages / full pages
-        val paragraphs = splitParagraphsForOfflineTranslation(cleaned)
+        val counter = inUseCounts.getOrPut(pairKey) { AtomicInteger(0) }
+        counter.incrementAndGet()
         val translatedParagraphs = mutableListOf<String>()
-        for (para in paragraphs) {
-            val out = translateSingleBlock(translator, para) ?: return@withContext null
-            translatedParagraphs.add(out)
+        try {
+            // Preserve paragraph structure for multi-paragraph passages / full pages
+            val paragraphs = splitParagraphsForOfflineTranslation(cleaned)
+            for (para in paragraphs) {
+                val out = translateSingleBlock(translator, para) ?: return@withContext null
+                translatedParagraphs.add(out)
+            }
+        } finally {
+            counter.decrementAndGet()
         }
 
         val joined = translatedParagraphs.joinToString("\n\n").trim()
@@ -304,10 +334,13 @@ class OnDeviceMlKitTranslator {
     fun trimIdleTranslators(keepMostRecent: Int = 1) {
         synchronized(translatorLock) {
             val targetKeep = keepMostRecent.coerceAtLeast(0)
-            while (translatorCache.size > targetKeep) {
-                val eldestKey = translatorCache.keys.firstOrNull() ?: break
-                val evicted = translatorCache.remove(eldestKey)
-                runCatching { evicted?.close() }
+            val iterator = translatorCache.entries.iterator()
+            while (translatorCache.size > targetKeep && iterator.hasNext()) {
+                val entry = iterator.next()
+                if ((inUseCounts[entry.key]?.get() ?: 0) <= 0) {
+                    runCatching { entry.value.close() }
+                    iterator.remove()
+                }
             }
         }
     }

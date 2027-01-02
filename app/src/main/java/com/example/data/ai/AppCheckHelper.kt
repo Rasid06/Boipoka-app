@@ -6,19 +6,14 @@ import android.util.Log
 import com.example.BuildConfig
 import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
-import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.UUID
 
 private const val TAG = "AppCheckInit"
 
 // App Check contract keys defined by the Firebase SDK and runtime harness
-private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
-private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
-private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
 private val PLACEHOLDER_FIREBASE_VALUES = setOf(
@@ -105,42 +100,12 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         }
 
         if (BuildConfig.DEBUG) {
-            // 2. Debug: Read debug token from Intent extra (AI Studio emulator/harness)
-            val persistenceKey = app!!.persistenceKey
-            val prefs = context.getSharedPreferences(
-                "$DEBUG_STORE_PREFIX$persistenceKey",
-                Context.MODE_PRIVATE
-            )
-            val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
-
-            if (!debugToken.isNullOrEmpty()) {
-                // CRITICAL: Synchronous commit() before DebugAppCheckProviderFactory reads it
-                prefs.edit()
-                    .putString(DEBUG_SECRET_KEY, debugToken)
-                    .commit()
-                Log.d(TAG, "App Check debug secret configured from launch intent.")
-            } else {
-                // On a real phone running a sideloaded debug APK, ensure a stable UUID exists
-                // so the user can copy & allowlist it directly from inside the app without Logcat.
-                val existing = prefs.getString(DEBUG_SECRET_KEY, null)
-                if (existing.isNullOrBlank()) {
-                    val generated = UUID.randomUUID().toString()
-                    prefs.edit()
-                        .putString(DEBUG_SECRET_KEY, generated)
-                        .commit()
-                    Log.d(TAG, "Generated local App Check debug secret for sideloaded debug device.")
-                }
-            }
-
-            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
-                DebugAppCheckProviderFactory.getInstance()
-            )
+            val installed = AppCheckProviderInstaller.installDebugProvider(context, app!!, intent)
             _builtInAiAvailability.value = evaluateBuiltInAiAvailability(
-                hasValidFirebaseConfig = true,
+                hasValidFirebaseConfig = installed,
                 isDebugBuild = true,
                 hasRecaptchaSiteKey = true
             )
-            Log.d(TAG, "DebugAppCheckProviderFactory installed.")
         } else {
             // 3. Release: Look up recaptcha_site_key safely without throwing Resources.NotFoundException
             val resId = context.resources.getIdentifier(
@@ -185,20 +150,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
  */
 fun getAppCheckDebugToken(context: Context): String? {
     if (!BuildConfig.DEBUG) return null
-    return try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
-        }
-        val persistenceKey = FirebaseApp.getInstance().persistenceKey
-        val prefs = context.getSharedPreferences(
-            "$DEBUG_STORE_PREFIX$persistenceKey",
-            Context.MODE_PRIVATE
-        )
-        prefs.getString(DEBUG_SECRET_KEY, null)?.takeIf { it.isNotBlank() }
-    } catch (e: Exception) {
-        Log.w(TAG, "Could not read local App Check debug token", e)
-        null
-    }
+    return AppCheckProviderInstaller.getDebugToken(context)
 }
 
 /**

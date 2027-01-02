@@ -118,7 +118,7 @@ object ArticleAndTextImporter {
             if (a >= 224) return false // multicast / reserved
             return true
         }
-        if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80")) {
+        if (host.contains(":") && (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80"))) {
             return false
         }
         return host.contains(".")

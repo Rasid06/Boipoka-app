@@ -395,4 +395,7 @@ internal fun FlashcardInteractiveDrillView(
 }
 
 internal fun normalizeSpelling(raw: String): String =
-    raw.lowercase().replace(Regex("[^a-z0-9]"), "").trim()
+    java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFC)
+        .lowercase()
+        .replace(Regex("[^\\p{L}\\p{M}\\p{N}]"), "")
+        .trim()

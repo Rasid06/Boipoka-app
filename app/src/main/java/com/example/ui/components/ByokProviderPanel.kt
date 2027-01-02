@@ -74,8 +74,8 @@ import com.example.data.ai.ByokRestClient
 import com.example.data.ai.ByokTestResult
 import com.example.data.ai.builtInAiAvailabilityFlow
 import com.example.ui.theme.BanglaCaptionStyle
-import com.example.ui.theme.MasteryAmber
-import com.example.ui.theme.MasteryEmerald
+import com.example.ui.theme.adaptiveMasteryAmber
+import com.example.ui.theme.adaptiveMasteryEmerald
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -101,8 +101,12 @@ fun ByokProviderConfigPanel(
     builtInAiAvailabilityOverride: BuiltInAiAvailability? = null,
     onSaveGeminiKeyAtSlot: ((slotIndex: Int, key: String) -> Unit)? = null,
     onClearGeminiKeyAtSlot: ((slotIndex: Int) -> Unit)? = null,
+    onTestConnectionAtSlot: ((mode: AiProviderMode, slotIndex: Int, candidateKey: String, modelId: String) -> Unit)? = null,
+    onToggleAutoTaskRouting: ((Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val emeraldAccent = adaptiveMasteryEmerald()
+    val amberAccent = adaptiveMasteryAmber()
     val uriHandler = LocalUriHandler.current
     val observedAvailability by builtInAiAvailabilityFlow.collectAsStateWithLifecycle()
     val builtInAvailability = builtInAiAvailabilityOverride ?: observedAvailability
@@ -155,7 +159,7 @@ fun ByokProviderConfigPanel(
                             .clip(CircleShape)
                             .background(
                                 if (config.isCustomProviderActive) {
-                                    MasteryEmerald.copy(alpha = 0.16f)
+                                    emeraldAccent.copy(alpha = 0.16f)
                                 } else {
                                     MaterialTheme.colorScheme.primaryContainer
                                 }
@@ -165,7 +169,7 @@ fun ByokProviderConfigPanel(
                         Icon(
                             imageVector = if (config.isCustomProviderActive) Icons.Default.Key else Icons.Default.AutoAwesome,
                             contentDescription = null,
-                            tint = if (config.isCustomProviderActive) MasteryEmerald else MaterialTheme.colorScheme.primary,
+                            tint = if (config.isCustomProviderActive) emeraldAccent else MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(19.dp)
                         )
                     }
@@ -180,7 +184,7 @@ fun ByokProviderConfigPanel(
                         )
                         Surface(
                             color = if (config.isCustomProviderActive) {
-                                MasteryEmerald.copy(alpha = 0.15f)
+                                emeraldAccent.copy(alpha = 0.15f)
                             } else {
                                 MaterialTheme.colorScheme.primaryContainer
                             },
@@ -189,7 +193,7 @@ fun ByokProviderConfigPanel(
                             Text(
                                 text = config.activeBadgeLabel,
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = if (config.isCustomProviderActive) MasteryEmerald else MaterialTheme.colorScheme.primary,
+                                color = if (config.isCustomProviderActive) emeraldAccent else MaterialTheme.colorScheme.primary,
                                 maxLines = 1,
                                 softWrap = false,
                                 modifier = Modifier
@@ -209,9 +213,9 @@ fun ByokProviderConfigPanel(
 
             if (!builtInAvailability.available) {
                 Surface(
-                    color = MasteryAmber.copy(alpha = 0.14f),
+                    color = amberAccent.copy(alpha = 0.14f),
                     shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, MasteryAmber.copy(alpha = 0.45f)),
+                    border = BorderStroke(1.dp, amberAccent.copy(alpha = 0.45f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("builtin_ai_unavailable_banner")
@@ -309,13 +313,13 @@ fun ByokProviderConfigPanel(
                                             "Key ✓"
                                         }
                                         Surface(
-                                            color = MasteryEmerald.copy(alpha = 0.16f),
+                                            color = emeraldAccent.copy(alpha = 0.16f),
                                             shape = RoundedCornerShape(999.dp)
                                         ) {
                                             Text(
                                                 text = pillLabel,
                                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                                color = MasteryEmerald,
+                                                color = emeraldAccent,
                                                 maxLines = 1,
                                                 softWrap = false,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
@@ -346,9 +350,9 @@ fun ByokProviderConfigPanel(
                         "⚡ Dual-API Parallel Turbo সক্রিয়: Gemini + OpenRouter (Free ও Paid) একসাথে দ্রুত সামারি ও PDF কনভার্ট করবে"
                 }
                 Surface(
-                    color = MasteryEmerald.copy(alpha = 0.14f),
+                    color = emeraldAccent.copy(alpha = 0.14f),
                     shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, MasteryEmerald.copy(alpha = 0.42f)),
+                    border = BorderStroke(1.dp, emeraldAccent.copy(alpha = 0.42f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("byok_dual_turbo_banner")
@@ -361,13 +365,13 @@ fun ByokProviderConfigPanel(
                         Icon(
                             imageVector = Icons.Default.CheckCircle,
                             contentDescription = null,
-                            tint = MasteryEmerald,
+                            tint = emeraldAccent,
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
                             text = turboText,
                             style = BanglaCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
-                            color = MasteryEmerald
+                            color = emeraldAccent
                         )
                     }
                 }
@@ -426,7 +430,7 @@ fun ByokProviderConfigPanel(
                             Text(
                                 text = "PDF-এ একসাথে ${maxOf(1, config.geminiKeyCount) * 2}× গতি",
                                 style = BanglaCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
-                                color = MasteryEmerald
+                                color = emeraldAccent
                             )
                         }
                         Text(
@@ -447,16 +451,16 @@ fun ByokProviderConfigPanel(
                                         onClick = { selectedGeminiSlot = slotIdx },
                                         shape = RoundedCornerShape(11.dp),
                                         color = when {
-                                            isSelectedSlot && filled -> MasteryEmerald.copy(alpha = 0.16f)
+                                            isSelectedSlot && filled -> emeraldAccent.copy(alpha = 0.16f)
                                             isSelectedSlot -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                                            filled -> MasteryEmerald.copy(alpha = 0.08f)
+                                            filled -> emeraldAccent.copy(alpha = 0.08f)
                                             else -> MaterialTheme.colorScheme.surfaceContainerLow
                                         },
                                         border = BorderStroke(
                                             width = if (isSelectedSlot) 1.5.dp else 1.dp,
                                             color = when {
                                                 isSelectedSlot -> MaterialTheme.colorScheme.primary
-                                                filled -> MasteryEmerald.copy(alpha = 0.35f)
+                                                filled -> emeraldAccent.copy(alpha = 0.35f)
                                                 else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
                                             }
                                         ),
@@ -475,7 +479,7 @@ fun ByokProviderConfigPanel(
                                                 Text(
                                                     text = "Key ${slotIdx + 1}",
                                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                                    color = if (filled) MasteryEmerald else MaterialTheme.colorScheme.onSurface
+                                                    color = if (filled) emeraldAccent else MaterialTheme.colorScheme.onSurface
                                                 )
                                                 Text(
                                                     text = if (filled) slotMasked else "খালি (+ যোগ করুন)",
@@ -514,9 +518,9 @@ fun ByokProviderConfigPanel(
                     }
                 } else if (hasKey) {
                     Surface(
-                        color = MasteryEmerald.copy(alpha = 0.12f),
+                        color = emeraldAccent.copy(alpha = 0.12f),
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, MasteryEmerald.copy(alpha = 0.35f)),
+                        border = BorderStroke(1.dp, emeraldAccent.copy(alpha = 0.35f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
@@ -529,13 +533,13 @@ fun ByokProviderConfigPanel(
                             Icon(
                                 imageVector = Icons.Default.CheckCircle,
                                 contentDescription = null,
-                                tint = MasteryEmerald,
+                                tint = emeraldAccent,
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
                                 text = "এনক্রিপ্টেড কী সেভ আছে: $maskedKey",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = MasteryEmerald,
+                                color = emeraldAccent,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
@@ -684,7 +688,7 @@ fun ByokProviderConfigPanel(
                             text = modelsStatusMessage,
                             style = BanglaCaptionStyle,
                             color = if (modelsStatusMessage.startsWith("✓")) {
-                                MasteryEmerald
+                                emeraldAccent
                             } else {
                                 MaterialTheme.colorScheme.error
                             },
@@ -759,6 +763,32 @@ fun ByokProviderConfigPanel(
                     )
                 }
 
+                // Smart Task Routing Toggle (explicit user control over automatic provider/model selection)
+                if (onToggleAutoTaskRouting != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "স্মার্ট টাস্ক রাউটিং (Auto Route)",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                            Text(
+                                text = "চালু থাকলে কাজ অনুযায়ী সেরা ফ্রি Gemini মডেল অটো-সিলেক্ট করবে; বন্ধ করলে আপনার নির্বাচিত প্রোভাইডারই কঠোরভাবে ব্যবহার হবে",
+                                style = BanglaCaptionStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = config.autoTaskRouting,
+                            onCheckedChange = onToggleAutoTaskRouting,
+                            modifier = Modifier.testTag("byok_auto_task_routing_switch")
+                        )
+                    }
+                }
+
                 // Smart Auto-Fallback Toggle
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -829,7 +859,12 @@ fun ByokProviderConfigPanel(
 
                     FilledTonalButton(
                         onClick = {
-                            onTestConnection(config.mode, keyDraft, customModelDraft.ifBlank { activeModel })
+                            val targetModel = customModelDraft.ifBlank { activeModel }
+                            if (isGemini && onTestConnectionAtSlot != null) {
+                                onTestConnectionAtSlot(config.mode, selectedGeminiSlot, keyDraft, targetModel)
+                            } else {
+                                onTestConnection(config.mode, keyDraft, targetModel)
+                            }
                         },
                         enabled = !testing && (keyDraft.isNotBlank() || hasKey),
                         shape = RoundedCornerShape(12.dp),
@@ -865,7 +900,7 @@ fun ByokProviderConfigPanel(
 
                 // Test Result Banner
                 if (testResult != null) {
-                    val color = if (testResult.success) MasteryEmerald else MaterialTheme.colorScheme.error
+                    val color = if (testResult.success) emeraldAccent else MaterialTheme.colorScheme.error
                     Surface(
                         color = color.copy(alpha = 0.13f),
                         shape = RoundedCornerShape(10.dp),
@@ -1003,6 +1038,27 @@ fun ByokQuickSetupDialog(
                     },
                     onSelectOpenRouterModel = store::setOpenRouterModelId,
                     onToggleAutoFallback = store::setAutoFallbackToBuiltIn,
+                    onToggleAutoTaskRouting = store::setAutoTaskRouting,
+                    onTestConnectionAtSlot = { mode, slotIndex, draft, modelId ->
+                        if (testing) return@ByokProviderConfigPanel
+                        val key = draft.trim().ifEmpty {
+                            when (mode) {
+                                AiProviderMode.GOOGLE_GEMINI ->
+                                    store.getDecryptedGeminiKeyAtSlot(slotIndex).ifBlank { store.getDecryptedGeminiKey() }
+                                AiProviderMode.OPENROUTER -> store.getDecryptedOpenRouterKey()
+                                AiProviderMode.BUILT_IN -> ""
+                            }
+                        }
+                        scope.launch {
+                            testing = true
+                            testResult = null
+                            try {
+                                testResult = ByokRestClient.testConnection(mode, key, modelId)
+                            } finally {
+                                testing = false
+                            }
+                        }
+                    },
                     onTestConnection = { mode, draft, modelId ->
                         if (testing) return@ByokProviderConfigPanel
                         val key = draft.trim().ifEmpty {

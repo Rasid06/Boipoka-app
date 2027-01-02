@@ -101,10 +101,10 @@ data class BanglaReadingTypographyConfig(
         overrideFontFamilyKey: String = fontFamilyKey
     ): TextStyle = resolveBanglaBodyStyle(
         fontSizeSp = overrideFontSizeSp,
-        lineHeightMultiplier = overrideLineHeightMultiplier,
+        lineHeightMultiplier = overrideLineHeightMultiplier.coerceIn(1.45f, 2.1f),
         fontFamilyKey = overrideFontFamilyKey
     ).copy(
-        letterSpacing = letterSpacingSp.coerceIn(0f, 1.5f).sp,
+        letterSpacing = if (letterSpacingSp > 0.01f) letterSpacingSp.coerceIn(0f, 1.5f).sp else 0.sp,
         textAlign = textAlign
     )
 

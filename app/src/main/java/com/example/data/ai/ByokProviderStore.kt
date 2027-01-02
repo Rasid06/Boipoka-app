@@ -8,7 +8,10 @@ import android.util.Base64
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
+import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -110,9 +113,17 @@ class ByokProviderStore(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    private val keystoreLock = Any()
+
     // In-memory cache only for unit tests when AndroidKeyStore isn't available
     private val memoryGeminiKeys = arrayOfNulls<String>(MAX_GEMINI_KEYS)
     private var memoryOpenRouterKey: String? = null
+
+    private sealed interface DecryptResult {
+        data class Success(val value: String) : DecryptResult
+        data object Corrupt : DecryptResult
+        data object TransientError : DecryptResult
+    }
 
     private val _config = MutableStateFlow(loadConfigSnapshot())
     val config: StateFlow<ByokConfig> = _config.asStateFlow()
@@ -121,31 +132,31 @@ class ByokProviderStore(context: Context) {
 
     fun setProviderMode(mode: AiProviderMode) {
         prefs.edit().putString(KEY_PROVIDER_MODE, mode.id).apply()
-        refreshSnapshot()
+        _config.update { it.copy(mode = mode) }
     }
 
     fun setAutoTaskRouting(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_TASK_ROUTING, enabled).apply()
-        refreshSnapshot()
+        _config.update { it.copy(autoTaskRouting = enabled) }
     }
 
     fun setAutoFallbackToBuiltIn(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_FALLBACK, enabled).apply()
-        refreshSnapshot()
+        _config.update { it.copy(autoFallbackToBuiltIn = enabled) }
     }
 
     fun setGeminiModelId(modelId: String) {
         val migrated = migrateRetiredModelId(modelId, AiProviderMode.GOOGLE_GEMINI)
         val safe = sanitizeModelId(migrated, DEFAULT_GEMINI_BYOK_MODEL)
         prefs.edit().putString(KEY_GEMINI_MODEL, safe).apply()
-        refreshSnapshot()
+        _config.update { it.copy(geminiModelId = safe) }
     }
 
     fun setOpenRouterModelId(modelId: String) {
         val migrated = migrateRetiredModelId(modelId, AiProviderMode.OPENROUTER)
         val safe = sanitizeModelId(migrated, DEFAULT_OPENROUTER_BYOK_MODEL)
         prefs.edit().putString(KEY_OPENROUTER_MODEL, safe).apply()
-        refreshSnapshot()
+        _config.update { it.copy(openRouterModelId = safe) }
     }
 
     fun saveGeminiApiKey(rawKey: String) {
@@ -171,26 +182,30 @@ class ByokProviderStore(context: Context) {
         val encKeyPref = geminiEncPrefKey(slot)
         val maskedKeyPref = geminiMaskedPrefKey(slot)
         val encrypted = encryptSecret(trimmed)
-        if (encrypted != null) {
-            memoryGeminiKeys[slot] = null
-            prefs.edit()
-                .putString(encKeyPref, encrypted)
-                .putString(maskedKeyPref, maskApiKey(trimmed))
-                .apply()
-        } else {
-            // JVM test environment without AndroidKeyStore: keep strictly in memory (never plaintext on disk)
-            memoryGeminiKeys[slot] = trimmed
-            prefs.edit()
-                .remove(encKeyPref)
-                .putString(maskedKeyPref, maskApiKey(trimmed))
-                .apply()
+        synchronized(keystoreLock) {
+            if (encrypted != null) {
+                memoryGeminiKeys[slot] = null
+                prefs.edit()
+                    .putString(encKeyPref, encrypted)
+                    .putString(maskedKeyPref, maskApiKey(trimmed))
+                    .apply()
+            } else {
+                // JVM test environment without AndroidKeyStore: keep strictly in memory (never plaintext on disk)
+                memoryGeminiKeys[slot] = trimmed
+                prefs.edit()
+                    .remove(encKeyPref)
+                    .putString(maskedKeyPref, maskApiKey(trimmed))
+                    .apply()
+            }
         }
         refreshSnapshot()
     }
 
     fun clearGeminiApiKeyAtSlot(slotIndex: Int) {
         val slot = slotIndex.coerceIn(0, MAX_GEMINI_KEYS - 1)
-        memoryGeminiKeys[slot] = null
+        synchronized(keystoreLock) {
+            memoryGeminiKeys[slot] = null
+        }
         prefs.edit()
             .remove(geminiEncPrefKey(slot))
             .remove(geminiMaskedPrefKey(slot))
@@ -205,10 +220,12 @@ class ByokProviderStore(context: Context) {
 
     fun clearGeminiApiKey() {
         val editor = prefs.edit()
-        for (slot in 0 until MAX_GEMINI_KEYS) {
-            memoryGeminiKeys[slot] = null
-            editor.remove(geminiEncPrefKey(slot))
-            editor.remove(geminiMaskedPrefKey(slot))
+        synchronized(keystoreLock) {
+            for (slot in 0 until MAX_GEMINI_KEYS) {
+                memoryGeminiKeys[slot] = null
+                editor.remove(geminiEncPrefKey(slot))
+                editor.remove(geminiMaskedPrefKey(slot))
+            }
         }
         if (AiProviderMode.fromId(prefs.getString(KEY_PROVIDER_MODE, null)) == AiProviderMode.GOOGLE_GEMINI) {
             editor.putString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id)
@@ -224,24 +241,28 @@ class ByokProviderStore(context: Context) {
             return
         }
         val encrypted = encryptSecret(trimmed)
-        if (encrypted != null) {
-            memoryOpenRouterKey = null
-            prefs.edit()
-                .putString(KEY_OPENROUTER_SECRET_ENC, encrypted)
-                .putString(KEY_OPENROUTER_MASKED, maskApiKey(trimmed))
-                .apply()
-        } else {
-            memoryOpenRouterKey = trimmed
-            prefs.edit()
-                .remove(KEY_OPENROUTER_SECRET_ENC)
-                .putString(KEY_OPENROUTER_MASKED, maskApiKey(trimmed))
-                .apply()
+        synchronized(keystoreLock) {
+            if (encrypted != null) {
+                memoryOpenRouterKey = null
+                prefs.edit()
+                    .putString(KEY_OPENROUTER_SECRET_ENC, encrypted)
+                    .putString(KEY_OPENROUTER_MASKED, maskApiKey(trimmed))
+                    .apply()
+            } else {
+                memoryOpenRouterKey = trimmed
+                prefs.edit()
+                    .remove(KEY_OPENROUTER_SECRET_ENC)
+                    .putString(KEY_OPENROUTER_MASKED, maskApiKey(trimmed))
+                    .apply()
+            }
         }
         refreshSnapshot()
     }
 
     fun clearOpenRouterApiKey() {
-        memoryOpenRouterKey = null
+        synchronized(keystoreLock) {
+            memoryOpenRouterKey = null
+        }
         prefs.edit()
             .remove(KEY_OPENROUTER_SECRET_ENC)
             .remove(KEY_OPENROUTER_MASKED)
@@ -253,19 +274,23 @@ class ByokProviderStore(context: Context) {
     }
 
     fun clearAllKeysAndReset() {
-        for (slot in 0 until MAX_GEMINI_KEYS) {
-            memoryGeminiKeys[slot] = null
+        synchronized(keystoreLock) {
+            for (slot in 0 until MAX_GEMINI_KEYS) {
+                memoryGeminiKeys[slot] = null
+            }
+            memoryOpenRouterKey = null
         }
-        memoryOpenRouterKey = null
         prefs.edit().clear().apply()
         refreshSnapshot()
     }
 
     internal fun getDecryptedGeminiKeyAtSlot(slotIndex: Int): String {
         val slot = slotIndex.coerceIn(0, MAX_GEMINI_KEYS - 1)
-        memoryGeminiKeys[slot]?.let { if (it.isNotBlank()) return it }
+        synchronized(keystoreLock) {
+            memoryGeminiKeys[slot]?.let { if (it.isNotBlank()) return it }
+        }
         val enc = prefs.getString(geminiEncPrefKey(slot), null) ?: return ""
-        return decryptSecret(enc).orEmpty()
+        return (decryptSecretResult(enc) as? DecryptResult.Success)?.value.orEmpty()
     }
 
     /** Returns all unique non-blank decrypted Google Gemini API keys across slots 0..3. */
@@ -281,9 +306,11 @@ class ByokProviderStore(context: Context) {
     internal fun getDecryptedGeminiKey(): String = getDecryptedGeminiKeys().firstOrNull().orEmpty()
 
     internal fun getDecryptedOpenRouterKey(): String {
-        memoryOpenRouterKey?.let { if (it.isNotBlank()) return it }
+        synchronized(keystoreLock) {
+            memoryOpenRouterKey?.let { if (it.isNotBlank()) return it }
+        }
         val enc = prefs.getString(KEY_OPENROUTER_SECRET_ENC, null) ?: return ""
-        return decryptSecret(enc).orEmpty()
+        return (decryptSecretResult(enc) as? DecryptResult.Success)?.value.orEmpty()
     }
 
     private fun refreshSnapshot() {
@@ -296,21 +323,22 @@ class ByokProviderStore(context: Context) {
         val maskedSlots = MutableList(MAX_GEMINI_KEYS) { "" }
         var clearedCorruptGeminiKey = false
         for (slot in 0 until MAX_GEMINI_KEYS) {
-            val memKey = memoryGeminiKeys[slot]
+            val memKey = synchronized(keystoreLock) { memoryGeminiKeys[slot] }
             val encKeyPref = geminiEncPrefKey(slot)
             val maskedKeyPref = geminiMaskedPrefKey(slot)
             val gemEnc = prefs.getString(encKeyPref, null)
             val slotValid = when {
                 !memKey.isNullOrBlank() -> true
                 !gemEnc.isNullOrBlank() -> {
-                    val decrypted = decryptSecret(gemEnc)
-                    if (!decrypted.isNullOrBlank()) {
-                        true
-                    } else {
-                        // Self-heal stale/corrupt ciphertext after Keystore reset or backup restore
-                        prefs.edit().remove(encKeyPref).remove(maskedKeyPref).apply()
-                        clearedCorruptGeminiKey = true
-                        false
+                    when (val res = decryptSecretResult(gemEnc)) {
+                        is DecryptResult.Success -> res.value.isNotBlank()
+                        DecryptResult.TransientError -> true // Preserve ciphertext on transient Keystore hiccup
+                        DecryptResult.Corrupt -> {
+                            // Self-heal genuinely corrupt ciphertext after Keystore reset or backup restore
+                            prefs.edit().remove(encKeyPref).remove(maskedKeyPref).apply()
+                            clearedCorruptGeminiKey = true
+                            false
+                        }
                     }
                 }
                 else -> false
@@ -326,20 +354,22 @@ class ByokProviderStore(context: Context) {
         }
         val primaryMaskedGem = maskedSlots.firstOrNull { it.isNotBlank() }.orEmpty()
 
+        val memOrKey = synchronized(keystoreLock) { memoryOpenRouterKey }
         val orEnc = prefs.getString(KEY_OPENROUTER_SECRET_ENC, null)
         val hasOr = when {
-            !memoryOpenRouterKey.isNullOrBlank() -> true
+            !memOrKey.isNullOrBlank() -> true
             !orEnc.isNullOrBlank() -> {
-                val decrypted = decryptSecret(orEnc)
-                if (!decrypted.isNullOrBlank()) {
-                    true
-                } else {
-                    prefs.edit().remove(KEY_OPENROUTER_SECRET_ENC).remove(KEY_OPENROUTER_MASKED).apply()
-                    if (mode == AiProviderMode.OPENROUTER) {
-                        mode = AiProviderMode.BUILT_IN
-                        prefs.edit().putString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id).apply()
+                when (val res = decryptSecretResult(orEnc)) {
+                    is DecryptResult.Success -> res.value.isNotBlank()
+                    DecryptResult.TransientError -> true // Preserve ciphertext on transient Keystore hiccup
+                    DecryptResult.Corrupt -> {
+                        prefs.edit().remove(KEY_OPENROUTER_SECRET_ENC).remove(KEY_OPENROUTER_MASKED).apply()
+                        if (mode == AiProviderMode.OPENROUTER) {
+                            mode = AiProviderMode.BUILT_IN
+                            prefs.edit().putString(KEY_PROVIDER_MODE, AiProviderMode.BUILT_IN.id).apply()
+                        }
+                        false
                     }
-                    false
                 }
             }
             else -> false
@@ -377,23 +407,25 @@ class ByokProviderStore(context: Context) {
         )
     }
 
-    private fun getOrCreateAesKey(): SecretKey? = runCatching {
-        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
-        if (existing != null) return@runCatching existing
+    private fun getOrCreateAesKey(): SecretKey? = synchronized(keystoreLock) {
+        runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+            if (existing != null) return@runCatching existing
 
-        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
-            KEYSTORE_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        keyGen.init(spec)
-        keyGen.generateKey()
-    }.getOrNull()
+            val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+            val spec = KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            keyGen.init(spec)
+            keyGen.generateKey()
+        }.getOrNull()
+    }
 
     private fun encryptSecret(plain: String): String? = runCatching {
         val key = getOrCreateAesKey() ?: return null
@@ -406,16 +438,33 @@ class ByokProviderStore(context: Context) {
         "$ivB64:$ctB64"
     }.getOrNull()
 
-    private fun decryptSecret(payload: String): String? = runCatching {
+    private fun decryptSecretResult(payload: String): DecryptResult {
         val parts = payload.split(':')
-        if (parts.size != 2) return null
-        val key = getOrCreateAesKey() ?: return null
-        val iv = Base64.decode(parts[0], Base64.NO_WRAP)
-        val ct = Base64.decode(parts[1], Base64.NO_WRAP)
-        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-        String(cipher.doFinal(ct), Charsets.UTF_8)
-    }.getOrNull()
+        if (parts.size != 2) return DecryptResult.Corrupt
+        val iv: ByteArray
+        val ct: ByteArray
+        try {
+            iv = Base64.decode(parts[0], Base64.NO_WRAP)
+            ct = Base64.decode(parts[1], Base64.NO_WRAP)
+        } catch (_: IllegalArgumentException) {
+            return DecryptResult.Corrupt
+        }
+        if (iv.size < 12 || ct.isEmpty()) return DecryptResult.Corrupt
+        return try {
+            val key = getOrCreateAesKey() ?: return DecryptResult.TransientError
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            DecryptResult.Success(String(cipher.doFinal(ct), Charsets.UTF_8))
+        } catch (_: AEADBadTagException) {
+            DecryptResult.Corrupt
+        } catch (_: BadPaddingException) {
+            DecryptResult.Corrupt
+        } catch (_: IllegalArgumentException) {
+            DecryptResult.Corrupt
+        } catch (_: Throwable) {
+            DecryptResult.TransientError
+        }
+    }
 
     companion object {
         private const val PREFS_NAME = "boipoka_byok_vault_v1"

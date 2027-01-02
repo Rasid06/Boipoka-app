@@ -19,6 +19,10 @@ android {
     versionCode = 15
     versionName = "15.1.0"
 
+    ndk {
+      abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+    }
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
@@ -42,7 +46,6 @@ android {
 
   buildTypes {
     release {
-      isCrunchPngs = false
       isMinifyEnabled = true
       isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -89,6 +92,19 @@ android {
           }
         }
       }
+    }
+  }
+  packaging {
+    resources {
+      excludes += setOf(
+        "org/bouncycastle/pqc/**",
+        "org/bouncycastle/x509/**",
+        "META-INF/LICENSE*",
+        "META-INF/NOTICE*",
+        "META-INF/DEPENDENCIES",
+        "**/videoplayback.mp4",
+        "**/hello.wav"
+      )
     }
   }
   dependenciesInfo {
@@ -146,7 +162,7 @@ dependencies {
   implementation(libs.androidx.credentials.play.services)
   implementation(libs.googleid)
   implementation(libs.firebase.appcheck.recaptcha)
-  implementation(libs.firebase.appcheck.debug)
+  debugImplementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.pdfbox.android)

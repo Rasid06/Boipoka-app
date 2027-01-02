@@ -11,6 +11,8 @@ import com.example.data.ai.StoryRecapResult
 import com.example.data.ai.SuggestedWord
 import com.example.data.audio.AudiobookSleepTimer
 import com.example.data.audio.BanglaTtsManager
+import com.example.data.audio.ReadAlongAudioBridge
+import com.example.data.audio.ReadAlongAudioService
 import com.example.data.audio.TtsPlaybackState
 import com.example.data.cloud.CloudSyncRepository
 import com.example.data.language.LanguageDetectionResult
@@ -134,8 +136,11 @@ class ReaderViewModel(
     private val readingSessionDao: ReadingSessionDao? = null,
     private val storyRecapDao: com.example.data.local.StoryRecapDao? = null,
     private val onDeviceTranslator: OnDeviceMlKitTranslator? = null,
-    private val bookChatDao: com.example.data.local.BookChatDao? = null
+    private val bookChatDao: com.example.data.local.BookChatDao? = null,
+    private val appContext: android.content.Context? = null
 ) : ViewModel() {
+
+    private var ownsReadAlongService = false
 
     val book: StateFlow<BookEntity?> = bookDao.observeBookById(bookId)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
@@ -170,7 +175,7 @@ class ReaderViewModel(
     private val _selectedTone = MutableStateFlow("literary")
     val selectedTone: StateFlow<String> = _selectedTone.asStateFlow()
 
-    private val _readerPaperMode = MutableStateFlow("paper")
+    private val _readerPaperMode = MutableStateFlow("night")
     val readerPaperMode: StateFlow<String> = _readerPaperMode.asStateFlow()
 
     private val _sourceLanguage = MutableStateFlow(LanguageRegistry.AUTO)
@@ -216,13 +221,16 @@ class ReaderViewModel(
     private var lookupRequestSeq: Long = 0L
     private var pageTranslateJob: Job? = null
     private var pageNotesJob: Job? = null
+    private var summaryJob: Job? = null
+    private var recapJob: Job? = null
+    private var askBookJob: Job? = null
     private var persistPageJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var prefetchJob: Job? = null
     private var readAlongPrepJob: Job? = null
     private var audiobookPrefetchJob: Job? = null
     private var searchJob: Job? = null
-    private var pendingPersistBook: BookEntity? = null
+    private var pendingPersistPage: Pair<Int, Long>? = null
     private val visitedPagesThisSession = mutableSetOf<Int>()
     private val alignedAudiobookCache = LinkedHashMap<String, List<Pair<Int, String>>>()
 
@@ -359,6 +367,53 @@ class ReaderViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
 
     init {
+        if (appContext != null) {
+            val safeAppContext = appContext.applicationContext
+            viewModelScope.launch {
+                combine(
+                    _readAlongState,
+                    _currentPage,
+                    book,
+                    preferences
+                ) { ra, page, bk, prefs ->
+                    Triple(ra, page to bk?.title, prefs.backgroundAudioEnabled)
+                }.collect { (ra, pageTitle, bgEnabled) ->
+                    val (page, bkTitle) = pageTitle
+                    if (ra.active && bgEnabled) {
+                        ReadAlongAudioBridge.ownerToken = this@ReaderViewModel
+                        ReadAlongAudioBridge.onPlayOnly = { resumeReadAlongIfPaused() }
+                        ReadAlongAudioBridge.onPauseOnly = { pauseReadAlongIfPlaying() }
+                        ReadAlongAudioBridge.onTogglePlayPause = { toggleReadAlongPauseResume() }
+                        ReadAlongAudioBridge.onPrevSentence = { skipReadAlongSentence(-1) }
+                        ReadAlongAudioBridge.onNextSentence = { skipReadAlongSentence(1) }
+                        ReadAlongAudioBridge.onStop = { stopReadAlong() }
+                        ownsReadAlongService = true
+                        val activeText = ra.sentences
+                            .getOrNull(ra.activeSentenceIndex)
+                            .orEmpty()
+                            .ifBlank { "বাংলা অডিওবুক চলছে..." }
+                        ReadAlongAudioService.startOrUpdate(
+                            context = safeAppContext,
+                            bookTitle = bkTitle ?: "BoiPoka Audiobook",
+                            subtitle = "Page ${page + 1} • ${activeText.take(64)}",
+                            isPaused = ra.paused
+                        )
+                    } else if (ownsReadAlongService) {
+                        ownsReadAlongService = false
+                        if (ReadAlongAudioBridge.ownerToken === this@ReaderViewModel) {
+                            ReadAlongAudioBridge.ownerToken = null
+                            ReadAlongAudioBridge.onPlayOnly = null
+                            ReadAlongAudioBridge.onPauseOnly = null
+                            ReadAlongAudioBridge.onTogglePlayPause = null
+                            ReadAlongAudioBridge.onPrevSentence = null
+                            ReadAlongAudioBridge.onNextSentence = null
+                            ReadAlongAudioBridge.onStop = null
+                        }
+                        ReadAlongAudioService.stop(safeAppContext)
+                    }
+                }
+            }
+        }
         viewModelScope.launch {
             val prefs = preferencesRepository.preferences.first()
             _selectedTone.value = prefs.preferredTone
@@ -465,15 +520,9 @@ class ReaderViewModel(
         recordPageReadIfNew(clamped)
 
         viewModelScope.launch {
-            bookDao.upsertBook(
-                currentBook.copy(
-                    currentPage = clamped,
-                    lastOpenedAtMillis = System.currentTimeMillis(),
-                    updatedAtMillis = System.currentTimeMillis(),
-                    pendingSync = true
-                )
-            )
+            bookDao.updateReadingProgress(currentBook.id, clamped, System.currentTimeMillis())
             if (_pdfSession.value == null && _epubSession.value == null) {
+                _pageBitmap.value = null
                 renderCurrentPage(currentBook, clamped)
             }
             if (preferences.value.autoPreTranslateNextPage) {
@@ -498,19 +547,14 @@ class ReaderViewModel(
         _translationState.value = AiTaskState.Idle
         _summaryState.value = AiTaskState.Idle
         recordPageReadIfNew(clamped)
-        val updatedBook = currentBook.copy(
-            currentPage = clamped,
-            lastOpenedAtMillis = System.currentTimeMillis(),
-            updatedAtMillis = System.currentTimeMillis(),
-            pendingSync = true
-        )
-        pendingPersistBook = updatedBook
+        val now = System.currentTimeMillis()
+        pendingPersistPage = clamped to now
         persistPageJob?.cancel()
         persistPageJob = viewModelScope.launch {
             delay(350L)
-            bookDao.upsertBook(updatedBook)
-            if (pendingPersistBook?.currentPage == clamped) {
-                pendingPersistBook = null
+            bookDao.updateReadingProgress(bookId, clamped, now)
+            if (pendingPersistPage?.first == clamped) {
+                pendingPersistPage = null
             }
             if (preferences.value.autoPreTranslateNextPage) {
                 val targetTag = effectiveTargetTag
@@ -987,7 +1031,8 @@ class ReaderViewModel(
         val depth = _summaryDepth.value
         val glossaryHash = PageAiCacheEntity.computeGlossaryHash(bookId, targetTag, glossaryTerms.value)
 
-        viewModelScope.launch {
+        summaryJob?.cancel()
+        summaryJob = viewModelScope.launch {
             if (!forceRegenerate) {
                 val existing = anyTonePageSummaryCache.value
                 if (existing != null && existing.summaryBangla.isNotBlank() && existing.summaryDepth == depth) {
@@ -2038,6 +2083,7 @@ class ReaderViewModel(
                                 handleReadAlongPageFinished(targetPage)
                             }
                         )
+                        startPendingSleepTimerIfNeeded()
                     } else {
                         _readAlongState.value = _readAlongState.value.copy(
                             sentences = snapshot,
@@ -2199,6 +2245,7 @@ class ReaderViewModel(
                 handleReadAlongPageFinished(targetPage)
             }
         )
+        startPendingSleepTimerIfNeeded()
     }
 
     /**
@@ -2332,6 +2379,14 @@ class ReaderViewModel(
         }
     }
 
+    fun resumeReadAlongIfPaused() {
+        val state = _readAlongState.value
+        if (state.active && state.paused && !state.preparingTranslation) {
+            _readAlongState.value = state.copy(paused = false)
+            ttsManager.resumeReadAlong()
+        }
+    }
+
     fun pauseReadAlongIfPlaying() {
         val state = _readAlongState.value
         if (state.active && !state.paused && !state.preparingTranslation) {
@@ -2439,20 +2494,33 @@ class ReaderViewModel(
             sleepTimer = timer,
             sleepRemainingSeconds = seconds
         )
-        if (seconds > 0) {
-            sleepTimerJob = viewModelScope.launch {
-                var remaining = seconds
-                while (remaining > 0 && _readAlongState.value.active) {
-                    delay(1_000L)
-                    if (!_readAlongState.value.paused) {
-                        remaining -= 1
-                        _readAlongState.value = _readAlongState.value.copy(sleepRemainingSeconds = remaining)
-                    }
+        if (seconds > 0 && _readAlongState.value.active) {
+            launchSleepTimerCountdown(seconds)
+        }
+    }
+
+    private fun startPendingSleepTimerIfNeeded() {
+        val state = _readAlongState.value
+        val targetSeconds = state.sleepRemainingSeconds.takeIf { it > 0 } ?: state.sleepTimer.durationSeconds
+        if (targetSeconds > 0 && sleepTimerJob?.isActive != true) {
+            launchSleepTimerCountdown(targetSeconds)
+        }
+    }
+
+    private fun launchSleepTimerCountdown(seconds: Int) {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = viewModelScope.launch {
+            var remaining = seconds
+            while (remaining > 0 && (_readAlongState.value.active || _readAlongState.value.preparingTranslation)) {
+                delay(1_000L)
+                if (_readAlongState.value.active && !_readAlongState.value.paused && !_readAlongState.value.preparingTranslation) {
+                    remaining -= 1
+                    _readAlongState.value = _readAlongState.value.copy(sleepRemainingSeconds = remaining)
                 }
-                if (remaining <= 0 && _readAlongState.value.active) {
-                    stopReadAlong()
-                    _toastMessage.value = "Sleep timer ended. Audiobook paused."
-                }
+            }
+            if (remaining <= 0 && _readAlongState.value.active) {
+                stopReadAlong()
+                _toastMessage.value = "Sleep timer ended. Audiobook paused."
             }
         }
     }
@@ -2482,7 +2550,8 @@ class ReaderViewModel(
         _askBookMessages.value = _askBookMessages.value + userMsg
         _askBookState.value = AiTaskState.Loading
 
-        viewModelScope.launch {
+        askBookJob?.cancel()
+        askBookJob = viewModelScope.launch {
             bookChatDao?.upsertMessage(
                 com.example.data.local.BookChatMessageEntity(
                     id = userMsg.id,
@@ -2762,7 +2831,8 @@ class ReaderViewModel(
         val curPageIndex = _currentPage.value
         val upToOneBased = curPageIndex + 1
 
-        viewModelScope.launch {
+        recapJob?.cancel()
+        recapJob = viewModelScope.launch {
             _recapState.value = AiTaskState.Loading
             val excerptsMap = linkedMapOf<Int, String>()
 
@@ -3004,23 +3074,43 @@ class ReaderViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        lookupJob?.cancel()
+        pageTranslateJob?.cancel()
+        pageNotesJob?.cancel()
+        summaryJob?.cancel()
+        recapJob?.cancel()
+        askBookJob?.cancel()
+        readAlongPrepJob?.cancel()
+        audiobookPrefetchJob?.cancel()
         persistPageJob?.cancel()
         sleepTimerJob?.cancel()
         prefetchJob?.cancel()
         searchJob?.cancel()
         quizJob?.cancel()
-        val dirtyBook = pendingPersistBook
-        pendingPersistBook = null
-        if (dirtyBook != null) {
+        val dirtyPage = pendingPersistPage
+        pendingPersistPage = null
+        if (dirtyPage != null) {
             persistCleanupScope.launch {
-                runCatching { bookDao.upsertBook(dirtyBook) }
+                runCatching { bookDao.updateReadingProgress(bookId, dirtyPage.first, dirtyPage.second) }
             }
         }
         ttsManager.stop()
+        if (ownsReadAlongService || ReadAlongAudioBridge.ownerToken === this) {
+            ownsReadAlongService = false
+            if (ReadAlongAudioBridge.ownerToken === this) {
+                ReadAlongAudioBridge.ownerToken = null
+                ReadAlongAudioBridge.onPlayOnly = null
+                ReadAlongAudioBridge.onPauseOnly = null
+                ReadAlongAudioBridge.onTogglePlayPause = null
+                ReadAlongAudioBridge.onPrevSentence = null
+                ReadAlongAudioBridge.onNextSentence = null
+                ReadAlongAudioBridge.onStop = null
+            }
+            appContext?.applicationContext?.let { ReadAlongAudioService.stop(it) }
+        }
         _pdfSession.value?.close()
         _pdfSession.value = null
         _epubSession.value = null
-        com.example.data.pdf.ScannedPdfOcrHelper.release()
     }
 
     companion object {

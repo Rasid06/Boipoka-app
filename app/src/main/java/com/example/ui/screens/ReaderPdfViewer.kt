@@ -337,6 +337,7 @@ fun ContinuousPdfCanvas(
                             onSelectionCommitted = onSelectionCommitted,
                             onEmptyAreaTapped = onEmptyAreaTapped,
                             onRenderTimeMs = onRenderTimeMs,
+                            zoomScale = zoomScale,
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
@@ -464,8 +465,9 @@ fun PageFlipPdfCanvas(
                     .fillMaxSize()
                     .testTag("pdf_page_flip_pager")
             ) { pageIndex ->
-                val rawOffset = (pagerState.currentPage - pageIndex) + pagerState.currentPageOffsetFraction
-                val isUpperTurningLeaf = rawOffset >= 0f
+                val isUpperTurningLeaf by remember(pagerState, pageIndex) {
+                    derivedStateOf { pagerState.currentPage >= pageIndex }
+                }
                 val pageAspect = remember(session, pageIndex) {
                     session.getAspectRatio(pageIndex).coerceIn(0.45f, 1.8f)
                 }
@@ -483,12 +485,14 @@ fun PageFlipPdfCanvas(
                         .fillMaxSize()
                         .zIndex(if (isUpperTurningLeaf) 1f else 0f)
                         .graphicsLayer {
+                            val rawOffset = (pagerState.currentPage - pageIndex) + pagerState.currentPageOffsetFraction
                             if (!reduceAnimations && abs(rawOffset) <= 1.05f) {
                                 // Anchor both outgoing top leaf and incoming bottom leaf onto the same book frame
                                 translationX = rawOffset * size.width
                             }
                         }
                         .drawWithContent {
+                            val rawOffset = (pagerState.currentPage - pageIndex) + pagerState.currentPageOffsetFraction
                             if (reduceAnimations || abs(rawOffset) < 0.001f) {
                                 drawContent()
                                 // Subtle bound book-spine crease on the left margin
@@ -642,6 +646,7 @@ fun PageFlipPdfCanvas(
                         onSelectionCommitted = onSelectionCommitted,
                         onEmptyAreaTapped = onEmptyAreaTapped,
                         onRenderTimeMs = onRenderTimeMs,
+                        zoomScale = zoomScale,
                         modifier = Modifier.width(zoomedWidth)
                     )
                 }
@@ -649,6 +654,13 @@ fun PageFlipPdfCanvas(
         }
     }
 }
+
+private val AUDIO_HIGHLIGHT_FILL = Color(0xFFF59E0B).copy(alpha = 0.34f)
+private val AUDIO_HIGHLIGHT_UNDERLINE = Color(0xFFFBBF24).copy(alpha = 0.96f)
+private val SELECTION_HIGHLIGHT_FILL = Color(0xFF10B981).copy(alpha = 0.28f)
+private val SELECTION_HIGHLIGHT_UNDERLINE = Color(0xFF34D399).copy(alpha = 0.90f)
+private val HIGHLIGHT_CORNER_5 = CornerRadius(5f, 5f)
+private val HIGHLIGHT_CORNER_6 = CornerRadius(6f, 6f)
 
 @Composable
 private fun PdfInteractivePageItem(
@@ -664,7 +676,8 @@ private fun PdfInteractivePageItem(
     onRenderTimeMs: (Long) -> Unit,
     modifier: Modifier = Modifier,
     savedHighlightsForPage: List<WordEntryEntity> = emptyList(),
-    activeReadAlongSentenceIndex: Int? = null
+    activeReadAlongSentenceIndex: Int? = null,
+    zoomScale: Float = 1f
 ) {
     val haptic = LocalHapticFeedback.current
     var bitmap by remember(session, pageIndex) { mutableStateOf<Bitmap?>(session.getCachedBitmap(pageIndex)) }
@@ -680,6 +693,21 @@ private fun PdfInteractivePageItem(
             val rendered = session.renderPage(pageIndex, targetWidthPx = 1200, onRenderTimeMs = onRenderTimeMs)
             bitmap = rendered
             aspectRatio = session.getAspectRatio(pageIndex)
+        }
+    }
+
+    // Debounced high-DPI zoom render when user pinches in >= 1.45x
+    LaunchedEffect(session, pageIndex, zoomScale) {
+        if (zoomScale >= 1.45f) {
+            kotlinx.coroutines.delay(220L)
+            val targetW = (1200 * zoomScale.coerceIn(1.45f, 2.25f)).toInt()
+            val cur = bitmap
+            if (cur == null || cur.isRecycled || cur.width < (targetW * 0.85f).toInt()) {
+                val sharp = session.renderPage(pageIndex, targetWidthPx = targetW, onRenderTimeMs = onRenderTimeMs)
+                if (sharp != null && !sharp.isRecycled) {
+                    bitmap = sharp
+                }
+            }
         }
     }
 
@@ -746,6 +774,7 @@ private fun PdfInteractivePageItem(
                         }
                     },
                     onDoubleTap = { offset ->
+                        if (!tapTranslateEnabled) return@detectTapGestures
                         val layout = textLayout ?: return@detectTapGestures
                         if (layout.words.isEmpty() || pagePixelSize.width <= 0 || pagePixelSize.height <= 0) return@detectTapGestures
                         val normX = offset.x / pagePixelSize.width.toFloat()
@@ -915,7 +944,7 @@ private fun PdfInteractivePageItem(
                                 color = savedFill,
                                 topLeft = Offset(left, top),
                                 size = Size(rectW, rectH),
-                                cornerRadius = CornerRadius(5f, 5f)
+                                cornerRadius = HIGHLIGHT_CORNER_5
                             )
                             drawLine(
                                 color = savedUnderline,
@@ -929,8 +958,6 @@ private fun PdfInteractivePageItem(
 
                 // Live Read-Along Audiobook Active Sentence Highlight (Warm Luminous Amber)
                 if (readAlongWords.isNotEmpty()) {
-                    val audioFill = Color(0xFFF59E0B).copy(alpha = 0.34f)
-                    val audioUnderline = Color(0xFFFBBF24).copy(alpha = 0.96f)
                     for (w in readAlongWords) {
                         val left = (w.left * size.width - 2f).coerceAtLeast(0f)
                         val top = (w.top * size.height - 2f).coerceAtLeast(0f)
@@ -939,13 +966,13 @@ private fun PdfInteractivePageItem(
                         val rectW = (right - left).coerceAtLeast(4f)
                         val rectH = (bottom - top).coerceAtLeast(4f)
                         drawRoundRect(
-                            color = audioFill,
+                            color = AUDIO_HIGHLIGHT_FILL,
                             topLeft = Offset(left, top),
                             size = Size(rectW, rectH),
-                            cornerRadius = CornerRadius(6f, 6f)
+                            cornerRadius = HIGHLIGHT_CORNER_6
                         )
                         drawLine(
-                            color = audioUnderline,
+                            color = AUDIO_HIGHLIGHT_UNDERLINE,
                             start = Offset(left, bottom),
                             end = Offset(right, bottom),
                             strokeWidth = 3.0f
@@ -953,8 +980,6 @@ private fun PdfInteractivePageItem(
                     }
                 }
 
-                val fill = Color(0xFF10B981).copy(alpha = 0.28f)
-                val underline = Color(0xFF34D399).copy(alpha = 0.90f)
                 for (w in highlightedWords) {
                     val left = (w.left * size.width - 2f).coerceAtLeast(0f)
                     val top = (w.top * size.height - 2f).coerceAtLeast(0f)
@@ -964,13 +989,13 @@ private fun PdfInteractivePageItem(
                     val rectH = (bottom - top).coerceAtLeast(4f)
 
                     drawRoundRect(
-                        color = fill,
+                        color = SELECTION_HIGHLIGHT_FILL,
                         topLeft = Offset(left, top),
                         size = Size(rectW, rectH),
-                        cornerRadius = CornerRadius(5f, 5f)
+                        cornerRadius = HIGHLIGHT_CORNER_5
                     )
                     drawLine(
-                        color = underline,
+                        color = SELECTION_HIGHLIGHT_UNDERLINE,
                         start = Offset(left, bottom),
                         end = Offset(right, bottom),
                         strokeWidth = 2.6f
@@ -1288,9 +1313,9 @@ fun FloatingLookupPopoverCard(
                             modifier = Modifier.testTag("popover_highlight_group")
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 val swatches = listOf(
                                     "emerald" to Color(0xFF10B981),
@@ -1302,20 +1327,27 @@ fun FloatingLookupPopoverCard(
                                     val isSelected = activeHighlightColor.equals(colorKey, ignoreCase = true)
                                     Box(
                                         modifier = Modifier
-                                            .size(18.dp)
+                                            .size(24.dp)
                                             .clip(CircleShape)
-                                            .background(swatchColor.copy(alpha = if (isSelected) 1f else 0.72f))
                                             .clickable { onSelectHighlight(colorKey) }
                                             .testTag("popover_highlight_$colorKey"),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        if (isSelected) {
-                                            Icon(
-                                                Icons.Default.Check,
-                                                contentDescription = "Selected $colorKey highlight",
-                                                tint = Color(0xFF04130E),
-                                                modifier = Modifier.size(11.dp)
-                                            )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(18.dp)
+                                                .clip(CircleShape)
+                                                .background(swatchColor.copy(alpha = if (isSelected) 1f else 0.72f)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (isSelected) {
+                                                Icon(
+                                                    Icons.Default.Check,
+                                                    contentDescription = "Selected $colorKey highlight",
+                                                    tint = Color(0xFF04130E),
+                                                    modifier = Modifier.size(11.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }

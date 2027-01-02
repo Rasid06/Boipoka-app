@@ -42,7 +42,9 @@ object LocalBackupManager {
             val chats = bookChatDao?.getAllMessagesOnce().orEmpty()
 
             val jsonText = serializeBackupJson(books, words, glossary, sessions, chats)
-            context.contentResolver.openOutputStream(uri)?.use { out ->
+            val outputStream = context.contentResolver.openOutputStream(uri, "wt")
+                ?: context.contentResolver.openOutputStream(uri)
+            outputStream?.use { out ->
                 out.write(jsonText.toByteArray(StandardCharsets.UTF_8))
                 out.flush()
             } ?: return@withContext Result.failure(IllegalStateException("ব্যাকআপ ফাইলে লেখা যায়নি।"))

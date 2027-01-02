@@ -244,7 +244,8 @@ class PdfManager(private val context: Context) {
             if (isEpub) {
                 val bookId = "epub_${sha256Hex.take(32)}"
                 val destFile = File(booksDir, "$bookId.epub")
-                if (destFile.exists()) {
+                val existedBefore = destFile.exists()
+                if (existedBefore) {
                     tempFile.delete()
                 } else if (!tempFile.renameTo(destFile)) {
                     tempFile.copyTo(destFile, overwrite = true)
@@ -252,7 +253,7 @@ class PdfManager(private val context: Context) {
                 }
                 val meta = EpubBookSession.inspectEpub(destFile)
                 if (meta == null || meta.pageCount <= 0) {
-                    destFile.delete()
+                    if (!existedBefore) destFile.delete()
                     return@withContext Result.failure(IllegalStateException("Could not read chapters from this EPUB file."))
                 }
                 val epubCoverPath = extractEpubCoverFile(bookId, destFile)
@@ -274,7 +275,8 @@ class PdfManager(private val context: Context) {
 
             val bookId = "pdf_${sha256Hex.take(32)}"
             val destFile = File(booksDir, "$bookId.pdf")
-            if (destFile.exists()) {
+            val existedBefore = destFile.exists()
+            if (existedBefore) {
                 tempFile.delete()
             } else if (!tempFile.renameTo(destFile)) {
                 tempFile.copyTo(destFile, overwrite = true)
@@ -283,7 +285,7 @@ class PdfManager(private val context: Context) {
 
             val pageCount = countPages(destFile)
             if (pageCount <= 0) {
-                destFile.delete()
+                if (!existedBefore) destFile.delete()
                 return@withContext Result.failure(IllegalStateException("The selected PDF has no readable pages or is encrypted."))
             }
 

@@ -51,8 +51,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -82,7 +84,7 @@ import com.example.data.language.LanguageRegistry
 import com.example.data.local.WordEntryEntity
 import com.example.ui.theme.BanglaCaptionStyle
 import com.example.ui.theme.BanglaLiteraryBodyStyle
-import com.example.ui.theme.MasteryEmerald
+import com.example.ui.theme.adaptiveMasteryEmerald
 import com.example.viewmodel.WordFilter
 import com.example.viewmodel.WordbookViewModel
 
@@ -98,6 +100,7 @@ fun WordbookScreen(
     val aiLoading by viewModel.aiDefineLoading.collectAsStateWithLifecycle()
     val aiError by viewModel.aiDefineError.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
+    val undoDeletePrompt by viewModel.undoDeletePrompt.collectAsStateWithLifecycle()
     val ttsState by viewModel.ttsState.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -108,6 +111,21 @@ fun WordbookScreen(
         statusMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             viewModel.clearMessages()
+        }
+    }
+
+    LaunchedEffect(undoDeletePrompt) {
+        undoDeletePrompt?.let { msg ->
+            val result = snackbarHostState.showSnackbar(
+                message = msg,
+                actionLabel = "Undo",
+                duration = SnackbarDuration.Short
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                viewModel.undoLastDeletedWord()
+            } else {
+                viewModel.clearUndoPrompt()
+            }
         }
     }
 
@@ -563,12 +581,13 @@ private fun WordbookEntryCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     repeat(5) { level ->
+                        val emeraldAccent = adaptiveMasteryEmerald()
                         Box(
                             modifier = Modifier
                                 .size(7.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (level < entry.masteryLevel) MasteryEmerald
+                                    if (level < entry.masteryLevel) emeraldAccent
                                     else MaterialTheme.colorScheme.outlineVariant
                                 )
                         )
